@@ -31,6 +31,10 @@ describe('isGroupableField', () => {
     ['a field looked up from a related entity', 'works', 'funders.country_code'],
     ['a concept key on authors', 'authors', 'concepts.id'],
     ['a field upstream 500s on', 'sources', 'is_preprint_repository'],
+    ['a lineage OpenAlex stores on part-of works only', 'works', 'lineage'],
+    ['an external ID added 2026-12-05', 'works', 'ids.arxiv'],
+    ['a count added 2026-12-05', 'works', 'reviewed_by_count'],
+    ['an awards field upstream 500s on', 'awards', 'funder.ror'],
   ] as const)('drops %s (%s %s)', (_label, entityType, field) => {
     expect(isGroupableField(entityType, field)).toBe(false);
   });

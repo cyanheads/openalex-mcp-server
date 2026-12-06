@@ -48,7 +48,7 @@ describe('describeFieldsTool', () => {
 
       expect(result.context).toBe('select');
       expect(result.total).toBeGreaterThan(0);
-      // works select pool (~63) is far smaller than the filter pool (225)
+      // the works select pool is far smaller than its 200+ filter pool
       expect(result.total).toBeLessThan(100);
       expect(result.fields).toContain('id');
       expect(result.fields).toContain('display_name');
@@ -265,8 +265,6 @@ describe('describeFieldsTool', () => {
         'is_in_doaj_since_year',
         'last_publication_year',
         'oa_flip_year',
-        // "Cannot group by is_in_jstage: OpenAlex doesn't record which sources are in J-STAGE." (gh #125)
-        'is_in_jstage',
       ],
       institutions: [
         'display_name',
@@ -313,7 +311,7 @@ describe('describeFieldsTool', () => {
       ],
       authors: ['works_count', 'summary_stats.2yr_mean_citedness', 'orcid', 'id', 'has_orcid'],
       sources: ['works_count', 'issn', 'concepts.id', 'x_concepts.id', 'apc_prices.currency'],
-      institutions: ['x_concepts.id', 'ror', 'summary_stats.h_index'],
+      institutions: ['ror', 'summary_stats.h_index'],
       topics: ['id', 'works_count'],
       keywords: ['id', 'cited_by_count'],
       publishers: ['ids.ror', 'country_codes'],
@@ -340,18 +338,21 @@ describe('describeFieldsTool', () => {
      * group_by view size per entity type after the sweep and the 2026-10-18 regeneration (gh #104)
      * — every other listed field grouped. Sources lost `is_in_jstage` and awards joined at the
      * 2026-10-28 regeneration (gh #125). The 2026-11-10 regeneration added five fields that each
-     * grouped live once (`CATALOG_2026_11_10_GROUPED`).
+     * grouped live once (`CATALOG_2026_11_10_GROUPED`). The 2026-12-05 regeneration added the
+     * fields in `CATALOG_2026_12_05_GROUPED` and dropped the filter keys OpenAlex refuses, six of
+     * which the view listed: works `type_crossref` and `volume.id`, authors `scopus`, and
+     * institutions' three concept keys. (gh #152)
      */
     const GROUP_BY_TOTALS: Record<string, number> = {
-      works: 166,
-      authors: 37,
-      sources: 35,
-      institutions: 34,
+      works: 176,
+      authors: 38,
+      sources: 36,
+      institutions: 31,
       topics: 9,
       keywords: 6,
       publishers: 19,
       funders: 20,
-      awards: 49,
+      awards: 52,
     };
 
     /** Fields the 2026-11-10 regeneration added; each answered `group_by` with HTTP 200. */
@@ -382,6 +383,89 @@ describe('describeFieldsTool', () => {
     );
 
     /**
+     * Non-search filter fields the 2026-12-05 regeneration added, each grouped live once: these
+     * answered `group_by` with HTTP 200. (gh #152)
+     */
+    const CATALOG_2026_12_05_GROUPED: Record<string, string[]> = {
+      works: [
+        'authorships.author.type',
+        'has_arxiv',
+        'has_parent_work',
+        'is_pulled',
+        'locations.source.is_suspected_hijacked',
+        'parent_works.id',
+        'parent_works.link_type',
+        'parent_works.relationship',
+        'primary_location.source.is_suspected_hijacked',
+        'publication_date_precision',
+        'pull_notice_works.id',
+        'pull_notice_works.link_type',
+      ],
+      authors: ['is_claimed', 'type'],
+      sources: ['is_suspected_hijacked'],
+      awards: [
+        'investigators.institutions.id',
+        'keywords.id',
+        'lead_investigator.institutions.id',
+        'sustainable_development_goals.id',
+      ],
+    };
+
+    /**
+     * The rest answered HTTP 400 ("Cannot group by arxiv.", "Cannot group by date, number, or
+     * search fields.", "Cannot group by lineage: …"), or — awards `funder.ror`, already listed —
+     * HTTP 500 on every try. Each stays a filter. (gh #152)
+     */
+    const CATALOG_2026_12_05_UNGROUPED: Record<string, string[]> = {
+      works: ['arxiv', 'child_works_count', 'ids.arxiv', 'lineage', 'reviewed_by_count'],
+      awards: ['funder.ror'],
+    };
+
+    it.each(['works', 'authors', 'sources', 'awards'] as const)(
+      'offers the groupable fields the 2026-12-05 regeneration added to %s, on both surfaces (gh #152)',
+      async (entityType) => {
+        const view = async (context: 'filter' | 'group_by') => {
+          const result = await runToolContract(describeFieldsTool, {
+            entity_type: entityType,
+            context,
+          });
+          expect(result.isError).toBeFalsy();
+          return {
+            fields: (result.structuredContent as { fields: string[] }).fields,
+            text: result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n'),
+          };
+        };
+        const [filter, groupBy] = await Promise.all([view('filter'), view('group_by')]);
+
+        for (const field of CATALOG_2026_12_05_GROUPED[entityType] ?? []) {
+          expect(filter.fields, `${field} missing from ${entityType} filter`).toContain(field);
+          expect(groupBy.fields, `${field} groups but is not offered`).toContain(field);
+          expect(groupBy.text).toMatch(new RegExp(`^- ${field.replaceAll('.', '\\.')}$`, 'm'));
+        }
+        for (const field of CATALOG_2026_12_05_UNGROUPED[entityType] ?? []) {
+          expect(filter.fields, `${field} missing from ${entityType} filter`).toContain(field);
+          expect(groupBy.fields, `${field} is refused but offered`).not.toContain(field);
+          expect(groupBy.text).not.toMatch(new RegExp(`^- ${field.replaceAll('.', '\\.')}$`, 'm'));
+        }
+      },
+    );
+
+    it('lists the works select fields for part-of links and pulled works, and not the retired volume (gh #152)', async () => {
+      const result = await runToolContract(describeFieldsTool, {
+        entity_type: 'works',
+        context: 'select',
+      });
+      const { fields } = result.structuredContent as { fields: string[] };
+      const text = result.content.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      for (const field of ['parent_works', 'pull_notice_works', 'is_pulled', 'lineage']) {
+        expect(fields).toContain(field);
+        expect(text).toMatch(new RegExp(`^- ${field}$`, 'm'));
+      }
+      expect(fields).not.toContain('volume');
+      expect(text).not.toMatch(/^- volume$/m);
+    });
+
+    /**
      * Names OpenAlex lists among its valid filter fields but answers with an HTTP 400 as a filter
      * ("is not a filter", "can't be used as a filter"); `scripts/generate-field-catalog.ts` leaves
      * them out, so neither view offers them.
@@ -390,6 +474,14 @@ describe('describeFieldsTool', () => {
       ['works', 'semantic.search'],
       ['works', 'topics_count'],
       ['sources', 'is_in_jstage_since_year'],
+      // the 2026-12-05 sweep (gh #152)
+      ['works', 'type_crossref'],
+      ['works', 'volume.id'],
+      ['authors', 'scopus'],
+      ['sources', 'is_in_jstage'],
+      ['institutions', 'concept.id'],
+      ['institutions', 'concepts.id'],
+      ['institutions', 'x_concepts.id'],
     ])(
       'lists no %s filter or group_by field %s, which OpenAlex refuses as a filter',
       async (entityType, field) => {
@@ -443,7 +535,6 @@ describe('describeFieldsTool', () => {
         'locations.source.listed_in',
         'primary_location.source.listed_in',
         'study_designs.id',
-        'volume.id',
       ],
       authors: ['topics.domain.id', 'topics.field.id', 'topics.subfield.id'],
       sources: ['listed_in', 'topics.domain.id', 'topics.field.id', 'topics.subfield.id'],
@@ -510,7 +601,7 @@ describe('describeFieldsTool', () => {
           ctx,
         );
       expect((await select('works')).fields).toEqual(
-        expect.arrayContaining(['is_traditional', 'rerank_score', 'study_designs', 'volume']),
+        expect.arrayContaining(['is_traditional', 'rerank_score', 'study_designs']),
       );
       expect((await select('works')).fields).not.toContain('sustainable_development_goals_aurora');
       expect((await select('authors')).fields).toEqual(
@@ -532,7 +623,7 @@ describe('describeFieldsTool', () => {
     });
 
     it('keeps a field rejected on one entity type listed where it groups (gh #86)', async () => {
-      // concepts.id 400s as an authors group_by key but groups works, sources, and institutions.
+      // concepts.id 400s as an authors group_by key but groups works and sources.
       const ctx = createMockContext();
       const view = (entity_type: string) =>
         describeFieldsTool.handler(
@@ -541,7 +632,7 @@ describe('describeFieldsTool', () => {
         );
 
       expect((await view('authors')).fields).not.toContain('concepts.id');
-      for (const entityType of ['works', 'sources', 'institutions']) {
+      for (const entityType of ['works', 'sources']) {
         expect((await view(entityType)).fields).toContain('concepts.id');
       }
     });
@@ -560,7 +651,7 @@ describe('describeFieldsTool', () => {
         .map((b) => ('text' in b ? b.text : ''))
         .join('\n');
 
-      expect(text).toContain('**works** / **group_by** — 166 valid fields');
+      expect(text).toContain('**works** / **group_by** — 176 valid fields');
       expect(text).not.toMatch(/^- fwci$/m);
       expect(text).toMatch(/^- publication_year$/m);
     });
@@ -679,7 +770,7 @@ describe('describeFieldsTool', () => {
       expect(result.fields.length).toBe(result.total);
     });
 
-    it('withholds nothing from the 225-field works/filter pool (gh #63)', async () => {
+    it('withholds nothing from the 200+ field works/filter pool (gh #63)', async () => {
       const ctx = createMockContext();
       const input = describeFieldsTool.input.parse({
         entity_type: 'works',

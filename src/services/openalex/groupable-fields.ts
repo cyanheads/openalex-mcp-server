@@ -36,14 +36,20 @@ const NON_GROUPABLE_DATE_FIELDS: ReadonlySet<string> = new Set([
  * so these exclusions survive it.
  *
  * The 2026-10-28 regeneration added awards, whose 56 non-search filter fields were swept the same
- * way, and two institutions count fields, each grouped once. Sources' `is_in_jstage` matches the
- * filter it names but answers "Cannot group by is_in_jstage: OpenAlex doesn't record which sources
- * are in J-STAGE."
+ * way, and two institutions count fields, each grouped once.
  *
  * The 2026-11-10 regeneration added five fields, each grouped once (works `is_traditional`,
  * authors' and institutions' `awards_count`, awards `investigators.author.id` and
  * `lead_investigator.author.id`). Works `topics_count` and sources `is_in_jstage_since_year` left
  * the catalog, since OpenAlex now refuses both as filters too, so neither needs an entry here.
+ *
+ * The 2026-12-05 regeneration added 24 non-search filter fields, each grouped once: five works
+ * fields answered HTTP 400 ("Cannot group by arxiv.", "Cannot group by ids.arxiv.", "Cannot group
+ * by date, number, or search fields." for the two count fields, and "Cannot group by lineage: the
+ * index stores a lineage only on works that have a parent or a child …"), and the rest grouped.
+ * Seven names OpenAlex still lists but refuses as filters left the catalog with it (works
+ * `type_crossref` and `volume.id`, authors `scopus`, sources `is_in_jstage`, institutions'
+ * concept keys), each refused as a group_by target too, so none needs an entry here.
  */
 const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
   works: new Set([
@@ -75,6 +81,12 @@ const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
     'primary_location.source.is_preprint_repository',
     'primary_location.source.summary_stats.2yr_mean_citedness',
     'primary_location.source.summary_stats.h_index',
+    // the 2026-12-05 regeneration
+    'arxiv',
+    'child_works_count',
+    'ids.arxiv',
+    'lineage',
+    'reviewed_by_count',
   ]),
   authors: new Set([
     'concept.id',
@@ -92,7 +104,6 @@ const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
     'ids.mag',
     'is_high_oa_rate_since_year',
     'is_in_doaj_since_year',
-    'is_in_jstage',
     'last_publication_year',
     'oa_flip_year',
     // looked up from a related entity at query time (2026-10-18)
@@ -136,6 +147,7 @@ const GROUP_BY_UPSTREAM_FAILURES: Partial<Record<EntityType, ReadonlySet<string>
   ]),
   sources: new Set(['is_preprint_repository']),
   awards: new Set([
+    'funder.ror',
     'lead_investigator.affiliation.name',
     'lead_investigator.family_name',
     'lead_investigator.given_name',
