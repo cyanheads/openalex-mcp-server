@@ -52,6 +52,39 @@ export function nonAutolinks(markdown: string): string[] {
   return found;
 }
 
+/** An inline node's text as a reader sees it: code spans kept, breaks as newlines, markup gone. */
+function inlineText(node: MdNode): string {
+  if (node.type === 'text') return node.value;
+  if (node.type === 'inlineCode') return node.value;
+  if (node.type === 'break') return '\n';
+  if ('children' in node) return node.children.map((c) => inlineText(c as MdNode)).join('');
+  return '';
+}
+
+/** One rendered bullet: its paragraph text as a reader sees it, and the bullets nested under it. */
+export interface Bullet {
+  children: Bullet[];
+  text: string;
+}
+
+/**
+ * The bullet tree a CommonMark + GFM client renders from `markdown`'s first top-level list —
+ * the proof that nesting survives the parse, which leading spaces in a paragraph would not.
+ */
+export function bulletTree(markdown: string): Bullet[] {
+  const fromList = (list: Extract<MdNode, { type: 'list' }>): Bullet[] =>
+    list.children.map((item) => {
+      const paragraph = item.children.find((child) => child.type === 'paragraph');
+      const nested = item.children.find((child) => child.type === 'list');
+      return {
+        text: paragraph ? inlineText(paragraph) : '',
+        children: nested ? fromList(nested) : [],
+      };
+    });
+  const list = parseMarkdown(markdown).children.find((child) => child.type === 'list');
+  return list ? fromList(list) : [];
+}
+
 /**
  * The text a reader sees: text-node values concatenated per block, blocks joined by newlines.
  * Raw HTML contributes nothing — a renderer hides it — so a string swallowed as a tag, an
@@ -60,16 +93,9 @@ export function nonAutolinks(markdown: string): string[] {
  */
 export function renderedText(markdown: string): string {
   const blocks: string[] = [];
-  const inline = (node: MdNode): string => {
-    if (node.type === 'text') return node.value;
-    if (node.type === 'inlineCode') return node.value;
-    if (node.type === 'break') return '\n';
-    if ('children' in node) return node.children.map((c) => inline(c as MdNode)).join('');
-    return '';
-  };
   const block = (node: MdNode) => {
     if (node.type === 'paragraph' || node.type === 'heading') {
-      blocks.push(inline(node));
+      blocks.push(inlineText(node));
       return;
     }
     if (node.type === 'code') {

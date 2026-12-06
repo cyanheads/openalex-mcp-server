@@ -25,6 +25,7 @@ import {
   utf8Bytes,
   workWithAuthorships,
 } from '../../../helpers/openalex-records.js';
+import { queryOf, quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
 
@@ -64,6 +65,19 @@ function lookupResponse(workId: string): SearchResult {
     results: [{ id: `https://openalex.org/${workId}`, display_name: '' }],
   };
 }
+
+/**
+ * What the seed lookup selects: the ID it confirms, the seed's two citation tallies, and its
+ * retraction and pull status. (gh #154)
+ */
+const SEED_SELECT = [
+  'id',
+  'cited_by_count',
+  'referenced_works_count',
+  'is_retracted',
+  'is_pulled',
+  'pull_notice_works',
+];
 
 describe('getCitationGraphTool', () => {
   it('clamps an oversized page and joins the empty-result notice on both surfaces', async () => {
@@ -160,7 +174,11 @@ describe('getCitationGraphTool', () => {
     expect(mockSearch).toHaveBeenCalledTimes(2);
     expect(mockSearch).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ entityType: 'works', id: '10.1038/nature12373', select: ['id'] }),
+      expect.objectContaining({
+        entityType: 'works',
+        id: '10.1038/nature12373',
+        select: SEED_SELECT,
+      }),
       ctx,
     );
     expect(mockSearch).toHaveBeenNthCalledWith(
@@ -188,7 +206,7 @@ describe('getCitationGraphTool', () => {
 
     expect(mockSearch).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ entityType: 'works', id: seedId, select: ['id'] }),
+      expect.objectContaining({ entityType: 'works', id: seedId, select: SEED_SELECT }),
       ctx,
     );
     expect(normalizeId(seedId)).toBe(normalized);
@@ -215,7 +233,7 @@ describe('getCitationGraphTool', () => {
     expect(mockSearch).toHaveBeenCalledTimes(2);
     expect(mockSearch).toHaveBeenNthCalledWith(
       1,
-      expect.objectContaining({ entityType: 'works', id: 'W2741809807', select: ['id'] }),
+      expect.objectContaining({ entityType: 'works', id: 'W2741809807', select: SEED_SELECT }),
       ctx,
     );
   });
@@ -795,7 +813,7 @@ describe('getCitationGraphTool', () => {
 
       expect(mockSearch).toHaveBeenNthCalledWith(
         1,
-        expect.objectContaining({ entityType: 'works', id: seedId, select: ['id'] }),
+        expect.objectContaining({ entityType: 'works', id: seedId, select: SEED_SELECT }),
         ctx,
       );
       expect(normalizeId(seedId)).toBe('pmcid:PMC3084216');
@@ -1094,9 +1112,6 @@ describe('getCitationGraphTool', () => {
     afterEach(() => {
       vi.unstubAllGlobals();
     });
-
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
     async function run(filters: Record<string, string>) {
       const routes: Record<string, unknown> = {
@@ -1432,14 +1447,6 @@ describe('getCitationGraphTool', () => {
    * back as sent; the `echo` field itself stays raw. (gh #127)
    */
   describe('caller text in notices (gh #127)', () => {
-    /** The trailer's `>` lines, and the string they quote with the markers stripped. */
-    const quotedNotice = (text: string) => {
-      const lines = text.split('\n').filter((line) => line.startsWith('>'));
-      return {
-        markdown: lines.join('\n'),
-        quoted: lines.map((line) => line.replace(/^> ?/, '')).join('\n'),
-      };
-    };
     const hostile = {
       seed_id: 'W2741809807#[x](https://evil.test) _e_ <b>t</b>',
       filters: { publication_year: '1900', 'title.search': '*b* `c` ~d~' },
@@ -1521,6 +1528,154 @@ describe('getCitationGraphTool', () => {
     it('leaves no response queued for a later test', async () => {
       // The rejection above never reaches the service, so both of its queued responses go unused.
       expect(await mockSearch()).toBeUndefined();
+    });
+  });
+
+  /**
+   * OpenAlex answers a merged-away seed ID with the work it was merged into, and walks the graph
+   * page's filters past any merged-away ID they name, listing it in `meta.merged_ids`. The page
+   * carries the pairs on both surfaces with no notice; the seed gets a notice naming both IDs,
+   * ahead of the seed's status. (gh #155)
+   */
+  describe('merged IDs (gh #155)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const AUTHOR_PAIR = {
+      id: 'https://openalex.org/A5107411446',
+      merge_into_id: 'https://openalex.org/A5107863564',
+    };
+    const edge = { id: 'https://openalex.org/W1', display_name: 'An Edge' };
+    const SEED_NOTICE =
+      'The seed W4298487478 was merged into W83951533; the edges below are walked from W83951533.';
+
+    it('carries the graph page’s merged_ids on both surfaces, with no notice', async () => {
+      mockSearch.mockResolvedValueOnce(lookupResponse('W2741809807')).mockResolvedValueOnce({
+        meta: { count: 1, per_page: 25, next_cursor: null, merged_ids: [AUTHOR_PAIR] },
+        results: [edge],
+      });
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: 'W2741809807',
+        direction: 'citations',
+        filters: { 'authorships.author.id': 'A5107411446' },
+      });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.meta).toEqual({
+        count: 1,
+        per_page: 25,
+        next_cursor: null,
+        merged_ids: [AUTHOR_PAIR],
+      });
+      expect(structured).not.toHaveProperty('notice');
+      expect(textOf(result)).toContain(
+        '**1 edge(s) — 25 per page**\n\n**Merged IDs:** https://openalex.org/A5107411446 merged into https://openalex.org/A5107863564\n\n### An Edge',
+      );
+    });
+
+    it.each(['W4298487478', 'w4298487478', 'https://openalex.org/works/W4298487478'])(
+      'notices seed %s answered by the work it was merged into',
+      async (seedId) => {
+        mockSearch.mockResolvedValueOnce(lookupResponse('W83951533')).mockResolvedValueOnce({
+          meta: { count: 1, per_page: 25, next_cursor: null },
+          results: [edge],
+        });
+        const result = await runToolContract(getCitationGraphTool, {
+          seed_id: seedId,
+          direction: 'references',
+        });
+        expect(result.isError).toBeFalsy();
+        expect(mockSearch).toHaveBeenLastCalledWith(
+          expect.objectContaining({ filters: { cited_by: 'W83951533' } }),
+          expect.anything(),
+        );
+        const structured = result.structuredContent as { meta: unknown; notice?: string };
+        expect(structured.notice).toBe(SEED_NOTICE);
+        expect(structured.meta).toEqual({ count: 1, per_page: 25, next_cursor: null });
+        expect(textOf(result)).toContain(`> ${SEED_NOTICE}`);
+      },
+    );
+
+    it('leads the seed notices: merged, then the seed status, then the page’s', async () => {
+      mockSearch
+        .mockResolvedValueOnce({
+          meta: { count: 1, per_page: 1, next_cursor: null },
+          results: [
+            {
+              id: 'https://openalex.org/W83951533',
+              display_name: '',
+              is_retracted: true,
+              is_pulled: true,
+              pull_notice_works: [],
+            },
+          ],
+        })
+        .mockResolvedValueOnce({
+          meta: { count: 0, per_page: 25, next_cursor: null },
+          results: [],
+        });
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: 'W4298487478',
+        direction: 'citations',
+      });
+      const notice = (result.structuredContent as { notice: string }).notice;
+      const status = 'OpenAlex marks the seed work W83951533 as retracted.';
+      expect(notice.startsWith(`${SEED_NOTICE} ${status}`)).toBe(true);
+      expect(notice.indexOf('No edges')).toBeGreaterThan(notice.indexOf(status));
+    });
+
+    it.each([
+      ['the same ID in lower case', 'w2741809807'],
+      ['the same ID as a record-page URL', 'https://openalex.org/works/W2741809807'],
+      ['a DOI', '10.1038/nature12373'],
+      ['a PMID', '12345678'],
+    ])('adds no notice for a seed given as %s', async (_label, seedId) => {
+      mockSearch.mockResolvedValueOnce(lookupResponse('W2741809807')).mockResolvedValueOnce({
+        meta: { count: 1, per_page: 25, next_cursor: null },
+        results: [edge],
+      });
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: seedId,
+        direction: 'citations',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(textOf(result)).not.toContain('merged');
+    });
+
+    it('walks a merged seed from its survivor through the real service', async () => {
+      const urls: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: unknown) => {
+          const url = new URL(String(input));
+          urls.push(url);
+          const body =
+            url.pathname === '/works/W4298487478'
+              ? { id: 'https://openalex.org/W83951533', display_name: 'Survivor' }
+              : url.pathname === '/works'
+                ? { meta: { count: 1, per_page: 25 }, results: [edge] }
+                : undefined;
+          return body === undefined
+            ? Promise.reject(new Error(`unmocked fetch: ${url.href}`))
+            : Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+        }),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: 'W4298487478',
+        direction: 'references',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(urls.at(-1)?.searchParams.get('filter')).toBe('cited_by:W83951533');
+      expect(result.structuredContent).toMatchObject({ notice: SEED_NOTICE });
     });
   });
 
@@ -1855,7 +2010,7 @@ describe('getCitationGraphTool', () => {
       expect(notice).toContain('`is_oa` → `open_access`');
     });
 
-    it('logs no conversion for a select array, and keeps the seed lookup to id', async () => {
+    it('logs no conversion for a select array, and keeps the seed lookup to its own fields', async () => {
       mockSearch
         .mockResolvedValueOnce(lookupResponse('W2626778328'))
         .mockResolvedValueOnce(graphPage([citing]));
@@ -1871,7 +2026,7 @@ describe('getCitationGraphTool', () => {
       );
       expect(mockSearch).toHaveBeenNthCalledWith(
         1,
-        expect.objectContaining({ select: ['id'] }),
+        expect.objectContaining({ select: SEED_SELECT }),
         ctx,
       );
       expect(log.mock.calls.map(([message]) => message)).not.toContain('Converted select string');
@@ -1921,6 +2076,325 @@ describe('getCitationGraphTool', () => {
           },
         },
       });
+    });
+  });
+
+  /**
+   * `corpus`, `include_pulled`, and `include_parts` widen the graph page's default works view, and
+   * a first unfiltered `cites`/`cited_by` page that matches fewer edges than the seed's own tally
+   * says so. These run the real service over a routed `fetch`: `/works/<id>` answers with the seed
+   * record, `/works` with the page. (gh #149)
+   */
+  describe('works view inputs and the count gap (gh #149)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const SEED = 'W3023830374';
+    const edge = { id: 'https://openalex.org/W1', display_name: 'An Edge' };
+    const pageOf = (count: number, results: Record<string, unknown>[] = [edge]) => ({
+      meta: { count, per_page: 2, next_cursor: null },
+      results,
+    });
+    /** The seed as OpenAlex holds it: 401 works cite it, it cites 95. */
+    const seedRecord = {
+      id: `https://openalex.org/${SEED}`,
+      display_name: 'Seed',
+      cited_by_count: 401,
+      referenced_works_count: 95,
+    };
+
+    /** Route `mockSearch` to the real service; return every URL `fetch` was asked for. */
+    async function useRealService(
+      seed: Record<string, unknown>,
+      page: Record<string, unknown>,
+    ): Promise<URL[]> {
+      const urls: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: unknown) => {
+          const url = new URL(String(input));
+          urls.push(url);
+          const body = url.pathname.startsWith('/works/')
+            ? seed
+            : url.pathname === '/works'
+              ? page
+              : undefined;
+          return body === undefined
+            ? Promise.reject(new Error(`unmocked fetch: ${url.href}`))
+            : Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+        }),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+      return urls;
+    }
+
+    /** One walk: the seed and graph query strings, and both response surfaces. */
+    async function walk(
+      args: Record<string, unknown>,
+      {
+        seed = seedRecord,
+        page = pageOf(93),
+      }: { seed?: Record<string, unknown>; page?: object } = {},
+    ) {
+      const urls = await useRealService(seed, page as Record<string, unknown>);
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: SEED,
+        select: ['id'],
+        per_page: 2,
+        ...args,
+      } as never);
+      const text = result.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      return {
+        result,
+        seedQuery: queryOf(urls.find((url) => url.pathname.startsWith('/works/'))),
+        graphQuery: queryOf(urls.filter((url) => url.pathname === '/works').at(-1)),
+        structured: result.structuredContent as Record<string, unknown>,
+        text,
+        notice: quotedNotice(text).quoted,
+      };
+    }
+
+    const SEED_QUERY =
+      'select=id%2Cdisplay_name%2Ccited_by_count%2Creferenced_works_count%2Cis_retracted%2Cis_pulled%2Cpull_notice_works';
+
+    describe('omitted: requests and surfaces are unchanged', () => {
+      it('keeps a filtered, sorted cursor page byte-identical on the wire and both surfaces', async () => {
+        const { seedQuery, graphQuery, structured, text, result } = await walk({
+          direction: 'cites',
+          filters: { publication_year: '2020' },
+          sort: '-cited_by_count',
+          cursor: 'next-page',
+        });
+        const echo = `seed_id="${SEED}" | direction=cites | filters={"publication_year":"2020"} | sort="-cited_by_count"`;
+
+        expect(result.isError).toBeFalsy();
+        expect(seedQuery).toBe(SEED_QUERY);
+        expect(graphQuery).toBe(
+          `filter=publication_year%3A2020%2Ccites%3A${SEED}&sort=cited_by_count%3Adesc&select=id%2Cdisplay_name&per_page=2&cursor=next-page`,
+        );
+        expect(structured).toEqual({ ...pageOf(93), echo, totalCount: 93 });
+        expect(text).toContain(`**Query:** \`${echo}\``);
+      });
+    });
+
+    describe('forwarding', () => {
+      it.each([
+        [{ corpus: 'core' }, 'corpus=core', 'corpus=core'],
+        [{ corpus: 'expansion' }, 'corpus=expansion', 'corpus=expansion'],
+        [{ corpus: 'all' }, 'corpus=all', 'corpus=all'],
+        [{ include_pulled: true }, 'include_pulled=true', 'include_pulled=true'],
+        [{ include_pulled: false }, 'include_pulled=false', 'include_pulled=false'],
+        [{ include_parts: true }, 'include_parts=true', 'include_parts=true'],
+        [{ include_parts: false }, 'include_parts=false', 'include_parts=false'],
+        [
+          { corpus: 'all', include_pulled: true, include_parts: false },
+          'corpus=all&include_pulled=true&include_parts=false',
+          'corpus=all | include_pulled=true | include_parts=false',
+        ],
+      ])('sends %j on the graph page alone and echoes it', async (view, onWire, echoed) => {
+        const { seedQuery, graphQuery, structured, text, result } = await walk(
+          { direction: 'related_to', filters: { is_oa: 'true' }, ...view },
+          { page: pageOf(1) },
+        );
+        const echo = `seed_id="${SEED}" | direction=related_to | filters={"is_oa":"true"} | ${echoed}`;
+
+        expect(result.isError).toBeFalsy();
+        // The seed lookup is a by-ID fetch, which answers under any view: it stays as it was.
+        expect(seedQuery).toBe(SEED_QUERY);
+        expect(graphQuery).toBe(
+          `filter=is_oa%3Atrue%2Crelated_to%3A${SEED}&${onWire}&select=id%2Cdisplay_name&per_page=2&cursor=*`,
+        );
+        expect(structured.echo).toBe(echo);
+        expect(text).toContain(`**Query:** \`${echo}\``);
+      });
+
+      it('sends the view again on a cursor page', async () => {
+        const { graphQuery } = await walk({
+          direction: 'cites',
+          corpus: 'all',
+          cursor: 'next-page',
+        });
+        expect(graphQuery).toBe(
+          `filter=cites%3A${SEED}&corpus=all&select=id%2Cdisplay_name&per_page=2&cursor=next-page`,
+        );
+      });
+
+      it.each([
+        [{ corpus: 'bogus' }, 'corpus: Invalid option: expected one of "core"|"expansion"|"all"'],
+        [{ include_pulled: 'maybe' }, 'include_pulled: Invalid input: expected boolean'],
+        [{ include_parts: 1 }, 'include_parts: Invalid input: expected boolean'],
+      ])('rejects %j before any request', async (view, issue) => {
+        const result = await runToolContract(getCitationGraphTool, {
+          seed_id: SEED,
+          direction: 'cites',
+          ...view,
+        } as never);
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+        const text = result.content.map((block) => (block.type === 'text' ? block.text : ''));
+        expect(readMarkdown(text.join('\n'))).toContain(issue);
+        expect(mockSearch).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('count gap', () => {
+      const ALL_THREE =
+        'Not yet widened here, each bringing back works the default view leaves out: `corpus: "all"` (expansion-corpus works), `include_pulled: true` (retracted, withdrawn, or removed works), and `include_parts: true` (components of other works).';
+      const TALLY =
+        "The seed's count is OpenAlex's own tally, which no view is guaranteed to match.";
+      const references = (matched: string) =>
+        `The seed work ${SEED} records 95 references (\`referenced_works_count\`), more than the ${matched} this walk matches.`;
+      const citing = (matched: string) =>
+        `The seed work ${SEED} records 401 citing works (\`cited_by_count\`), more than the ${matched} this walk matches.`;
+
+      /**
+       * One case per side of each condition: a first page (no `cursor`), no `filters`, a
+       * `cites`/`cited_by` walk (aliases included), and the seed's tally above `meta.count`.
+       */
+      it.each([
+        ['references by default', { direction: 'references' }, 93, references('93')],
+        ['cited_by by default', { direction: 'cited_by' }, 93, references('93')],
+        ['citations by default', { direction: 'citations' }, 397, citing('397')],
+        ['cites by default', { direction: 'cites' }, 397, citing('397')],
+        ['a tally one above the count', { direction: 'cites' }, 400, citing('400')],
+        ['an empty first page', { direction: 'cites' }, 0, citing('0')],
+      ])('fires on %s, on both surfaces', async (_label, args, matched, lead) => {
+        const { structured, notice, result } = await walk(args, {
+          page: pageOf(matched, matched === 0 ? [] : [edge]),
+        });
+        // An empty first page goes on to its own no-edges notice, so the gap notice leads.
+        const expected = `${lead} ${ALL_THREE} ${TALLY}`;
+
+        expect(result.isError).toBeFalsy();
+        expect(String(structured.notice).startsWith(expected)).toBe(true);
+        expect(notice.startsWith(expected)).toBe(true);
+        expect(notice).toBe(structured.notice);
+      });
+
+      it.each([
+        ['related_to', { direction: 'related_to' }, 1],
+        ['a cursor page', { direction: 'references', cursor: 'next-page' }, 93],
+        ['filters', { direction: 'references', filters: { is_oa: 'true' } }, 3],
+        ['a count equal to the tally', { direction: 'references' }, 95],
+        ['a count above the tally', { direction: 'cites' }, 405],
+      ])('stays silent on %s', async (_label, args, matched) => {
+        const { structured, text } = await walk(args, { page: pageOf(matched) });
+
+        expect(structured.notice).toBeUndefined();
+        expect(text).not.toContain('records');
+      });
+
+      it.each([
+        ['no tally fields', { id: `https://openalex.org/${SEED}`, display_name: 'Seed' }],
+        [
+          'a tally that is not a number',
+          { ...seedRecord, referenced_works_count: null, cited_by_count: '401' },
+        ],
+      ])('stays silent for a seed with %s', async (_label, seed) => {
+        const { structured } = await walk({ direction: 'references' }, { seed });
+        expect(structured.notice).toBeUndefined();
+      });
+
+      it('is absent under corpus "all" once the view matches the tally', async () => {
+        const { graphQuery, structured } = await walk(
+          { direction: 'references', corpus: 'all' },
+          { page: pageOf(95) },
+        );
+        expect(graphQuery).toContain('corpus=all');
+        expect(structured.notice).toBeUndefined();
+      });
+
+      it.each([
+        [
+          'include_pulled true',
+          { include_pulled: true },
+          'Not yet widened here, each bringing back works the default view leaves out: `corpus: "all"` (expansion-corpus works) and `include_parts: true` (components of other works).',
+        ],
+        [
+          'corpus all and include_parts true',
+          { corpus: 'all', include_parts: true },
+          'Not yet widened here, each bringing back works the default view leaves out: `include_pulled: true` (retracted, withdrawn, or removed works).',
+        ],
+        ['include_pulled false', { include_pulled: false }, ALL_THREE],
+        ['include_parts false', { include_parts: false }, ALL_THREE],
+        ['corpus expansion', { corpus: 'expansion' }, ALL_THREE],
+        ['corpus core', { corpus: 'core' }, ALL_THREE],
+        [
+          'all three widened',
+          { corpus: 'all', include_pulled: true, include_parts: true },
+          'Every works view input is already widened.',
+        ],
+      ])('names only the inputs not yet widened under %s', async (_label, view, widen) => {
+        const { structured, notice } = await walk({ direction: 'references', ...view });
+        const expected = `${references('93')} ${widen} ${TALLY}`;
+
+        expect(structured.notice).toBe(expected);
+        expect(notice).toBe(expected);
+      });
+
+      it('follows the seed-status notice and precedes the select and empty-page notices', async () => {
+        const { structured, notice } = await walk(
+          { direction: 'cites', select: ['is_oa'] },
+          {
+            seed: { ...seedRecord, is_retracted: true, is_pulled: false, pull_notice_works: [] },
+            page: pageOf(0, []),
+          },
+        );
+        const full = structured.notice as string;
+        const order = [
+          `OpenAlex marks the seed work ${SEED} as retracted.`,
+          citing('0'),
+          TALLY,
+          '`is_oa` → `open_access`',
+          'No edges for',
+        ].map((part) => full.indexOf(part));
+
+        expect(order.every((at) => at >= 0)).toBe(true);
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+        expect(notice).toBe(full);
+      });
+
+      it('formats a large tally with digit grouping and reads back literally', async () => {
+        const { structured, notice } = await walk(
+          { direction: 'cites' },
+          { seed: { ...seedRecord, cited_by_count: 1794 }, page: pageOf(1650) },
+        );
+        const expected = `The seed work ${SEED} records 1,794 citing works (\`cited_by_count\`), more than the 1,650 this walk matches. ${ALL_THREE} ${TALLY}`;
+
+        expect(structured.notice).toBe(expected);
+        expect(readMarkdown(notice)).toBe(
+          `The seed work ${SEED} records 1,794 citing works (cited_by_count), more than the 1,650 this walk matches. Not yet widened here, each bringing back works the default view leaves out: corpus: "all" (expansion-corpus works), include_pulled: true (retracted, withdrawn, or removed works), and include_parts: true (components of other works). ${TALLY}`,
+        );
+      });
+    });
+
+    it('describes the view inputs, the cursor rule, and the count notice', () => {
+      const { corpus, include_pulled, include_parts, cursor } = getCitationGraphTool.input.shape;
+      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      for (const field of [corpus, include_pulled, include_parts]) {
+        expect(field.description).toMatch(/default view/);
+        expect(field.description).toMatch(/cursor/);
+      }
+      expect(corpus.description).toMatch(/expansion/);
+      expect(include_pulled.description).toMatch(/retracted, withdrawn, or removed/);
+      expect(include_parts.description).toMatch(/components of other works/);
+      expect(cursor.description).toMatch(/corpus/);
+      const notice = getCitationGraphTool.enrichment?.notice.description ?? '';
+      expect(notice).toMatch(/referenced_works_count/);
+      expect(notice).toMatch(/cited_by_count/);
+      const echo = getCitationGraphTool.enrichment?.echo.description ?? '';
+      expect(echo).toMatch(/corpus/);
     });
   });
 
@@ -1982,8 +2456,6 @@ describe('getCitationGraphTool', () => {
       vi.useRealTimers();
     });
 
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
     const work = (id: string) =>
       Response.json({ id: `https://openalex.org/${id}`, display_name: id });
     const missing = () => new Response('<!doctype html><title>404</title>', { status: 404 });
@@ -2170,6 +2642,464 @@ describe('getCitationGraphTool', () => {
       const entry = getCitationGraphTool.errors?.find((e) => e.reason === 'entity_not_found');
       expect(entry?.when).toContain('data.fallbackFailedReason');
       expect(entry?.recovery).toContain('arXiv ID');
+    });
+  });
+
+  /**
+   * These run the real service over a routed `fetch`, so the seed lookup and the graph request
+   * are the ones that ship and the seed record reaches the tool through the service's
+   * normalization. `/works/<anything>` answers with the seed record, `/works` with the page.
+   */
+  describe('direction values and seed status through the real service (gh #148, #154)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const SEED = 'W2741809807';
+    const edge = {
+      id: 'https://openalex.org/W1',
+      display_name: 'An Edge',
+      doi: 'https://doi.org/10.1/x',
+    };
+    const onePage = { meta: { count: 1, per_page: 2, next_cursor: null }, results: [edge] };
+
+    /** Route `mockSearch` to the real service; return every URL `fetch` was asked for. */
+    async function useRealService(
+      seed: Record<string, unknown> = { id: `https://openalex.org/${SEED}`, display_name: 'Seed' },
+      page: Record<string, unknown> = onePage,
+    ): Promise<URL[]> {
+      const urls: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: unknown) => {
+          const url = new URL(String(input));
+          urls.push(url);
+          const body = url.pathname.startsWith('/works/')
+            ? seed
+            : url.pathname === '/works'
+              ? page
+              : undefined;
+          return body === undefined
+            ? Promise.reject(new Error(`unmocked fetch: ${url.href}`))
+            : Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+        }),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+      return urls;
+    }
+
+    /** One walk: the graph request's query string, and both response surfaces. */
+    async function walk(
+      direction: string,
+      extra: Record<string, unknown> = {},
+      seed?: Record<string, unknown>,
+      page?: Record<string, unknown>,
+    ) {
+      const urls = await useRealService(seed, page);
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: SEED,
+        direction,
+        select: ['doi'],
+        per_page: 2,
+        ...extra,
+      } as never);
+      return {
+        result,
+        urls,
+        graphQuery: queryOf(urls.filter((url) => url.pathname === '/works').at(-1)),
+        structured: result.structuredContent as Record<string, unknown>,
+        text: result.content.map((block) => (block.type === 'text' ? block.text : '')).join('\n'),
+      };
+    }
+
+    /** The one-edge page as `content[]` renders it with no notice, for `echo`. */
+    const pageText = (echo: string) =>
+      [
+        '**1 edge(s) — 2 per page**',
+        '',
+        '### An Edge',
+        '**ID:** https://openalex.org/W1',
+        '**DOI:** https://doi.org/10.1/x',
+        '',
+        '',
+        `**Query:** \`${echo}\``,
+        '**Total Edges:** 1',
+      ].join('\n');
+
+    describe('direction values (gh #148)', () => {
+      /** Characterization: each existing value as 0.11.2 sent and answered it. */
+      it.each([
+        ['cites', 'cites'],
+        ['cited_by', 'cited_by'],
+        ['related_to', 'related_to'],
+      ])('keeps %s byte-identical on the wire and both surfaces', async (direction, filterKey) => {
+        const { graphQuery, structured, text, result } = await walk(direction);
+
+        expect(result.isError).toBeFalsy();
+        expect(graphQuery).toBe(
+          `filter=${filterKey}%3A${SEED}&select=id%2Cdisplay_name%2Cdoi&per_page=2&cursor=*`,
+        );
+        expect(structured).toEqual({
+          meta: { count: 1, per_page: 2, next_cursor: null },
+          results: [edge],
+          echo: `seed_id="${SEED}" | direction=${direction}`,
+          totalCount: 1,
+        });
+        expect(text).toBe(pageText(`seed_id="${SEED}" | direction=${direction}`));
+      });
+
+      it.each([
+        ['citations', 'cites'],
+        ['references', 'cited_by'],
+      ])(
+        'sends %s as the %s filter, naming that filter in the echo and nowhere else',
+        async (direction, filterKey) => {
+          const { graphQuery, structured, text, result } = await walk(direction);
+          const echo = `seed_id="${SEED}" | direction=${direction} (${filterKey})`;
+
+          expect(result.isError).toBeFalsy();
+          expect(graphQuery).toBe(
+            `filter=${filterKey}%3A${SEED}&select=id%2Cdisplay_name%2Cdoi&per_page=2&cursor=*`,
+          );
+          // No notice: an alias is a value of its own, not a repair.
+          expect(structured).toEqual({
+            meta: { count: 1, per_page: 2, next_cursor: null },
+            results: [edge],
+            echo,
+            totalCount: 1,
+          });
+          expect(text).toBe(pageText(echo));
+        },
+      );
+
+      it.each([
+        ['citations', 'cites'],
+        ['citations', 'cited_by'],
+        ['citations', 'related_to'],
+        ['citations', 'cited_works'],
+        ['references', 'cites'],
+        ['references', 'cited_by'],
+        ['references', 'related_to'],
+        ['references', 'cited_works'],
+      ])(
+        'under direction %s, rejects filters key %s as reserved_filter_key before any request',
+        async (direction, reservedKey) => {
+          const result = await runToolContract(getCitationGraphTool, {
+            seed_id: SEED,
+            direction,
+            filters: { [reservedKey]: 'W1' },
+          } as never);
+
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              data: { reason: 'reserved_filter_key', reservedKey, direction },
+            },
+          });
+          expect(mockSearch).not.toHaveBeenCalled();
+        },
+      );
+
+      /** Neither is an OpenAlex filter key, so neither is the direction's to reserve. */
+      it.each(['citations', 'references'])('leaves %s unreserved as a filters key', async (key) => {
+        const { graphQuery, result } = await walk('cites', { filters: { [key]: 'W1' } });
+
+        expect(result.isError).toBeFalsy();
+        expect(graphQuery).toContain(`filter=${key}%3AW1%2Ccites%3A${SEED}`);
+      });
+
+      it('rejects a value outside the five before any request, listing them', async () => {
+        const result = await runToolContract(getCitationGraphTool, {
+          seed_id: SEED,
+          direction: 'citing',
+        } as never);
+
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.InvalidParams },
+        });
+        const text = result.content.map((block) => (block.type === 'text' ? block.text : ''));
+        expect(readMarkdown(text.join('\n'))).toContain(
+          'expected one of "citations"|"references"|"cites"|"cited_by"|"related_to"',
+        );
+        expect(mockSearch).not.toHaveBeenCalled();
+      });
+
+      it('advertises the self-describing values first, each old value as a synonym', () => {
+        const { direction } = getCitationGraphTool.input.shape;
+        expect(direction.options).toEqual([
+          'citations',
+          'references',
+          'cites',
+          'cited_by',
+          'related_to',
+        ]);
+        const field = direction.description ?? '';
+        const tool = getCitationGraphTool.description;
+        for (const text of [field, tool]) {
+          expect(text.indexOf('citations')).toBeLessThan(text.indexOf('cites'));
+          expect(text.indexOf('references')).toBeLessThan(text.indexOf('cited_by'));
+          expect(text).toMatch(/synonym/);
+        }
+      });
+    });
+
+    describe('seed status (gh #154)', () => {
+      it('asks the seed lookup for its counts and status, still a single by-ID request', async () => {
+        const { urls, result } = await walk('cites');
+
+        expect(result.isError).toBeFalsy();
+        const seedRequests = urls.filter((url) => url.pathname === `/works/${SEED}`);
+        expect(seedRequests).toHaveLength(1);
+        expect(seedRequests[0]?.searchParams.get('select')).toBe(
+          'id,display_name,cited_by_count,referenced_works_count,is_retracted,is_pulled,pull_notice_works',
+        );
+      });
+
+      const work = (id: string) => `https://openalex.org/${id}`;
+      const notice = (id: string, linkType: string) => ({
+        id: work(id),
+        display_name: `Notice ${id}`,
+        link_type: linkType,
+      });
+
+      /** Seeds as OpenAlex holds them, every notice link_type and flag combination. */
+      it.each([
+        [
+          'retracted, with its retraction notice',
+          'W2905407753',
+          {
+            is_retracted: true,
+            is_pulled: true,
+            pull_notice_works: [notice('W4255861714', 'retraction')],
+          },
+          'OpenAlex marks the seed work W2905407753 as retracted. Notice: W4255861714 (retraction).',
+        ],
+        [
+          'retracted but not pulled, with no notice',
+          'W3012455685',
+          { is_retracted: true, is_pulled: false, pull_notice_works: [] },
+          'OpenAlex marks the seed work W3012455685 as retracted.',
+        ],
+        [
+          'retracted, with a withdrawal notice',
+          'W2024182816',
+          {
+            is_retracted: true,
+            is_pulled: true,
+            pull_notice_works: [notice('W3016724757', 'withdrawal')],
+          },
+          'OpenAlex marks the seed work W2024182816 as retracted. Notice: W3016724757 (withdrawal).',
+        ],
+        [
+          'retracted, with two notices',
+          'W1982261211',
+          {
+            is_retracted: true,
+            is_pulled: true,
+            pull_notice_works: [
+              notice('W2008100079', 'retraction'),
+              notice('W2592222166', 'retraction'),
+            ],
+          },
+          'OpenAlex marks the seed work W1982261211 as retracted. Notices: W2008100079 (retraction), W2592222166 (retraction).',
+        ],
+        [
+          'pulled but not retracted, with no notice',
+          'W2165249494',
+          { is_retracted: false, is_pulled: true, pull_notice_works: [] },
+          'OpenAlex marks the seed work W2165249494 as withdrawn or removed.',
+        ],
+        [
+          'pulled but not retracted, with a withdrawal notice',
+          'W2561294066',
+          {
+            is_retracted: false,
+            is_pulled: true,
+            pull_notice_works: [notice('W3200656678', 'withdrawal')],
+          },
+          'OpenAlex marks the seed work W2561294066 as withdrawn or removed. Notice: W3200656678 (withdrawal).',
+        ],
+        [
+          'pulled but not retracted, with a removal notice',
+          'W1993083361',
+          {
+            is_retracted: false,
+            is_pulled: true,
+            pull_notice_works: [notice('W2015213791', 'removal')],
+          },
+          'OpenAlex marks the seed work W1993083361 as withdrawn or removed. Notice: W2015213791 (removal).',
+        ],
+      ])('names a seed %s on both surfaces', async (_label, seedId, status, expected) => {
+        // Asked for by its own ID: answered with another, the seed would read as merged (gh #155).
+        const { structured, text, result } = await walk(
+          'cites',
+          { seed_id: seedId },
+          {
+            id: work(seedId),
+            display_name: 'Seed',
+            ...status,
+          },
+        );
+
+        expect(result.isError).toBeFalsy();
+        expect(structured.notice).toBe(expected);
+        expect(quotedNotice(text).quoted).toBe(expected);
+        expect(readMarkdown(quotedNotice(text).quoted)).toBe(expected);
+        // The edges are reported as they are: the status describes the seed alone.
+        expect(structured.results).toEqual([edge]);
+        expect(structured.totalCount).toBe(1);
+      });
+
+      /**
+       * The flags are the status. A notice link on a work neither flag marks (OpenAlex holds such
+       * links, e.g. W3046275966 → W4367186202) is no sign the seed is retracted, and a record
+       * without the fields says nothing either way.
+       */
+      it.each([
+        ['both flags false', { is_retracted: false, is_pulled: false, pull_notice_works: [] }],
+        [
+          'both flags false beside a linked notice',
+          {
+            is_retracted: false,
+            is_pulled: false,
+            pull_notice_works: [notice('W4367186202', 'retraction')],
+          },
+        ],
+        ['no status fields', {}],
+      ])('adds nothing for a seed with %s', async (_label, status) => {
+        const { structured, text } = await walk(
+          'cites',
+          {},
+          {
+            id: work(SEED),
+            display_name: 'Seed',
+            ...status,
+          },
+        );
+        const echo = `seed_id="${SEED}" | direction=cites`;
+
+        expect(structured).toEqual({
+          meta: { count: 1, per_page: 2, next_cursor: null },
+          results: [edge],
+          echo,
+          totalCount: 1,
+        });
+        expect(text).toBe(pageText(echo));
+      });
+
+      const retracted = {
+        id: work('W2626778328'),
+        display_name: 'Seed',
+        is_retracted: true,
+        is_pulled: true,
+        pull_notice_works: [notice('W4255861714', 'retraction')],
+      };
+      const status =
+        'OpenAlex marks the seed work W2626778328 as retracted. Notice: W4255861714 (retraction).';
+
+      it('follows the arXiv notice and precedes the select and empty-page notices', async () => {
+        const { structured, text } = await walk(
+          'references',
+          { seed_id: 'arXiv:1706.03762v7', select: ['is_oa'], per_page: 150 },
+          retracted,
+          { meta: { count: 0, per_page: 100, next_cursor: null }, results: [] },
+        );
+        const full = structured.notice as string;
+        const order = [
+          'using per_page 100.',
+          'Version v7 was dropped',
+          status,
+          '`is_oa` → `open_access`',
+          'No edges for',
+        ].map((part) => full.indexOf(part));
+
+        expect(order.every((at) => at >= 0)).toBe(true);
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+        expect(quotedNotice(text).quoted).toBe(full);
+      });
+
+      it('stays on a cursor page, ahead of the exhausted-walk notice', async () => {
+        const { structured } = await walk(
+          'cites',
+          { seed_id: 'W2626778328', cursor: 'next-page' },
+          retracted,
+          { meta: { count: 3, per_page: 2, next_cursor: null }, results: [] },
+        );
+
+        expect(readMarkdown(structured.notice as string)).toBe(
+          `${status} Pagination exhausted for seed_id="W2626778328" | direction=cites — the previous page held the last edge, so this one came back empty. Stop paging rather than broadening filters or changing direction.`,
+        );
+      });
+
+      /** A notice is authored Markdown, so the OpenAlex text it repeats is escaped in it. */
+      it('reads OpenAlex text in the notice back literally on both surfaces', async () => {
+        const { structured, text } = await walk(
+          'cites',
+          {},
+          {
+            id: work('W2_[x](https://evil.test)'),
+            display_name: 'Seed',
+            is_retracted: true,
+            is_pulled: true,
+            pull_notice_works: [
+              { id: work('W3 *em* <b>b</b>'), display_name: 'n', link_type: 'retraction `c` ~d~' },
+            ],
+          },
+        );
+        const expected =
+          'OpenAlex marks the seed work W2_[x](https://evil.test) as retracted. Notice: W3 *em* <b>b</b> (retraction `c` ~d~).';
+
+        const markdown = text
+          .split('\n')
+          .filter((line) => line.startsWith('>'))
+          .join('\n');
+        expect(quotedNotice(text).quoted).toBe(structured.notice);
+        const markup = ['emphasis', 'strong', 'delete', 'html', 'inlineCode'];
+        expect(nodeTypes(markdown).filter((t) => markup.includes(t))).toEqual([]);
+        expect(nonAutolinks(markdown)).toEqual([]);
+        expect(readMarkdown(markdown)).toBe(expected);
+      });
+
+      it('describes the seed-status notice', () => {
+        const description = getCitationGraphTool.enrichment?.notice.description ?? '';
+        expect(description).toMatch(/seed work is retracted/);
+        expect(description).toMatch(/withdrawn or removed/);
+      });
+
+      /**
+       * The graph page's default projection is the works default, so a record carries its
+       * retraction and pull status on both surfaces without a `select`.
+       */
+      it('returns retraction and pull status on a default graph page', async () => {
+        const flagged = {
+          id: 'https://openalex.org/W2905407753',
+          display_name: 'A retracted work',
+          is_retracted: true,
+          is_pulled: true,
+          pull_notice_works: [notice('W4255861714', 'retraction')],
+        };
+        const { urls, structured, text } = await walk('cites', { select: undefined }, undefined, {
+          meta: { count: 1, per_page: 2, next_cursor: null },
+          results: [flagged],
+        });
+
+        expect(urls.at(-1)?.searchParams.get('select')).toBe(
+          'id,display_name,doi,publication_year,type,cited_by_count,is_retracted,is_pulled,pull_notice_works,open_access,primary_topic,primary_location,best_oa_location',
+        );
+        expect(structured.results).toEqual([flagged]);
+        expect(text).toContain('**Is Retracted:** true');
+        expect(text).toContain('**Is Pulled:** true');
+        expect(text).toContain(
+          '- [0] id: https://openalex.org/W4255861714, display_name: Notice W4255861714, link_type: retraction',
+        );
+      });
     });
   });
 });

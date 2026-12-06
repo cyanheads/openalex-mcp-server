@@ -9,6 +9,7 @@ import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils'
 import { getServerConfig } from '@/config/server-config.js';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
+import { idMerge, mergedIdNotice, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
 import { clampCount, countSchema, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
 import {
   buildRecordPage,
@@ -23,10 +24,16 @@ import {
   recordSelectStringConversion,
   selectInput,
 } from '@/mcp-server/tools/select-input.js';
+import {
+  type WorksViewInput,
+  worksOnlyFailure,
+  worksView,
+  worksViewParts,
+} from '@/mcp-server/tools/works-view-input.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
 import { quoteCallerText } from '@/services/openalex/filter-values.js';
 import { getOpenAlexService, selectRecordKey } from '@/services/openalex/openalex-service.js';
-import { ENTITY_TYPES } from '@/services/openalex/types.js';
+import { CORPUS_VALUES, ENTITY_TYPES } from '@/services/openalex/types.js';
 
 const PER_PAGE_CAP = 100;
 const PER_PAGE_DEFAULT = 25;
@@ -49,7 +56,7 @@ const filterStringConversions = createCounter(
   '{conversion}',
 );
 
-type SearchEchoInput = {
+type SearchEchoInput = WorksViewInput & {
   entity_type: string;
   id?: string | undefined;
   query?: string | undefined;
@@ -79,6 +86,7 @@ function searchOnlyParams(input: SearchEchoInput): { name: string; rendered: str
   if (input.filters && Object.keys(input.filters).length > 0) {
     parts.push({ name: 'filters', rendered: `filters=${JSON.stringify(input.filters)}` });
   }
+  parts.push(...worksViewParts(input));
   if (input.sort) parts.push({ name: 'sort', rendered: `sort=${JSON.stringify(input.sort)}` });
   if (input.sample !== undefined) {
     parts.push({ name: 'sample', rendered: `sample=${input.sample}` });
@@ -129,7 +137,7 @@ function hasNextPage(page: number, perPage: number, reachable: number): boolean 
 
 export const searchEntitiesTool = tool('openalex_search_entities', {
   description:
-    'Search, filter, sort, or retrieve by ID. Covers all OpenAlex entity types (works, authors, sources, institutions, topics, keywords, publishers, funders, awards). Pass `id` to retrieve a single entity; on works it also takes an arXiv ID, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Otherwise, use `query` and/or `filters` for discovery. Filters take a record object; an unambiguous native string such as "primary_location.source.issn:0920-8542" is also accepted when enabled and disclosed in `notice`. Native clauses split on commas outside paired double quotes and the first colon; duplicate keys and bare fragments are rejected. Any filter value sent unquoted must have paired double quotes; balanced search phrases remain valid. Supports keyword search with boolean operators, exact phrase matching, AI semantic search, and seeded random samples. On works, wildcards (`*`, `?`) need search_mode "exact" or a `.search.exact` filter, and a `*` needs three characters before it. Use openalex_resolve_name to resolve names to IDs before filtering. Searches and ID lookups return a curated set of fields by default; pass `select` (an array, or a comma-separated string) to override with specific fields, or `["*"]` for the full record. A page holds `per_page` records and `next_cursor` continues it — semantic search and a seeded `sample` continue with `page` instead; an `id` lookup returns every selected array whole, and `slice` pages one array by count.',
+    'Search, filter, sort, or retrieve by ID. Covers all OpenAlex entity types (works, authors, sources, institutions, topics, keywords, publishers, funders, awards). Pass `id` to retrieve a single entity; on works it also takes an arXiv ID, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Otherwise, use `query` and/or `filters` for discovery. Filters take a record object; an unambiguous native string such as "primary_location.source.issn:0920-8542" is also accepted when enabled and disclosed in `notice`. Native clauses split on commas outside paired double quotes and the first colon; duplicate keys and bare fragments are rejected. Any filter value sent unquoted must have paired double quotes; balanced search phrases remain valid. Supports keyword search with boolean operators, exact phrase matching, AI semantic search, and seeded random samples. On works, wildcards (`*`, `?`) need search_mode "exact" or a `.search.exact` filter, and a `*` needs three characters before it. Use openalex_resolve_name to resolve names to IDs before filtering. Searches and ID lookups return a curated set of fields by default; pass `select` (an array, or a comma-separated string) to override with specific fields, or `["*"]` for the full record. A page holds `per_page` records and `next_cursor` continues it — semantic search and a seeded `sample` continue with `page` instead; an `id` lookup returns every selected array whole, and `slice` pages one array by count. A works list draws from OpenAlex\'s default view, which leaves out the expansion corpus, pulled (retracted, withdrawn, or removed) works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it.',
   sourceUrl:
     'https://github.com/cyanheads/openalex-mcp-server/blob/main/src/mcp-server/tools/definitions/search-entities.tool.ts',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -245,6 +253,13 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         'Name a top-level array field of that record, such as authorships, author_list, referenced_works, or locations; openalex_describe_fields(entity_type, "select") lists the field names.',
     },
     {
+      reason: 'works_only_input',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A list request (no `id`) on an entity_type other than works set `corpus`, `include_pulled`, or `include_parts` — `false` included — which OpenAlex accepts on works only.',
+      recovery:
+        'Drop corpus, include_pulled, and include_parts, or set entity_type to works: only works have an expansion corpus, pulled works, and components. An `id` lookup ignores them.',
+    },
+    {
       reason: 'id_type_mismatch',
       code: JsonRpcErrorCode.ValidationError,
       when: '`id` is a native OpenAlex ID whose letter names another entity type than `entity_type`, or a concept ID (C…), a type this server does not serve.',
@@ -307,10 +322,10 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, a body that was empty, HTML, or unparseable JSON, or a semantic search whose query embedding failed upstream (HTTP 400 `Failed to embed query:`, or semantic search not configured).',
+      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, a body that was empty, HTML, or unparseable JSON, a redirect that loops or points to a non-http(s) location, or a semantic search whose query embedding failed upstream (HTTP 400 `Failed to embed query:`, or semantic search not configured).',
       retryable: true,
       recovery:
-        'Wait and retry; check https://openalex.org for service status if the outage persists.',
+        'Wait and retry; check https://openalex.org for service status if the outage persists. A failed redirect is not retryable: reach the entity by another of its identifiers or a search.',
       thrownBy: 'service',
     },
     {
@@ -442,7 +457,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .min(1)
       .optional()
       .describe(
-        'Retrieve a single entity by ID. Supports: OpenAlex ID ("W2741809807", or its OpenAlex record-page or API URL such as "https://openalex.org/works/W2741809807" or "https://api.openalex.org/works/W2741809807"), whose letter must name `entity_type` — W works, A authors, S sources, I institutions, T topics, P publishers, F funders, G awards; DOI ("10.1038/nature12373"; under entity_type "funders", a funder\'s Crossref Funder Registry DOI such as "10.13039/100000001"), ORCID ("0000-0002-1825-0097"), ROR ("https://ror.org/00hx57361" — one ROR can name an institution, a funder, and a publisher, and `entity_type` picks which), PMID ("12345678" or "https://pubmed.ncbi.nlm.nih.gov/12345678"), PMCID ("PMC1234567" or a PubMed Central URL such as "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/"), ISSN ("1234-5678"). Under entity_type "works" an arXiv ID is also accepted ("1706.03762", "hep-th/9901001", "arXiv:1706.03762", an arxiv.org /abs/ or /pdf/ URL, or its DOI "10.48550/arXiv.1706.03762"); a version suffix is dropped and named in `notice`. Under any other entity_type the `id` is sent as written. Keywords are identified by slug rather than a native ID — pass either the slug ("groundwater") or the URL a search returns ("https://openalex.org/keywords/groundwater"). When provided, `query`, `search_mode`, `filters`, `sort`, `sample`, and `seed` are not applied — the returned record is the entity at that ID regardless of them, and the response `notice` names any you passed. `select` still applies: the curated per-entity-type default is returned unless you pass `select` (use `["*"]` for the complete record). Every selected array returns whole; `slice` pages a long one by count. To filter, drop `id` and search. Use openalex_resolve_name to find the ID if unknown.',
+        'Retrieve a single entity by ID. Supports: OpenAlex ID ("W2741809807", or its OpenAlex record-page or API URL such as "https://openalex.org/works/W2741809807" or "https://api.openalex.org/works/W2741809807"), whose letter must name `entity_type` — W works, A authors, S sources, I institutions, T topics, P publishers, F funders, G awards; DOI ("10.1038/nature12373"; under entity_type "funders", a funder\'s Crossref Funder Registry DOI such as "10.13039/100000001"), ORCID ("0000-0002-1825-0097"), ROR ("https://ror.org/00hx57361" — one ROR can name an institution, a funder, and a publisher, and `entity_type` picks which), PMID ("12345678" or "https://pubmed.ncbi.nlm.nih.gov/12345678"), PMCID ("PMC1234567" or a PubMed Central URL such as "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/"), ISSN ("1234-5678"). Under entity_type "works" an arXiv ID is also accepted ("1706.03762", "hep-th/9901001", "arXiv:1706.03762", an arxiv.org /abs/ or /pdf/ URL, or its DOI "10.48550/arXiv.1706.03762"); a version suffix is dropped and named in `notice`. Under any other entity_type the `id` is sent as written. Keywords are identified by slug rather than a native ID — pass either the slug ("groundwater") or the URL a search returns ("https://openalex.org/keywords/groundwater"). When provided, `query`, `search_mode`, `filters`, `corpus`, `include_pulled`, `include_parts`, `sort`, `sample`, and `seed` are not applied — the returned record is the entity at that ID regardless of them, and the response `notice` names any you passed. `select` still applies: the curated per-entity-type default is returned unless you pass `select` (use `["*"]` for the complete record). Every selected array returns whole; `slice` pages a long one by count. To filter, drop `id` and search. Use openalex_resolve_name to find the ID if unknown.',
       ),
     query: z
       .string()
@@ -461,6 +476,24 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .optional()
       .describe(
         'Filter criteria as field:value pairs. AND across fields (multiple keys). OR within field: pipe-separate ("us|gb"). NOT: prefix "!" ("!us"). Range: "2020-2024". Comparison: ">100", "<50". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. AND within same field: "+"-separate ("us+gb"); inside a `.search` value, a DOI, a date (a timestamp\'s "+00:00" offset), a URL field such as landing_page_url, an exactly matched name (display_name, awards.funder_display_name — "C++", "Erasmus+"), a biblio field (issue "1+2"), or awards.funder_award_id, "+" is a literal character. A value cannot mix "|" with an AND operator — a "+", or a space between values on an ID, code, or `language` key (a space inside a language name is part of the name, and a country field never reads a space as AND) — OpenAlex splits it on "|" first and drops every alternative that ANDs more than one value, so such a value is rejected; put the AND in a second key instead ("institutions.country_code": "US" beside "authorships.institutions.country_code": "DE|FR" on works). On a field matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, biblio fields), a space is part of the value: "New York", "!New York", and "New York|Boston" match as written, but quotes around one "|" alternative make that alternative match nothing. A comma is part of such a value too ("University of California, Berkeley" on raw_affiliation_strings): a value holding one is sent as one quoted phrase, its "+" a literal character. A value sent as a quoted phrase cannot contain a double quote of its own. A multi-word value there cannot be ANDed with another ("New York+Boston" matches nothing); to require two funders or institutions, AND their IDs (awards.funder_id, authorships.institutions.id). Country fields (keys ending in country_code, country_codes, or countries) take ISO 3166-1 alpha-2 codes ("DE"): an alpha-3 code ("DEU"), numeric code ("276"), or English name ("Germany", "South Korea") is converted, "UK" becomes "GB", and a value that cannot be a country code is rejected. A space there is part of a name, never a separator: "South Korea|Japan" ORs two countries, and "DE US" is rejected. `language` takes ISO 639-1 codes ("en"): an ISO 639-2 code ("eng") or English name ("English") is converted. Two keys that resolve to the same upstream field (an alias and its canonical name, e.g. `year` and `publication_year`) are both applied and AND\'d, so they narrow rather than override each other. On works, a `.search` filter that has a `.search.exact` form (abstract, default, display_name, fulltext, title, title_abstract_keywords, title_and_abstract) refuses `*` and `?`: put the wildcard in the `.search.exact` key (title.search.exact). keyword.search, raw_affiliation_strings.search, and raw_author_name.search take wildcards as written. A `*` needs three characters before it in any `.search` value. Use OpenAlex IDs (not names) for entity filters — resolve names first. Common keys: `openalex` (filter by entity ID, e.g. {"openalex": "W123|W456"}), `cites` (works citing a given work), `publication_year` (range "2020-2024"), `authorships.author.id`, `type`, `is_oa`. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected.',
+      ),
+    corpus: z
+      .enum(CORPUS_VALUES)
+      .optional()
+      .describe(
+        'Which works corpus a works list draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" lists only expansion works; "all" lists core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it, since a single work answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
+      ),
+    include_pulled: z
+      .boolean()
+      .optional()
+      .describe(
+        "true brings back pulled works — retracted, withdrawn, or removed — which OpenAlex's default view leaves out of works lists under every `corpus`; false keeps them out even where a filter would bring them back (`is_retracted`, `is_pulled`, `pull_notice_works`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it. A `cursor` does not carry it: send the same value on every page.",
+      ),
+    include_parts: z
+      .boolean()
+      .optional()
+      .describe(
+        "true brings back components of other works — a figure or data file with its own DOI, a book's front matter, single records of a data series — which OpenAlex's default view leaves out of works lists; false keeps them out even where a filter would bring them back (`has_parent_work`, `parent_works`, `lineage`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it. A `cursor` does not carry it: send the same value on every page.",
       ),
     sort: z
       .string()
@@ -483,7 +516,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .min(1)
       .optional()
       .describe(
-        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for page 1. Keyword and exact modes only — semantic search walks its candidates with `page`, and a `cursor` sent with it is rejected.',
+        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for page 1. Keyword and exact modes only — semantic search walks its candidates with `page`, and a `cursor` sent with it is rejected. A cursor does not carry `corpus`, `include_pulled`, or `include_parts`: send the values the first page used with every cursor.',
       ),
     page: z
       .number()
@@ -547,6 +580,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
           .describe(
             'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists — always under semantic search and `sample`, which continue with `page` — except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page.',
           ),
+        merged_ids: mergedIdsOutputSchema,
       })
       .describe('Result metadata including pagination.'),
     results: z
@@ -583,14 +617,14 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     echo: z
       .string()
       .describe(
-        'Compact echo of the criteria that actually ran (entity_type, query, filters, sort, search_mode) — surfaces what was searched when results are empty. An `id` lookup echoes entity_type and id alone, because the search criteria are not applied on that path.',
+        'Compact echo of the criteria that actually ran (entity_type, query, filters, corpus, include_pulled, include_parts, sort, search_mode) — surfaces what was searched when results are empty. An `id` lookup echoes entity_type and id alone, because the search criteria are not applied on that path.',
       ),
     totalCount: z.number().describe('Total results matching the query/filters across all pages.'),
     notice: z
       .string()
       .optional()
       .describe(
-        "Guidance notice. Set when per_page, sample, or slice.limit was clamped (requested and applied sizes), a native filter string was converted, the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID's version was dropped or the ID was found by its billed landing-page lookup, a first call has no matches, a continuation is exhausted, an id lookup ignores search criteria, semantic search reports a candidate total and whether a later `page` holds more, a sample draws more than one page (the next `page`, its last page, or that `seed` makes it pageable), an author array is possibly capped (100 list entries or 5,000 stored singleton entries), a slice offset is past the end, or slice replaces select. Absent otherwise.",
+        "Guidance notice. Set when per_page, sample, or slice.limit was clamped (requested and applied sizes), a native filter string was converted, the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID's version was dropped or the ID was found by its billed landing-page lookup, an `id` lookup was answered by the record its OpenAlex ID was merged into (naming both IDs; a list page reports merged IDs in `meta.merged_ids` instead), a first call has no matches, a continuation is exhausted, an id lookup ignores search criteria, semantic search reports a candidate total and whether a later `page` holds more, a sample draws more than one page (the next `page`, its last page, or that `seed` makes it pageable), an author array is possibly capped (100 list entries or 5,000 stored singleton entries), a slice offset is past the end, or slice replaces select. Absent otherwise.",
       ),
     budget: z
       .object({
@@ -774,6 +808,9 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
           { sample: input.sample, page: input.page, perPage: sentPerPage, maxRecords: SAMPLE_MAX },
         );
       }
+
+      const worksOnly = worksOnlyFailure(input.entity_type, input, 'works lists');
+      if (worksOnly) throw ctx.fail('works_only_input', worksOnly.message, worksOnly.data);
     }
 
     const semantic = input.search_mode === 'semantic';
@@ -823,6 +860,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         query: input.query,
         searchMode: input.search_mode,
         filters: input.filters,
+        ...worksView(input),
         sort: input.sort,
         select: slice ? [slice.field] : input.select?.value,
         perPage: pageSize.applied,
@@ -861,6 +899,9 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     // landing-page lookup); only an `id` lookup carries `arxiv`.
     const arxivNotice = result.arxiv && arxivResolutionNotice(result.arxiv);
     if (arxivNotice) notices.push(arxivNotice);
+    // OpenAlex answers a merged-away ID with the surviving record and says nothing of it.
+    const merge = input.id && result.results[0] && idMerge(input.id, result.results[0].id);
+    if (merge) notices.push(mergedIdNotice(merge));
 
     // An `id` lookup always returns its one record or throws, so it never reaches the
     // empty-results notice — the two branches are exclusive, and the dropped-parameter
@@ -936,6 +977,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         count: result.meta.count,
         per_page: result.meta.per_page,
         next_cursor: result.meta.next_cursor,
+        ...(result.meta.merged_ids && { merged_ids: result.meta.merged_ids }),
       },
       noun: RESULT_NOUN,
       echo,

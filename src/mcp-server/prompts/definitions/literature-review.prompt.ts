@@ -53,7 +53,7 @@ Follow this workflow using the OpenAlex tools:
 
 3. **Identify key papers** — Re-run the step 2 search with sort: "-cited_by_count" to surface landmark works, keeping the topical filters in place: an explicit sort replaces relevance ranking, so without them you get the most-cited works in the catalog rather than in "${args.topic}". Then call openalex_search_entities with id and a select naming the fields you need (e.g. ["abstract", "author_list", "primary_location"]) for the most important ones — an id lookup on its own returns the curated default projection. author_list gives each author's name, ID, and ORCID; select authorships instead when you need affiliations, at several times the size. The lookup returns author_list whole, which runs to thousands of entries on a large collaboration; to read it in parts, page it with slice: {"field": "author_list", "offset": 0, "limit": 100} on the same id, then make the next call each response's windows entry names until it is null.
 
-4. **Trace citations** — For each key paper, use openalex_get_citation_graph with direction "cites" to find subsequent work that cites it, and direction "cited_by" to find foundational work it references.
+4. **Trace citations** — For each key paper, use openalex_get_citation_graph with direction "citations" to find subsequent work that cites it, and direction "references" to find foundational work it references.
 
 5. **Analyze the landscape** — Use openalex_analyze_trends to understand:
    - Publication volume over time (group_by: publication_year)

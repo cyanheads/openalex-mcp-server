@@ -8,6 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
+import { idMerge, mergedIdNotice } from '@/mcp-server/tools/merged-ids.js';
 import { codeSpan, joinNotices } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
@@ -199,10 +200,10 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, or a body that was empty, HTML, or unparseable JSON.',
+      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, a body that was empty, HTML, or unparseable JSON, or a redirect that loops or points to a non-http(s) location.',
       retryable: true,
       recovery:
-        'Wait and retry; check https://openalex.org for service status if the outage persists.',
+        'Wait and retry; check https://openalex.org for service status if the outage persists. A failed redirect is not retryable: reach the entity by another of its identifiers or a search.',
       thrownBy: 'service',
     },
     {
@@ -399,7 +400,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when an identifier query was passed name-search parameters that do not apply to it, when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
+        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
       ),
     budget: z
       .object({
@@ -541,6 +542,11 @@ export const resolveNameTool = tool('openalex_resolve_name', {
 
     const arxivNotice = arxiv && arxivResolutionNotice(arxiv);
     if (arxivNotice) notices.push(arxivNotice);
+
+    // OpenAlex answers a merged-away ID with the surviving record and says nothing of it.
+    const [record] = results;
+    const merge = record && idMerge(input.query, record.id);
+    if (merge) notices.push(mergedIdNotice(merge));
 
     if (results.length === 0) {
       if (identifier.scheme === 'arxiv') {

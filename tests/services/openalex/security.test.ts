@@ -781,6 +781,44 @@ describe('Security — graph, trend, and refusal echoes keep caller text on one 
     expect(forgesHeading(textOf(result))).toBe(false);
   });
 
+  /**
+   * `rank_by.field` names the statistic OpenAlex returns, so it reaches the echo, every group's
+   * metric name in `content[]`, the heading, and the ranking notice. (gh #151)
+   */
+  it('analyze trends: JSON-encodes rank_by and keeps the metric name it yields inert', async () => {
+    const metricName = 'sum_cited_by_count\n# Injected rank_by';
+    stubOpenAlex(seedWork, {
+      meta: { count: 1, groups_count: 1 },
+      group_by: [{ key: 'article', key_display_name: 'article', count: 1, [metricName]: 5 }],
+    });
+    const { initOpenAlexService } = await import('@/services/openalex/openalex-service.js');
+    initOpenAlexService();
+    const { analyzeTrendsTool } = await import(
+      '@/mcp-server/tools/definitions/analyze-trends.tool.js'
+    );
+
+    const result = await runToolContract(analyzeTrendsTool, {
+      entity_type: 'works',
+      group_by: 'type',
+      rank_by: { field: 'cited_by_count\n# Injected rank_by', stat: 'sum' },
+      per_page: 1,
+    });
+
+    expect(result.isError).toBeFalsy();
+    const { echo, notice, groups } = result.structuredContent as {
+      echo: string;
+      notice: string;
+      groups: { metric?: unknown }[];
+    };
+    expect(echo).toContain('rank_by={"field":"cited_by_count\\n# Injected rank_by","stat":"sum"}');
+    expect(echo).not.toMatch(/[\r\n]/);
+    expect(groups[0]?.metric).toEqual({ name: metricName, value: 5 });
+    expect(notice).toContain('Showing the top 1 groups by sum_cited_by_count');
+    expect(linesOf(result)).toContain(`Query: ${echo}`);
+    expect(linesOf(result)).toContain('# Injected rank_by 5');
+    expect(forgesHeading(textOf(result))).toBe(false);
+  });
+
   it('citation graph: JSON-encodes the seed_id a seed lookup could not resolve', async () => {
     stubOpenAlex({ display_name: 'No ID' }, emptyPage);
     const { initOpenAlexService } = await import('@/services/openalex/openalex-service.js');
@@ -1905,6 +1943,67 @@ describe('Security — provider text reaching both surfaces (gh #76)', () => {
     expect(rendered).toContain('- Listy Source (https://openalex.org/S2): 1');
     expect(rendered).toContain('[ref]: http://x.test (https://openalex.org/S3): 1');
   });
+
+  /**
+   * A multi-field group_by renders its levels as nested bullets, so a provider label opens a
+   * bullet's content at every depth, where block syntax applies again. (gh #150)
+   */
+  it('analyze_trends: nested labels at a bullet start stay text; keys stay byte-identical', async () => {
+    const groups = [
+      {
+        key: 'https://openalex.org/S1',
+        key_display_name: '# Journal &constructor; *Ann* <genus>',
+        count: 2,
+        groups: [
+          {
+            key: 'https://openalex.org/types/article',
+            key_display_name: '- Listy Source',
+            count: 1,
+            groups: [{ key: '[ref]: http://x.test', key_display_name: null, count: 1 }],
+          },
+          { key: '> quoted', key_display_name: '> quoted', count: 1, groups: [] },
+        ],
+      },
+    ];
+    vi.mocked(globalThis.fetch).mockImplementationOnce(async () =>
+      Response.json({ meta: { count: 2, groups_count: 1 }, group_by: groups }),
+    );
+    const { analyzeTrendsTool } = await import(
+      '@/mcp-server/tools/definitions/analyze-trends.tool.js'
+    );
+    const result = await runToolContract(analyzeTrendsTool, {
+      entity_type: 'works',
+      group_by: 'primary_location.source.id,type,language',
+    });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      groups: [
+        {
+          key: 'https://openalex.org/S1',
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              groups: [{ key: '[ref]: http://x.test', key_display_name: null, count: 1 }],
+            },
+            { key: '> quoted', groups: [] },
+          ],
+        },
+      ],
+    });
+
+    const markdown = contentText(result);
+    expectInertMarkdown(result);
+    const types = nodeTypes(markdown);
+    expect(types).not.toContain('heading');
+    expect(types.filter((t) => t === 'listItem')).toHaveLength(4);
+    const rendered = renderedText(markdown);
+    expect(rendered).toContain(
+      '# Journal &constructor; *Ann* <genus> (https://openalex.org/S1): 2',
+    );
+    expect(rendered).toContain('- Listy Source (https://openalex.org/types/article): 1');
+    expect(rendered).toContain('[ref]: http://x.test: 1');
+    expect(rendered).toContain('> quoted: 1');
+  });
 });
 
 /**
@@ -2460,4 +2559,66 @@ describe('Security — numeric ranges and filters records run in linear time (gh
       });
     },
   );
+});
+
+/**
+ * `idMerge` reads the caller's `id`, `seed_id`, or `resolve_name` query as a native OpenAlex ID
+ * after every singleton lookup, so each shape that reaches its own pattern — a digit run that
+ * never ends, a zero run, a letter run — is timed beside the URL forms it reduces first. The
+ * returned ID is a well-formed record ID, so only the requested text grows. (gh #155)
+ */
+describe('Security — merged-ID comparison runs in linear time (gh #155)', () => {
+  const SHAPES: [string, (size: number) => string, number][] = [
+    ['a digit run that never ends', (n) => `W${'1'.repeat(n - 2)}x`, 5_000],
+    ['a zero run before the digits', (n) => `W${'0'.repeat(n - 11)}4298487478`, 5_000],
+    ['a zero run that never ends', (n) => `W${'0'.repeat(n - 2)}x`, 5_000],
+    ['a letter run', (n) => build('W', n), 1_250],
+    [
+      'a URL digit run that never ends',
+      (n) => `https://openalex.org/W${'1'.repeat(n - 22)}x`,
+      5_000,
+    ],
+    ['blank and CRLF runs around an ID', (n) => `${build('  \r\n', n - 11)}W4298487478`, 1_250],
+  ];
+
+  it.each(SHAPES)('idMerge: %s', { timeout: 60_000 }, async (_label, make, from) => {
+    const { idMerge } = await import('@/mcp-server/tools/merged-ids.js');
+    expectLinearCpuTime(from, (size) =>
+      cpuMsPerCall((requested) => idMerge(requested, 'https://openalex.org/W83951533'), make(size)),
+    );
+  });
+});
+
+/**
+ * Error text that quotes an upstream URL is redacted before it reaches the caller, and the URL in
+ * it can carry caller-sized text (a long filter, an `id`), so each shape is timed with
+ * `expectLinearCpuTime`. Only the digit run carries the span past 80k characters, where Bun's
+ * regex engine can switch modes.
+ */
+describe('Security — error-message URL redaction runs in linear time', () => {
+  /** A query string of exactly `size` characters, each param keyed `k<n>`. */
+  const keyedQuery = (size: number): string => {
+    let query = '';
+    for (let n = 0; query.length < size; n++) query += `k${n}=&`;
+    return query.slice(0, size);
+  };
+  const SHAPES: [string, (size: number) => string, number][] = [
+    ['a long query', (n) => `https://a.test/x?${keyedQuery(n)}`, 1_250],
+    ['a long query beside caller params', (n) => `https://a.test/x?${build('q=&z=&', n)}`, 1_250],
+    [
+      'one long URL in a sentence',
+      (n) => `Fetch failed for https://api.openalex.org/works?filter=${'1'.repeat(n)}. Status: 500`,
+      5_000,
+    ],
+    ['many URLs', (n) => build('https://a.test/x?api_key=k&q=1, ', n), 1_250],
+    ['a URL ending a clause', (n) => `https://api.openalex.org/W1${build('.,;)]!', n)}`, 1_250],
+    ['a marked-up URL token', (n) => `https://api.openalex.org/W1${build('.,;)]!', n)}x`, 1_250],
+    ['one long line, then a break', (n) => `${build('§1 https://a.test/x ', n)}\ny`, 1_250],
+    ['breaks throughout', (n) => `https://a.test/x${build('  \r\n', n)}`, 1_250],
+  ];
+
+  it.each(SHAPES)('redactUrlsInMessage: %s', { timeout: 0 }, async (_label, make, from) => {
+    const { redactUrlsInMessage } = await import('@/services/openalex/url-redaction.js');
+    expectLinearCpuTime(from, (size) => cpuMsPerCall(redactUrlsInMessage, make(size)));
+  });
 });

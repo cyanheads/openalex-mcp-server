@@ -33,6 +33,7 @@ import {
   utf8Bytes,
   workWithAuthorships,
 } from '../../../helpers/openalex-records.js';
+import { queryOf, quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
 const mockConfig = vi.hoisted(() => ({
@@ -2992,8 +2993,6 @@ describe('searchEntitiesTool', () => {
       vi.unstubAllGlobals();
     });
 
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
     const bare = (id: string) => id.replace('https://openalex.org/', '');
 
     type Window = {
@@ -3933,14 +3932,6 @@ describe('searchEntitiesTool', () => {
    * the caller's text reads back as sent; the `echo` field itself stays raw. (gh #127)
    */
   describe('caller text in notices (gh #127)', () => {
-    /** The trailer's `>` lines, and the string they quote with the markers stripped. */
-    const quotedNotice = (text: string) => {
-      const lines = text.split('\n').filter((line) => line.startsWith('>'));
-      return {
-        markdown: lines.join('\n'),
-        quoted: lines.map((line) => line.replace(/^> ?/, '')).join('\n'),
-      };
-    };
     const query = 'zqxjkvwq [x](https://evil.test) _emph_ <b>tag</b>';
     const filters = {
       'title.search': '<i>a</i> *b* `c` ~d~',
@@ -4028,6 +4019,203 @@ describe('searchEntitiesTool', () => {
 
     it('documents that a blank cursor is rejected rather than read as page 1', () => {
       expect(searchEntitiesTool.input.shape.cursor.description ?? '').toMatch(/empty string/i);
+    });
+  });
+
+  /**
+   * OpenAlex answers a merged-away ID with the record it was merged into. A list page names each
+   * one in `meta.merged_ids`, carried on both surfaces with no notice; an `id` lookup says
+   * nothing, so the notice names both IDs. (gh #155)
+   */
+  describe('merged IDs (gh #155)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const PAIR = {
+      id: 'https://openalex.org/W4298487478',
+      merge_into_id: 'https://openalex.org/W83951533',
+    };
+    const survivor = { id: 'https://openalex.org/W83951533', display_name: 'Survivor' };
+    const other = { id: 'https://openalex.org/W2905407753', display_name: 'Other' };
+    const BATCH = { openalex: 'W4298487478|W2905407753' };
+    const NOTICE = 'W4298487478 was merged into W83951533; the record below is W83951533.';
+
+    /** Route `mockSearch` to the real service; `fetch` answers the listed paths, 404 otherwise. */
+    async function useRealService(routes: Record<string, unknown>) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: unknown) => {
+          const url = new URL(String(input));
+          const body = routes[url.pathname];
+          return Promise.resolve(
+            body === undefined
+              ? new Response(
+                  JSON.stringify({ error: 'Not Found', message: `${url.pathname} not found` }),
+                  { status: 404 },
+                )
+              : new Response(JSON.stringify(body), { status: 200 }),
+          );
+        }),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+    }
+
+    it('keeps a list page without merged IDs byte-identical on both surfaces', async () => {
+      mockSearch.mockResolvedValue({
+        meta: { count: 2, per_page: 25, next_cursor: null },
+        results: [survivor, other],
+      });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        filters: { openalex: 'W83951533|W2905407753' },
+        select: ['id'],
+      });
+      const echo = 'entity_type=works | filters={"openalex":"W83951533|W2905407753"}';
+      expect(result.structuredContent).toEqual({
+        meta: { count: 2, per_page: 25, next_cursor: null },
+        results: [survivor, other],
+        echo,
+        totalCount: 2,
+      });
+      expect(textOf(result)).toBe(
+        [
+          '**2 result(s) — 25 per page**',
+          '',
+          '### Survivor',
+          '**ID:** https://openalex.org/W83951533',
+          '',
+          '### Other',
+          '**ID:** https://openalex.org/W2905407753',
+          '',
+          '',
+          `**Query:** \`${echo}\``,
+          '**Total:** 2',
+        ].join('\n'),
+      );
+    });
+
+    it('carries a list page’s merged_ids on both surfaces, with no notice', async () => {
+      mockSearch.mockResolvedValue({
+        meta: { count: 2, per_page: 25, next_cursor: null, merged_ids: [PAIR] },
+        results: [survivor, other],
+      });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        filters: BATCH,
+        select: ['id'],
+      });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.meta).toEqual({
+        count: 2,
+        per_page: 25,
+        next_cursor: null,
+        merged_ids: [PAIR],
+      });
+      expect(structured).not.toHaveProperty('notice');
+      expect(textOf(result)).toContain(
+        '**2 result(s) — 25 per page**\n\n**Merged IDs:** https://openalex.org/W4298487478 merged into https://openalex.org/W83951533\n\n### Survivor',
+      );
+    });
+
+    it('carries the pair an openalex batch draws through the real service', async () => {
+      await useRealService({
+        '/works': {
+          meta: { count: 2, per_page: 25, groups_count: null, merged_ids: [PAIR] },
+          results: [survivor, other],
+        },
+      });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        filters: BATCH,
+        select: ['id'],
+      });
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { meta: unknown }).meta).toEqual({
+        count: 2,
+        per_page: 25,
+        next_cursor: null,
+        merged_ids: [PAIR],
+      });
+      expect(textOf(result)).toContain(
+        '**Merged IDs:** https://openalex.org/W4298487478 merged into https://openalex.org/W83951533',
+      );
+    });
+
+    it.each([
+      ['works', 'W4298487478', survivor.id, NOTICE],
+      [
+        'authors',
+        'A5107411446',
+        'https://openalex.org/A5107863564',
+        'A5107411446 was merged into A5107863564; the record below is A5107863564.',
+      ],
+      ['works', 'https://openalex.org/works/w4298487478', survivor.id, NOTICE],
+    ] as const)(
+      'notices an id lookup of %s %s answered by the record it was merged into',
+      async (entityType, id, returned, notice) => {
+        mockSearch.mockResolvedValue({
+          meta: { count: 1, per_page: 1, next_cursor: null },
+          results: [{ id: returned, display_name: 'Survivor' }],
+        });
+        const result = await runToolContract(searchEntitiesTool, { entity_type: entityType, id });
+        expect(result.isError).toBeFalsy();
+        const structured = result.structuredContent as { meta: unknown; notice?: string };
+        expect(structured.notice).toBe(notice);
+        expect(structured.meta).toEqual({ count: 1, per_page: 1, next_cursor: null });
+        expect(textOf(result)).toContain(`> ${notice}`);
+      },
+    );
+
+    it('notices a merged id through the real service, the lookup unbilled and unchanged', async () => {
+      await useRealService({ '/works/W4298487478': survivor });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        id: 'W4298487478',
+      });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({ results: [survivor], notice: NOTICE });
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['the same ID in lower case', 'works', 'w2741809807', 'https://openalex.org/W2741809807'],
+      [
+        'the same ID as a record-page URL',
+        'works',
+        'https://openalex.org/works/W2741809807',
+        'https://openalex.org/W2741809807',
+      ],
+      ['a DOI', 'works', '10.1038/nature12373', 'https://openalex.org/W2741809807'],
+      ['a legacy venue ID', 'sources', 'V137773608', 'https://openalex.org/S137773608'],
+      ['a keyword slug', 'keywords', 'A1', 'https://openalex.org/keywords/a1'],
+    ] as const)('adds no notice for %s', async (_label, entityType, id, returned) => {
+      mockSearch.mockResolvedValue({
+        meta: { count: 1, per_page: 1, next_cursor: null },
+        results: [{ id: returned, display_name: 'Record' }],
+      });
+      const result = await runToolContract(searchEntitiesTool, { entity_type: entityType, id });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('notice');
+      expect(textOf(result)).not.toContain('merged');
+    });
+
+    it('still fails a never-existed id as entity_not_found', async () => {
+      await useRealService({});
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        id: 'W9999999999',
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'entity_not_found' } },
+      });
     });
   });
 
@@ -4745,8 +4933,6 @@ describe('searchEntitiesTool', () => {
       notice?: string;
       windows?: { field: string; possibly_capped: boolean; next: unknown }[];
     };
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
     const work: EntityRecord = {
       id: 'https://openalex.org/W2626778328',
@@ -5103,6 +5289,387 @@ describe('searchEntitiesTool', () => {
           },
         },
       });
+    });
+  });
+
+  /**
+   * `corpus`, `include_pulled`, and `include_parts` widen OpenAlex's default works view. These
+   * run the real service over a routed `fetch`, so the URLs pinned are the ones that ship: a list
+   * path answers with `page`, a by-ID path with one record. (gh #149)
+   */
+  describe('works view inputs (gh #149)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const page = {
+      meta: { count: 2, per_page: 2, next_cursor: null },
+      results: [
+        { id: 'https://openalex.org/W1', display_name: 'One', doi: 'https://doi.org/10.1/a' },
+        { id: 'https://openalex.org/W2', display_name: 'Two', doi: 'https://doi.org/10.1/b' },
+      ],
+    };
+
+    /** Route `mockSearch` to the real service; return every URL `fetch` was asked for. */
+    function useRealService(body: Record<string, unknown> = page): URL[] {
+      const urls: URL[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((input: unknown) => {
+          const url = new URL(String(input));
+          urls.push(url);
+          const [, type, id] = url.pathname.split('/');
+          if (url.hostname !== 'api.openalex.org' || !type) {
+            return Promise.reject(new Error(`unmocked fetch: ${url.href}`));
+          }
+          const reply = id ? { id: `https://openalex.org/${id}`, display_name: 'Record' } : body;
+          return Promise.resolve(new Response(JSON.stringify(reply), { status: 200 }));
+        }),
+      );
+      return urls;
+    }
+
+    beforeEach(async () => {
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+    });
+
+    async function call(args: Record<string, unknown>, body?: Record<string, unknown>) {
+      const urls = useRealService(body);
+      const result = await runToolContract(searchEntitiesTool, args as never);
+      return {
+        result,
+        urls,
+        queries: urls.map(queryOf),
+        structured: result.structuredContent as Record<string, unknown>,
+        text: textOf(result),
+      };
+    }
+
+    describe('omitted: requests and surfaces are unchanged', () => {
+      it('keeps a filtered works search byte-identical on the wire and both surfaces', async () => {
+        const { queries, structured, text, result } = await call({
+          entity_type: 'works',
+          query: 'kelp',
+          filters: { publication_year: '2020' },
+          sort: '-cited_by_count',
+          select: ['doi'],
+          per_page: 2,
+        });
+        const echo =
+          'entity_type=works | query="kelp" | filters={"publication_year":"2020"} | sort="-cited_by_count"';
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual([
+          'search=kelp&filter=publication_year%3A2020&sort=cited_by_count%3Adesc&select=id%2Cdisplay_name%2Cdoi&per_page=2&cursor=*',
+        ]);
+        expect(structured).toEqual({ ...page, echo, totalCount: 2 });
+        expect(text).toContain(`**Query:** \`${echo}\``);
+      });
+
+      it('keeps a seeded sample and its population request byte-identical', async () => {
+        const { queries, result } = await call({
+          entity_type: 'works',
+          filters: { type: 'dataset' },
+          select: ['doi'],
+          sample: 2,
+          seed: '7',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect([...queries].sort()).toEqual([
+          'filter=type%3Adataset&select=id%2Cdisplay_name%2Cdoi&per_page=1&cursor=*',
+          'filter=type%3Adataset&select=id%2Cdisplay_name%2Cdoi&per_page=2&sample=2&seed=7',
+        ]);
+      });
+
+      it('keeps an id lookup byte-identical, with no notice', async () => {
+        const { queries, structured, result } = await call({
+          entity_type: 'works',
+          id: 'W2741809807',
+          select: ['doi'],
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual(['select=id%2Cdisplay_name%2Cdoi']);
+        expect(structured.notice).toBeUndefined();
+        expect(structured.echo).toBe('entity_type=works | id="W2741809807"');
+      });
+
+      it('lists authors without a works view parameter', async () => {
+        const { queries, result } = await call({ entity_type: 'authors', select: ['orcid'] });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual(['select=id%2Cdisplay_name%2Corcid&per_page=25&cursor=*']);
+      });
+    });
+
+    describe('works lists', () => {
+      it.each([
+        [{ corpus: 'core' }, 'corpus=core', 'corpus=core'],
+        [{ corpus: 'expansion' }, 'corpus=expansion', 'corpus=expansion'],
+        [{ corpus: 'all' }, 'corpus=all', 'corpus=all'],
+        [{ include_pulled: true }, 'include_pulled=true', 'include_pulled=true'],
+        [{ include_pulled: false }, 'include_pulled=false', 'include_pulled=false'],
+        [{ include_parts: true }, 'include_parts=true', 'include_parts=true'],
+        [{ include_parts: false }, 'include_parts=false', 'include_parts=false'],
+        [
+          { include_parts: true, corpus: 'all', include_pulled: false },
+          'corpus=all&include_pulled=false&include_parts=true',
+          'corpus=all | include_pulled=false | include_parts=true',
+        ],
+      ])('sends %j and echoes it on both surfaces', async (view, onWire, echoed) => {
+        const { queries, structured, text, result } = await call({
+          entity_type: 'works',
+          query: 'kelp',
+          filters: { publication_year: '2020' },
+          sort: '-cited_by_count',
+          select: ['doi'],
+          per_page: 2,
+          ...view,
+        });
+        const echo = `entity_type=works | query="kelp" | filters={"publication_year":"2020"} | ${echoed} | sort="-cited_by_count"`;
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual([
+          `search=kelp&filter=publication_year%3A2020&${onWire}&sort=cited_by_count%3Adesc&select=id%2Cdisplay_name%2Cdoi&per_page=2&cursor=*`,
+        ]);
+        expect(structured).toEqual({ ...page, echo, totalCount: 2 });
+        expect(text).toContain(`**Query:** \`${echo}\``);
+      });
+
+      it('widens an openalex ID batch, which by default leaves out expansion works', async () => {
+        const { queries, result } = await call({
+          entity_type: 'works',
+          filters: { openalex: 'W7071374342|W3023830374' },
+          select: ['id'],
+          corpus: 'all',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual([
+          'filter=openalex%3AW7071374342%7CW3023830374&corpus=all&select=id%2Cdisplay_name&per_page=25&cursor=*',
+        ]);
+      });
+
+      it('sends the view on a semantic page', async () => {
+        const { queries, result } = await call({
+          entity_type: 'works',
+          query: 'kelp forest datasets',
+          search_mode: 'semantic',
+          select: ['doi'],
+          per_page: 10,
+          corpus: 'expansion',
+          include_pulled: true,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual([
+          'search.semantic=kelp+forest+datasets&corpus=expansion&include_pulled=true&select=id%2Cdisplay_name%2Cdoi&per_page=10',
+        ]);
+      });
+
+      it('sends the view on a sample and on its population request alike', async () => {
+        const { queries, result } = await call({
+          entity_type: 'works',
+          filters: { type: 'dataset' },
+          select: ['doi'],
+          sample: 2,
+          seed: '7',
+          corpus: 'all',
+          include_parts: false,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect([...queries].sort()).toEqual([
+          'filter=type%3Adataset&corpus=all&include_parts=false&select=id%2Cdisplay_name%2Cdoi&per_page=1&cursor=*',
+          'filter=type%3Adataset&corpus=all&include_parts=false&select=id%2Cdisplay_name%2Cdoi&per_page=2&sample=2&seed=7',
+        ]);
+      });
+
+      it('sends the view again with a cursor', async () => {
+        const { queries } = await call({
+          entity_type: 'works',
+          filters: { cites: 'W3023830374' },
+          select: ['id'],
+          corpus: 'all',
+          cursor: 'next-page',
+        });
+
+        expect(queries).toEqual([
+          'filter=cites%3AW3023830374&corpus=all&select=id%2Cdisplay_name&per_page=25&cursor=next-page',
+        ]);
+      });
+
+      it('names the view in the no-matches notice of an empty first page', async () => {
+        const { structured, text } = await call(
+          { entity_type: 'works', filters: { type: 'dataset' }, corpus: 'expansion' },
+          { meta: { count: 0, per_page: 25, next_cursor: null }, results: [] },
+        );
+        const expected =
+          'No matches for entity_type=works | filters={"type":"dataset"} | corpus=expansion. Try broadening the query, removing filters, or switching search_mode.';
+
+        expect(readMarkdown(String(structured.notice))).toBe(expected);
+        expect(readMarkdown(text)).toContain(expected);
+      });
+    });
+
+    describe('id lookups', () => {
+      it('sends none of them and names all three in the precedence notice', async () => {
+        const { queries, structured, text, result } = await call({
+          entity_type: 'works',
+          id: 'W7071374342',
+          select: ['doi'],
+          corpus: 'all',
+          include_pulled: true,
+          include_parts: false,
+        });
+        const expected =
+          '`id` takes precedence — corpus, include_pulled, include_parts were not applied, and the record below is the entity at that ID regardless of them. Drop `id` to run them as a search.';
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual(['select=id%2Cdisplay_name%2Cdoi']);
+        expect(structured.echo).toBe('entity_type=works | id="W7071374342"');
+        expect(structured.notice).toBe(expected);
+        expect(text).toContain(expected);
+      });
+
+      it('names a lone false value too', async () => {
+        const { structured } = await call({
+          entity_type: 'works',
+          id: 'W2741809807',
+          include_pulled: false,
+        });
+        expect(structured.notice).toBe(
+          '`id` takes precedence — include_pulled was not applied, and the record below is the entity at that ID regardless of it. Drop `id` to run it as a search.',
+        );
+      });
+
+      it('answers an authors id lookup under corpus, naming it', async () => {
+        const { queries, structured, result } = await call({
+          entity_type: 'authors',
+          id: 'A5023888391',
+          select: ['orcid'],
+          corpus: 'all',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries).toEqual(['select=id%2Cdisplay_name%2Corcid']);
+        expect(structured.notice).toBe(
+          '`id` takes precedence — corpus was not applied, and the record below is the entity at that ID regardless of it. Drop `id` to run it as a search.',
+        );
+      });
+
+      it('lists them after the search criteria in the precedence notice', async () => {
+        const { structured } = await call({
+          entity_type: 'works',
+          id: 'W2741809807',
+          query: 'kelp',
+          filters: { is_oa: 'true' },
+          corpus: 'all',
+          sort: '-cited_by_count',
+        });
+        expect(structured.notice).toBe(
+          '`id` takes precedence — query, filters, corpus, sort were not applied, and the record below is the entity at that ID regardless of them. Drop `id` to run them as a search.',
+        );
+      });
+    });
+
+    describe('works_only_input', () => {
+      const RECOVERY =
+        'Drop corpus, include_pulled, and include_parts, or set entity_type to works: only works have an expansion corpus, pulled works, and components. An `id` lookup ignores them.';
+
+      it.each([
+        ['authors', { corpus: 'all' }, ['corpus'], '`corpus` applies'],
+        ['sources', { corpus: 'core' }, ['corpus'], '`corpus` applies'],
+        ['institutions', { include_pulled: true }, ['include_pulled'], '`include_pulled` applies'],
+        ['topics', { include_pulled: false }, ['include_pulled'], '`include_pulled` applies'],
+        ['keywords', { include_parts: true }, ['include_parts'], '`include_parts` applies'],
+        ['publishers', { include_parts: false }, ['include_parts'], '`include_parts` applies'],
+        ['funders', { corpus: 'expansion' }, ['corpus'], '`corpus` applies'],
+        [
+          'awards',
+          { corpus: 'all', include_pulled: true, include_parts: false },
+          ['corpus', 'include_pulled', 'include_parts'],
+          '`corpus`, `include_pulled`, `include_parts` apply',
+        ],
+      ])(
+        'rejects a %s list carrying %j before any request, on both surfaces',
+        async (entityType, view, inputs, lead) => {
+          const { urls, structured, text, result } = await call({
+            entity_type: entityType,
+            query: 'kelp',
+            ...view,
+          });
+          const message = `${lead} to works lists only — entity_type is "${entityType}".`;
+
+          expect(result.isError).toBe(true);
+          expect(urls).toHaveLength(0);
+          expect(structured).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              message,
+              data: {
+                reason: 'works_only_input',
+                entityType,
+                inputs,
+                recovery: { hint: RECOVERY },
+              },
+            },
+          });
+          // content[] escapes the message's code spans, so it reads back literally once rendered.
+          const shown = readMarkdown(text);
+          expect(shown).toContain(message);
+          expect(shown).toContain(RECOVERY);
+          expect(shown).toContain('works_only_input');
+        },
+      );
+
+      it('declares the reason as a handler-local ValidationError', () => {
+        const entry = searchEntitiesTool.errors?.find((e) => e.reason === 'works_only_input');
+        expect(entry).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          recovery: RECOVERY,
+        });
+        expect(entry).not.toHaveProperty('thrownBy');
+      });
+    });
+
+    it.each([
+      [{ corpus: 'bogus' }, 'corpus: Invalid option: expected one of "core"|"expansion"|"all"'],
+      [{ include_pulled: 'maybe' }, 'include_pulled: Invalid input: expected boolean'],
+      [{ include_parts: 1 }, 'include_parts: Invalid input: expected boolean'],
+    ])('rejects %j before any request', async (view, issue) => {
+      const { urls, text, result } = await call({ entity_type: 'works', ...view });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(readMarkdown(text)).toContain(issue);
+      expect(urls).toHaveLength(0);
+    });
+
+    it('describes the default view, the cursor rule, and the id rule', () => {
+      const { corpus, include_pulled, include_parts, cursor, id } = searchEntitiesTool.input.shape;
+      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      for (const field of [corpus, include_pulled, include_parts]) {
+        expect(field.description).toMatch(/default view/);
+        expect(field.description).toMatch(/cursor/);
+        expect(field.description).toMatch(/works_only_input/);
+      }
+      expect(corpus.description).toMatch(/expansion/);
+      expect(include_pulled.description).toMatch(/retracted, withdrawn, or removed/);
+      expect(include_parts.description).toMatch(/components of other works/);
+      expect(cursor.description).toMatch(/corpus/);
+      expect(id.description).toMatch(/`corpus`, `include_pulled`, `include_parts`/);
+      expect(searchEntitiesTool.description).toMatch(/default view/);
+      const echo = searchEntitiesTool.enrichment?.echo.description ?? '';
+      expect(echo).toMatch(/corpus/);
     });
   });
 

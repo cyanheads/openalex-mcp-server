@@ -12,11 +12,12 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
+import { renderMergedIds } from '@/mcp-server/tools/merged-ids.js';
 import {
   type ArrayWindowView,
   renderEntityRecord,
 } from '@/mcp-server/tools/render-entity-record.js';
-import type { EntityRecord, EntityType } from '@/services/openalex/types.js';
+import type { EntityRecord, EntityType, MergedId } from '@/services/openalex/types.js';
 
 /** Per-surface ceiling: serialized `structuredContent`, and summed `content[]` text. */
 export const RESPONSE_CEILING_BYTES = 8_000_000;
@@ -91,7 +92,13 @@ type ArrayWindow = z.infer<typeof arrayWindowSchema>;
 
 /** A record page as both tools return it: upstream meta, records, and any windows. */
 export interface RecordPage {
-  meta: { count: number; next_cursor: string | null; per_page: number };
+  meta: {
+    count: number;
+    /** Present only when OpenAlex reported a merged-away ID the filters named (gh #155). */
+    merged_ids?: MergedId[] | undefined;
+    next_cursor: string | null;
+    per_page: number;
+  };
   results: EntityRecord[];
   windows?: ArrayWindow[] | undefined;
 }
@@ -159,8 +166,8 @@ function windowViewsByRecord(
 }
 
 /**
- * `format()` for a record page: a count header, each record, then each window.
- * `noun` names what `meta.count` counts ("result(s)", "edge(s)").
+ * `format()` for a record page: a count header, the merged-away IDs OpenAlex reported, each
+ * record, then each window. `noun` names what `meta.count` counts ("result(s)", "edge(s)").
  */
 export function formatRecordPage(page: RecordPage, noun: string): { type: 'text'; text: string }[] {
   const countLabel = `${page.meta.count} ${noun} — ${page.meta.per_page} per page`;
@@ -169,6 +176,7 @@ export function formatRecordPage(page: RecordPage, noun: string): { type: 'text'
       ? `**${countLabel}** — next cursor: \`${page.meta.next_cursor}\``
       : `**${countLabel}**`,
   ];
+  if (page.meta.merged_ids) lines.push('', renderMergedIds(page.meta.merged_ids));
   const views = windowViewsByRecord(page.windows);
   for (const record of page.results) {
     lines.push(...renderEntityRecord(record, views.get(bareId(record.id))));

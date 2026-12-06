@@ -59,6 +59,9 @@ export function defaultWork(n: number): EntityRecord {
     publication_year: 2015 + (n % 10),
     type: 'article',
     cited_by_count: 1000 - n,
+    is_retracted: false,
+    is_pulled: false,
+    pull_notice_works: [],
     open_access: {
       is_oa: true,
       oa_status: 'green',

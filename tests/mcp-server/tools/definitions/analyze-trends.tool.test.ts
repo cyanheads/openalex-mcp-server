@@ -11,7 +11,8 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyzeResult } from '@/services/openalex/types.js';
-import { nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
+import { bulletTree, nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
+import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockAnalyze = vi.fn<() => Promise<AnalyzeResult>>();
 
@@ -270,11 +271,14 @@ describe('analyzeTrendsTool', () => {
    * list shape and the tool reported a successful aggregation of zero groups over the whole
    * catalog. Rejecting it at the schema keeps the mistake from reaching upstream. (gh #69)
    */
-  it('rejects a blank group_by before any upstream call (gh #69)', () => {
-    expect(() =>
-      analyzeTrendsTool.input.parse({ entity_type: 'works', group_by: '', per_page: 1 }),
-    ).toThrow();
-  });
+  it.each(['', '   ', '\t\n '])(
+    'rejects a blank group_by %j before any upstream call (gh #69)',
+    (groupBy) => {
+      expect(() =>
+        analyzeTrendsTool.input.parse({ entity_type: 'works', group_by: groupBy, per_page: 1 }),
+      ).toThrow();
+    },
+  );
 
   it('declares upstream_missing_group_by so its recovery reaches the caller (gh #69)', () => {
     const entry = analyzeTrendsTool.errors?.find((e) => e.reason === 'upstream_missing_group_by');
@@ -671,9 +675,10 @@ describe('analyzeTrendsTool', () => {
       expect(notice).not.toContain('Pagination exhausted');
     });
 
-    it('leaves the groups_count description unchanged', () => {
+    // gh #150 counts top-level groups only, as OpenAlex does; the exhausted branch leaves it as is.
+    it('describes groups_count as the top-level groups on the page', () => {
       expect(analyzeTrendsTool.output.shape.meta.shape.groups_count.description).toBe(
-        'Number of groups on this page (max 200).',
+        'Number of top-level groups on this page (max 200), as OpenAlex counts them; the nested groups of a multi-field group_by are not counted.',
       );
     });
   });
@@ -706,6 +711,770 @@ describe('analyzeTrendsTool', () => {
 
     it('documents that a blank cursor is rejected rather than read as the first page', () => {
       expect(analyzeTrendsTool.input.shape.cursor.description ?? '').toMatch(/empty string/i);
+    });
+  });
+
+  /**
+   * `rank_by` ranks groups by a statistic of a number field. The sort and the metric lift are
+   * tabled at the service seam; these prove the tool's wiring — the two declared refusals before
+   * any request, the echo, the ranking notice, and `format()` — one case per side of each branch.
+   * (gh #151)
+   */
+  describe('rank_by (gh #151)', () => {
+    const noticeOf = (result: { structuredContent?: unknown }) =>
+      (result.structuredContent as { notice?: string }).notice;
+    const formatted = (result: AnalyzeResult) =>
+      ((analyzeTrendsTool.format?.(result) ?? [])[0] as { type: 'text'; text: string }).text;
+    const SUM = { field: 'cited_by_count', stat: 'sum' } as const;
+    type Ranked = AnalyzeResult['groups'][number];
+    const group = (
+      key: string,
+      count: number,
+      value: number | null,
+      name = 'sum_cited_by_count',
+      groups?: Ranked[],
+    ): Ranked => ({
+      key,
+      key_display_name: key,
+      count,
+      metric: { name, value },
+      ...(groups ? { groups } : {}),
+    });
+
+    it.each([
+      ['order "count"', { order: 'count' }, 'rank_by_with_order'],
+      ['order "key"', { order: 'key' }, 'rank_by_with_order'],
+      ['a cursor', { cursor: 'IjE0MDAi' }, 'rank_by_with_cursor'],
+    ] as const)(
+      'rejects rank_by beside %s before any request, on both surfaces',
+      async (_label, extra, reason) => {
+        mockAnalyze.mockResolvedValue(sampleResult);
+        const declared = analyzeTrendsTool.errors?.find((e) => e.reason === reason);
+        expect(declared, `${reason} missing from the contract`).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+        });
+
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year',
+          rank_by: SUM,
+          ...extra,
+        });
+
+        expect(result.isError).toBe(true);
+        expect(mockAnalyze).not.toHaveBeenCalled();
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ValidationError,
+            data: { reason, recovery: { hint: declared?.recovery } },
+          },
+        });
+        const text = renderedText(textOf(result));
+        expect(text).toContain(reason);
+        expect(text).toContain(`Recovery: ${declared?.recovery}`);
+      },
+    );
+
+    it('threads a trimmed rank_by to the service as rankBy', async () => {
+      mockAnalyze.mockResolvedValue(sampleResult);
+      const ctx = createMockContext();
+      const input = analyzeTrendsTool.input.parse({
+        entity_type: 'works',
+        group_by: 'publication_year',
+        rank_by: { field: ' cited_by_count ', stat: 'sum' },
+      });
+
+      await analyzeTrendsTool.handler(input, ctx);
+
+      expect(mockAnalyze).toHaveBeenCalledWith(
+        expect.objectContaining({ rankBy: SUM, order: undefined, cursor: undefined }),
+        ctx,
+      );
+    });
+
+    it.each([
+      { field: 'cited_by_count', stat: 'median' },
+      { field: '   ', stat: 'sum' },
+      { field: 'cited_by_count' },
+    ])('rejects rank_by %j at the schema', (rankBy) => {
+      expect(() =>
+        analyzeTrendsTool.input.parse({ entity_type: 'works', group_by: 'type', rank_by: rankBy }),
+      ).toThrow();
+    });
+
+    const FULL_BOUNDED =
+      'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 1350; any omitted group has sum_cited_by_count ≤ 1350 or null. Narrow with `filters` or raise `per_page` (max 200).';
+
+    it('bounds a full page led by null values by its last value, on both surfaces', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 6843, groups_count: 3, next_cursor: null },
+        groups: [
+          group('a', 1, null, 'mean_fwci'),
+          group('b', 1, null, 'mean_fwci'),
+          group('c', 1, 1.5, 'mean_fwci'),
+        ],
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'authorships.institutions.lineage',
+        rank_by: { field: 'fwci', stat: 'mean' },
+        per_page: 3,
+      });
+
+      const bound =
+        'Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5 or null.';
+      expect(noticeOf(result)).toContain(bound);
+      expect(textOf(result)).toContain(bound);
+      expect(textOf(result).split('\n')[0]).toContain('ranked by mean_fwci, descending');
+    });
+
+    it.each([
+      [
+        'a full page bounded by its last value',
+        SUM,
+        'authorships.institutions.lineage',
+        [group('a', 75, 2090), group('b', 28, 1651), group('c', 73, 1350)],
+        FULL_BOUNDED,
+      ],
+      [
+        'a full page whose last value is null',
+        { field: 'fwci', stat: 'max' },
+        'authorships.institutions.lineage',
+        [
+          group('a', 1, 9.5, 'max_fwci'),
+          group('b', 1, 2, 'max_fwci'),
+          group('c', 1, null, 'max_fwci'),
+        ],
+        'Showing the top 3 groups by max_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. The last group shown has a null max_fwci, after the groups with a value, so the omitted groups have no value either. Narrow with `filters` or raise `per_page` (max 200).',
+      ],
+      [
+        'a full page led by null values',
+        { field: 'fwci', stat: 'mean' },
+        'authorships.institutions.lineage',
+        [
+          group('a', 1, null, 'mean_fwci'),
+          group('b', 1, null, 'mean_fwci'),
+          group('c', 1, 1.5, 'mean_fwci'),
+        ],
+        'Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. The first 2 groups have a null mean_fwci: under mean, OpenAlex lists groups without a value ahead of every value. Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5 or null. Narrow with `filters` or raise `per_page` (max 200).',
+      ],
+      [
+        'a full page tied at one value',
+        { field: 'summary_stats.h_index', stat: 'sum' },
+        'type',
+        [
+          group('archive', 99, 0, 'sum_summary_stats_h_index'),
+          group('company', 8, 0, 'sum_summary_stats_h_index'),
+          group('education', 1, 0, 'sum_summary_stats_h_index'),
+        ],
+        "Every group on this page has sum_summary_stats_h_index = 0, so they tie and come back in OpenAlex's key order, not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. A ranked page has no continuation; any omitted group has sum_summary_stats_h_index ≤ 0 or null. Narrow with `filters` or raise `per_page` (max 200).",
+      ],
+      [
+        'a short page tied at a nonzero value',
+        { field: 'publication_year', stat: 'max' },
+        'type',
+        [
+          group('article', 9, 2027, 'max_publication_year'),
+          group('book', 3, 2027, 'max_publication_year'),
+        ],
+        "Every group on this page has max_publication_year = 2027, so they tie and come back in OpenAlex's key order, not ranked by it.",
+      ],
+      [
+        'nested lists holding only null values',
+        { field: 'fwci', stat: 'mean' },
+        'publication_year,type',
+        [
+          group('2023', 9, 0.79, 'mean_fwci', [
+            group('t0', 5, null, 'mean_fwci'),
+            group('t1', 3, null, 'mean_fwci'),
+            group('t2', 1, null, 'mean_fwci'),
+          ]),
+          group('2022', 8, 0.75, 'mean_fwci', [
+            group('t0', 5, null, 'mean_fwci'),
+            group('t2', 3, 0.5, 'mean_fwci'),
+          ]),
+          group('2021', 7, 0.7, 'mean_fwci', [group('t3', 7, null, 'mean_fwci')]),
+        ],
+        "Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has mean_fwci = 0.7; any omitted top-level group has mean_fwci ≤ 0.7 or null. Each nested level is also ranked by mean_fwci and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. 2 nested lists hold only groups with a null mean_fwci, in OpenAlex's key order, not ranked by it. Under mean, OpenAlex lists groups without a value first, so a full one may leave out groups that have a value. Narrow with `filters` or raise `per_page` (max 200).",
+      ],
+      [
+        'a short page',
+        SUM,
+        'authorships.institutions.lineage',
+        [group('a', 75, 2090), group('b', 28, 1651)],
+        undefined,
+      ],
+      [
+        'a short top level holding a full nested list',
+        SUM,
+        'publication_year,type',
+        [
+          group('2022', 9, 30, undefined, [
+            group('t0', 5, 20),
+            group('t1', 3, 7),
+            group('t2', 1, 3),
+          ]),
+        ],
+        'Each nested level is ranked by sum_cited_by_count and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. Narrow with `filters` or raise `per_page` (max 200).',
+      ],
+      [
+        'a full top level over nested lists',
+        SUM,
+        'publication_year,type',
+        [
+          group('2022', 9, 30, undefined, [group('t0', 9, 30)]),
+          group('2023', 8, 20, undefined, [group('t0', 8, 20)]),
+          group('2021', 7, 10, undefined, []),
+        ],
+        'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 10; any omitted top-level group has sum_cited_by_count ≤ 10 or null. Each nested level is also ranked by sum_cited_by_count and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. Narrow with `filters` or raise `per_page` (max 200).',
+      ],
+    ] as const)(
+      'notices %s with the ranking, never the count bound, on both surfaces',
+      async (_label, rankBy, groupBy, groups, expected) => {
+        mockAnalyze.mockResolvedValue({
+          meta: { count: 6843, groups_count: groups.length, next_cursor: null },
+          groups: [...groups],
+        });
+
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: groupBy,
+          rank_by: rankBy,
+          per_page: 3,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(noticeOf(result)).toBe(expected);
+        if (expected !== undefined) expect(textOf(result)).toContain(expected);
+        expect(textOf(result)).not.toContain('by count');
+      },
+    );
+
+    /**
+     * OpenAlex returns null for a group none of whose entities has a value — on every group for a
+     * field it does not aggregate — and serves tied groups in key order, so a page whose groups are
+     * all null is not a ranking. The groups and counts stay; the ranking claim goes on both
+     * surfaces. Under mean and min OpenAlex lists null groups ahead of every value, so a full page
+     * of them may hide the groups that have one; under max it lists them last. (live, 2026-12-05)
+     */
+    const NOT_RANKED =
+      "OpenAlex returned no max_summary_stats_h_index value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order.";
+    it.each([
+      [
+        'a short page',
+        { field: 'summary_stats.h_index', stat: 'max' },
+        'max_summary_stats_h_index',
+        2,
+        `${NOT_RANKED} No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.`,
+      ],
+      [
+        'a full page under max',
+        { field: 'summary_stats.h_index', stat: 'max' },
+        'max_summary_stats_h_index',
+        3,
+        `${NOT_RANKED} No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.`,
+      ],
+      [
+        'a full page under mean',
+        { field: 'fwci', stat: 'mean' },
+        'mean_fwci',
+        3,
+        "OpenAlex returned no mean_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. Under mean, OpenAlex lists groups without a value ahead of every value, so groups that have one may follow past per_page (3). Narrow with `filters` or raise `per_page` (max 200).",
+      ],
+      [
+        'a short page under min',
+        { field: 'fwci', stat: 'min' },
+        'min_fwci',
+        1,
+        "OpenAlex returned no min_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.",
+      ],
+    ] as const)(
+      'withdraws the ranking from %s whose groups all lack the statistic, on both surfaces',
+      async (_label, rankBy, name, size, expected) => {
+        const groups = ['archive', 'company', 'education']
+          .slice(0, size)
+          .map((key, n) => group(key, 10 - n, null, name));
+        mockAnalyze.mockResolvedValue({
+          meta: { count: 150871, groups_count: groups.length, next_cursor: null },
+          groups,
+        });
+
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'institutions',
+          group_by: 'type',
+          rank_by: rankBy,
+          per_page: 3,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect((result.structuredContent as AnalyzeResult).groups).toEqual(groups);
+        expect(noticeOf(result)).toBe(expected);
+        const text = textOf(result);
+        expect(text).toContain(expected);
+        expect(text.split('\n')[0]).toBe(
+          `150871 total entities across ${size} groups on this page, in key order (no group has a ${name} value):`,
+        );
+        for (const surface of [noticeOf(result) ?? '', text]) {
+          expect(surface).not.toContain(`ranked by ${name}, descending`);
+          expect(surface).not.toContain('Showing the top');
+          expect(surface).not.toContain('Lowest shown');
+        }
+      },
+    );
+
+    it('names the tie in the heading in place of the ranking', () => {
+      expect(
+        formatted({
+          meta: { count: 150871, groups_count: 2, next_cursor: null },
+          groups: [
+            group('archive', 99, 0, 'sum_summary_stats_h_index'),
+            group('company', 8, 0, 'sum_summary_stats_h_index'),
+          ],
+        }).split('\n')[0],
+      ).toBe(
+        '150871 total entities across 2 groups on this page, in key order (every group has sum_summary_stats_h_index 0):',
+      );
+    });
+
+    it('withdraws the ranking from every level when the top-level groups all lack the statistic', () => {
+      const output = formatted({
+        meta: { count: 2808, groups_count: 1, next_cursor: null },
+        groups: [
+          group('2023', 1395, null, 'mean_apc_paid_value_usd', [
+            group('t0', 1000, null, 'mean_apc_paid_value_usd'),
+          ]),
+        ],
+      });
+      expect(output.split('\n')[0]).toBe(
+        '2808 total entities across 1 top-level groups on this page, in key order (no group has a mean_apc_paid_value_usd value):',
+      );
+    });
+
+    it('echoes rank_by, JSON-encoded, and no order', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 6843, groups_count: 1, next_cursor: null },
+        groups: [group('a', 75, 2090)],
+      });
+      const ctx = createMockContext();
+      const input = analyzeTrendsTool.input.parse({
+        entity_type: 'works',
+        group_by: 'authorships.institutions.lineage',
+        rank_by: SUM,
+      });
+
+      await analyzeTrendsTool.handler(input, ctx);
+
+      expect(getEnrichment(ctx).echo).toBe(
+        'entity_type=works | group_by="authorships.institutions.lineage" | rank_by={"field":"cited_by_count","stat":"sum"}',
+      );
+    });
+
+    it('renders each metric beside its count, years kept in rank order, under a heading naming it', () => {
+      expect(
+        formatted({
+          meta: { count: 2808, groups_count: 3, next_cursor: null },
+          groups: [
+            group('2020', 1200, 20700),
+            group('2022', 1413, 14470.5),
+            group('2021', 1300, 0),
+          ],
+        }),
+      ).toBe(
+        '2808 total entities across 3 groups on this page, ranked by sum_cited_by_count, descending:\n\n2020: 1200 · sum_cited_by_count 20700\n2022: 1413 · sum_cited_by_count 14470.5\n2021: 1300 · sum_cited_by_count 0',
+      );
+    });
+
+    it('renders the metric on every nested bullet, null included', () => {
+      const output = formatted({
+        meta: { count: 2808, groups_count: 1, next_cursor: null },
+        groups: [
+          group('2023', 1395, 0.79, 'mean_fwci', [
+            group('https://openalex.org/types/data-paper', 1, null, 'mean_fwci'),
+            {
+              key: 'https://openalex.org/types/unknown',
+              key_display_name: 'unknown',
+              count: 4,
+              is_unknown: true,
+              metric: { name: 'mean_fwci', value: 0.5 },
+            },
+          ]),
+        ],
+      });
+
+      expect(output.split('\n')[0]).toBe(
+        '2808 total entities across 1 top-level groups on this page, ranked by mean_fwci, descending:',
+      );
+      expect(bulletTree(output)).toEqual([
+        {
+          text: '2023: 1395 · mean_fwci 0.79',
+          children: [
+            { text: 'https://openalex.org/types/data-paper: 1 · mean_fwci null', children: [] },
+            {
+              text: 'unknown (no value; key https://openalex.org/types/unknown): 4 · mean_fwci 0.5',
+              children: [],
+            },
+          ],
+        },
+      ]);
+    });
+
+    it('admits metric at every output level, a null value included', () => {
+      const metric = { name: 'mean_fwci', value: null };
+      const parse = (value: unknown) =>
+        analyzeTrendsTool.output.safeParse({
+          meta: { count: 1, groups_count: 1, next_cursor: null },
+          groups: [
+            {
+              key: 'a',
+              key_display_name: 'a',
+              count: 1,
+              metric,
+              groups: [
+                {
+                  key: 'b',
+                  key_display_name: 'b',
+                  count: 1,
+                  metric,
+                  groups: [
+                    { key: 'c', key_display_name: 'c', count: 1, metric: { ...metric, value } },
+                  ],
+                },
+              ],
+            },
+          ],
+        }).success;
+      expect(parse(null)).toBe(true);
+      expect(parse(1.5)).toBe(true);
+      expect(parse('1.5')).toBe(false);
+    });
+
+    /**
+     * The acceptance calls through the real service against live fixtures (2026-12-05): the
+     * measured T12543 ranking with and without rank_by, a two-field ranking whose nested means are
+     * null, and awards ranked by summed amount_usd.
+     */
+    describe('through the real service', () => {
+      const fetchMock = vi.fn<typeof fetch>();
+      const urlOf = () => new URL(String(fetchMock.mock.lastCall?.[0]));
+
+      beforeEach(async () => {
+        fetchMock.mockReset();
+        vi.stubGlobal('fetch', fetchMock);
+        const actual = await vi.importActual<
+          typeof import('@/services/openalex/openalex-service.js')
+        >('@/services/openalex/openalex-service.js');
+        actual.initOpenAlexService();
+        const service = actual.getOpenAlexService();
+        mockAnalyze.mockImplementation((...args: unknown[]) =>
+          service.analyze(...(args as Parameters<typeof service.analyze>)),
+        );
+      });
+
+      afterEach(() => vi.unstubAllGlobals());
+
+      function reply(groups: unknown[], count: number) {
+        fetchMock.mockImplementationOnce(async () =>
+          Response.json({ meta: { count, groups_count: groups.length }, group_by: groups }),
+        );
+      }
+
+      const T12543 = { 'primary_topic.id': 'T12543', publication_year: '2020..2024' };
+      const institution = (id: string, name: string, count: number, sum?: number) => ({
+        key: `https://openalex.org/${id}`,
+        key_display_name: name,
+        count,
+        ...(sum === undefined ? {} : { sum_cited_by_count: sum }),
+      });
+
+      it('ranks the measured T12543 institutions by summed citations', async () => {
+        reply(
+          [
+            institution('I28022161', 'King Saud University', 75, 2090.0),
+            institution(
+              'I122964287',
+              'National Institute of Technology Tiruchirappalli',
+              28,
+              1651.0,
+            ),
+            institution('I1516879', 'Tarbiat Modares University', 28, 1606.0),
+            institution('I88761825', 'Korea University of Science and Technology', 13, 1356.0),
+            institution('I2799351866', 'Government of India', 73, 1350.0),
+          ],
+          6843,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'authorships.institutions.lineage',
+          filters: T12543,
+          rank_by: SUM,
+          per_page: 5,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('cited_by_count.sum:desc');
+        expect(urlOf().searchParams.has('cursor')).toBe(false);
+        const structured = result.structuredContent as AnalyzeResult & { notice: string };
+        expect(structured.groups.slice(0, 3)).toEqual([
+          {
+            key: 'https://openalex.org/I28022161',
+            key_display_name: 'King Saud University',
+            count: 75,
+            metric: { name: 'sum_cited_by_count', value: 2090 },
+          },
+          {
+            key: 'https://openalex.org/I122964287',
+            key_display_name: 'National Institute of Technology Tiruchirappalli',
+            count: 28,
+            metric: { name: 'sum_cited_by_count', value: 1651 },
+          },
+          {
+            key: 'https://openalex.org/I1516879',
+            key_display_name: 'Tarbiat Modares University',
+            count: 28,
+            metric: { name: 'sum_cited_by_count', value: 1606 },
+          },
+        ]);
+        const text = textOf(result);
+        expect(text).toContain(
+          'King Saud University (https://openalex.org/I28022161): 75 · sum_cited_by_count 2090\nNational Institute of Technology Tiruchirappalli (https://openalex.org/I122964287): 28 · sum_cited_by_count 1651',
+        );
+        for (const surface of [structured.notice, text]) {
+          expect(surface).toContain('Showing the top 5 groups by sum_cited_by_count, descending');
+          expect(surface).toContain('any omitted group has sum_cited_by_count ≤ 1350 or null');
+          expect(surface).not.toContain('any omitted group has count');
+        }
+      });
+
+      it('keeps the same call without rank_by in count order, carrying no metric', async () => {
+        reply(
+          [
+            institution('I179420787', 'Indian Council of Agricultural Research', 85),
+            institution('I28022161', 'King Saud University', 75),
+            institution('I2799351866', 'Government of India', 73),
+            institution('I165230279', 'Universitas Gadjah Mada', 62),
+            institution('I4210134808', 'Ministry of Science and Technology', 58),
+          ],
+          6843,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'authorships.institutions.lineage',
+          filters: T12543,
+          per_page: 5,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.has('sort')).toBe(false);
+        const structured = result.structuredContent as AnalyzeResult & { notice: string };
+        expect(structured.groups[0]?.key_display_name).toBe(
+          'Indian Council of Agricultural Research',
+        );
+        expect(structured.groups.every((g) => !('metric' in g))).toBe(true);
+        expect(textOf(result)).not.toContain('·');
+        expect(structured.notice).toBe(
+          'Showing the top 5 groups by count. Smallest shown has count = 58; any omitted group has count ≤ 58. Narrow with `filters`, raise `per_page` (max 200), or enumerate all with `order: "key"`.',
+        );
+      });
+
+      it('passes a null nested mean_fwci through on both surfaces of a two-field ranking', async () => {
+        const nestedTypes = [
+          {
+            key: 'https://openalex.org/types/conference-abstract',
+            key_display_name: 'conference-abstract',
+            count: 22,
+            mean_fwci: null,
+          },
+          {
+            key: 'https://openalex.org/types/data-paper',
+            key_display_name: 'data-paper',
+            count: 1,
+            mean_fwci: null,
+          },
+        ];
+        reply(
+          [
+            {
+              key: '2023',
+              key_display_name: '2023',
+              count: 1395,
+              groups: nestedTypes,
+              mean_fwci: 0.7949851140953027,
+            },
+            {
+              key: '2022',
+              key_display_name: '2022',
+              count: 1413,
+              groups: nestedTypes,
+              mean_fwci: 0.7566690119885133,
+            },
+          ],
+          2808,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type',
+          filters: { 'primary_topic.id': 'T12543', publication_year: '2022..2023' },
+          rank_by: { field: 'fwci', stat: 'mean' },
+          per_page: 2,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('fwci.mean:desc');
+        const groups = (result.structuredContent as AnalyzeResult).groups;
+        expect(groups.map((g) => g.key)).toEqual(['2023', '2022']);
+        for (const year of groups) {
+          expect(year.metric).toEqual({ name: 'mean_fwci', value: expect.any(Number) });
+          for (const type of year.groups ?? []) {
+            expect(type.metric).toEqual({ name: 'mean_fwci', value: null });
+          }
+        }
+        expect(bulletTree(textOf(result))).toEqual([
+          {
+            text: '2023: 1395 · mean_fwci 0.7949851140953027',
+            children: [
+              {
+                text: 'conference-abstract (https://openalex.org/types/conference-abstract): 22 · mean_fwci null',
+                children: [],
+              },
+              {
+                text: 'data-paper (https://openalex.org/types/data-paper): 1 · mean_fwci null',
+                children: [],
+              },
+            ],
+          },
+          {
+            text: '2022: 1413 · mean_fwci 0.7566690119885133',
+            children: [
+              {
+                text: 'conference-abstract (https://openalex.org/types/conference-abstract): 22 · mean_fwci null',
+                children: [],
+              },
+              {
+                text: 'data-paper (https://openalex.org/types/data-paper): 1 · mean_fwci null',
+                children: [],
+              },
+            ],
+          },
+        ]);
+        // Both nested lists hold only null types, which mean lists first: the types with an FWCI
+        // (article, review) sit past per_page, and the notice says so on both surfaces.
+        const nested =
+          "2 nested lists hold only groups with a null mean_fwci, in OpenAlex's key order, not ranked by it. Under mean, OpenAlex lists groups without a value first, so a full one may leave out groups that have a value.";
+        expect((result.structuredContent as { notice: string }).notice).toContain(nested);
+        expect(textOf(result)).toContain(nested);
+      });
+
+      it('keeps the groups of an unaggregated field and withdraws the ranking on both surfaces', async () => {
+        // institutions grouped by type, ranked by max summary_stats.h_index: null on every type.
+        const types = ['archive', 'company', 'education', 'facility', 'funder'];
+        reply(
+          types.map((key, n) => ({
+            key,
+            key_display_name: key,
+            count: [99, 9070, 25211, 15146, 12][n],
+            max_summary_stats_h_index: null,
+          })),
+          150871,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'institutions',
+          group_by: 'type',
+          rank_by: { field: 'summary_stats.h_index', stat: 'max' },
+          per_page: 5,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('summary_stats.h_index.max:desc');
+        const structured = result.structuredContent as AnalyzeResult & { notice: string };
+        expect(structured.groups.map((g) => [g.key, g.count, g.metric])).toEqual(
+          types.map((key, n) => [
+            key,
+            [99, 9070, 25211, 15146, 12][n],
+            { name: 'max_summary_stats_h_index', value: null },
+          ]),
+        );
+        const text = textOf(result);
+        for (const surface of [structured.notice, text]) {
+          expect(surface).toContain(
+            'OpenAlex returned no max_summary_stats_h_index value for any group on this page, so the groups are not ranked by it',
+          );
+          expect(surface).not.toContain('Showing the top 5 groups by');
+        }
+        expect(text.split('\n')[0]).not.toContain('ranked by');
+      });
+
+      it('answers a group_by OpenAlex returns no statistic for in count order, not as an outage', async () => {
+        // authors grouped by last_known_institutions.continent, sort=works_count.sum:desc: OpenAlex
+        // serves the plain count-order groups with no sum_works_count key on any of them.
+        reply(
+          [
+            { key: 'unknown', key_display_name: 'unknown', count: 45446770 },
+            { key: 'Q48', key_display_name: 'Asia', count: 23589194 },
+            { key: 'Q46', key_display_name: 'Europe', count: 13397996 },
+          ],
+          99766568,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'authors',
+          group_by: 'last_known_institutions.continent',
+          rank_by: { field: 'works_count', stat: 'sum' },
+          per_page: 3,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('works_count.sum:desc');
+        const structured = result.structuredContent as AnalyzeResult & { notice: string };
+        expect(structured.groups).toEqual([
+          { key: 'unknown', key_display_name: 'unknown', count: 45446770 },
+          { key: 'Q48', key_display_name: 'Asia', count: 23589194 },
+          { key: 'Q46', key_display_name: 'Europe', count: 13397996 },
+        ]);
+        const notice =
+          'OpenAlex returned no sum_works_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric. Showing the top 3 groups by count. Smallest shown has count = 13397996; any omitted group has count ≤ 13397996. Narrow with `filters`, raise `per_page` (max 200), or enumerate all with `order: "key"`.';
+        expect(structured.notice).toBe(notice);
+        const text = textOf(result);
+        expect(text).toContain(notice);
+        expect(text.split('\n')[0]).toBe('99766568 total entities across 3 groups on this page:');
+        expect(text).not.toContain('·');
+      });
+
+      it('ranks awards by funder on summed amount_usd', async () => {
+        reply(
+          [
+            {
+              key: 'https://openalex.org/F4320306076',
+              key_display_name: 'National Science Foundation',
+              count: 693009,
+              sum_amount_usd: 230144317705.94,
+            },
+            {
+              key: 'https://openalex.org/F4320332162',
+              key_display_name: 'Centers for Disease Control and Prevention',
+              count: 90876,
+              sum_amount_usd: 214702288780.97,
+            },
+          ],
+          15376555,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'awards',
+          group_by: 'funder.id',
+          rank_by: { field: 'amount_usd', stat: 'sum' },
+          per_page: 4,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().pathname).toBe('/awards');
+        expect(urlOf().searchParams.get('sort')).toBe('amount_usd.sum:desc');
+        expect((result.structuredContent as AnalyzeResult).groups[0]?.metric).toEqual({
+          name: 'sum_amount_usd',
+          value: 230144317705.94,
+        });
+        expect(textOf(result)).toContain(
+          'National Science Foundation (https://openalex.org/F4320306076): 693009 · sum_amount_usd 230144317705.94',
+        );
+      });
     });
   });
 
@@ -879,6 +1648,240 @@ describe('analyzeTrendsTool', () => {
       expect(rendered).toContain('Wichmann, Arthur,\n    b. 1851.: 15');
       expect(rendered).toContain('unknown (no value; key unknown, label no\n> quote): 5');
     });
+
+    /**
+     * A nested group's label and key can span lines and open with block syntax; each must stay
+     * inside its own bullet at its own depth, so the tree a client renders matches the groups.
+     * (gh #150)
+     */
+    it('keeps multi-line and block-shaped labels inside their own bullet at every depth', () => {
+      const output = text({
+        meta: { count: 70, groups_count: 2, next_cursor: null },
+        groups: [
+          {
+            key: 'https://openalex.org/I1',
+            key_display_name: '# Inst\n- not a list\n    indented ',
+            count: 50,
+            groups: [
+              {
+                key: 'raw key\r\n> not a quote',
+                key_display_name: null,
+                count: 30,
+                groups: [
+                  { key: '1. one', key_display_name: '1. one', count: 20 },
+                  { key: 'unknown', key_display_name: 'no\n## h', count: 5, is_unknown: true },
+                ],
+              },
+              { key: 'k', key_display_name: '- dash\n\nblank line', count: 20, groups: [] },
+            ],
+          },
+          { key: 'https://openalex.org/I2', key_display_name: 'Plain', count: 20, groups: [] },
+        ],
+      });
+
+      const blocks = ['heading', 'blockquote', 'table', 'code', 'thematicBreak'];
+      expect(nodeTypes(output).filter((t) => blocks.includes(t))).toEqual([]);
+      expect(nodeTypes(output).filter((t) => t === 'listItem')).toHaveLength(6);
+      expect(bulletTree(output)).toEqual([
+        {
+          text: '# Inst\n- not a list\n    indented  (https://openalex.org/I1): 50',
+          children: [
+            {
+              text: 'raw key\n> not a quote: 30',
+              children: [
+                { text: '1. one: 20', children: [] },
+                { text: 'unknown (no value; key unknown, label no\n## h): 5', children: [] },
+              ],
+            },
+            { text: '- dash\n\nblank line (k): 20', children: [] },
+          ],
+        },
+        { text: 'Plain (https://openalex.org/I2): 20', children: [] },
+      ]);
+    });
+
+    it('renders nested years ascending with the unknown bucket last, upstream order kept', () => {
+      const years = [
+        { key: '2024', key_display_name: '2024', count: 300 },
+        { key: '-111', key_display_name: '-111', count: 85, is_unknown: true as const },
+        { key: '2022', key_display_name: '2022', count: 200 },
+        { key: '2023', key_display_name: '2023', count: 250 },
+      ];
+      const output = text({
+        meta: { count: 835, groups_count: 1, next_cursor: null },
+        groups: [
+          {
+            key: 'https://openalex.org/types/article',
+            key_display_name: 'article',
+            count: 835,
+            groups: years,
+          },
+        ],
+      });
+      expect(bulletTree(output)[0]?.children.map((c) => c.text)).toEqual([
+        '2022: 200',
+        '2023: 250',
+        '2024: 300',
+        'unknown (no value; key -111): 85',
+      ]);
+    });
+  });
+
+  /**
+   * OpenAlex counts a filter naming a merged-away ID as the surviving entity and names each such
+   * ID in `meta.merged_ids`, on single-field and nested pages alike. The tool carries the pairs on
+   * both surfaces with no notice, and a page without them unchanged. (gh #155)
+   */
+  describe('merged IDs (gh #155)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const PAIR = {
+      id: 'https://openalex.org/A5107411446',
+      merge_into_id: 'https://openalex.org/A5107863564',
+    };
+    const MERGED_LINE =
+      '**Merged IDs:** https://openalex.org/A5107411446 merged into https://openalex.org/A5107863564';
+    const INPUT = {
+      entity_type: 'works' as const,
+      group_by: 'publication_year',
+      filters: { 'authorships.author.id': 'A5107411446' },
+    };
+    const ECHO =
+      'entity_type=works | group_by="publication_year" | filters={"authorships.author.id":"A5107411446"}';
+    const years = [
+      { key: '2021', key_display_name: '2021', count: 40 },
+      { key: '2020', key_display_name: '2020', count: 35 },
+    ];
+
+    it.each([
+      [
+        'a page of groups',
+        years,
+        '75 total entities across 2 groups on this page:\n\n2020: 35\n2021: 40',
+      ],
+      ['an empty page', [], 'No groups found. (count=75, groups_count=2)'],
+    ])(
+      'keeps %s without merged IDs byte-identical on both surfaces',
+      async (_label, groups, body) => {
+        mockAnalyze.mockResolvedValue({
+          meta: { count: 75, groups_count: 2, next_cursor: null },
+          groups,
+        });
+        const result = await runToolContract(analyzeTrendsTool, INPUT);
+        expect(result.isError).toBeFalsy();
+        const { notice, ...structured } = result.structuredContent as Record<string, unknown>;
+        expect(structured).toEqual({
+          meta: { count: 75, groups_count: 2, next_cursor: null },
+          groups,
+          echo: ECHO,
+          totalCount: 75,
+        });
+        // The framework appends the trailer as its own block, opening with a blank line.
+        const trailer = `\n\n**Query:** \`${ECHO}\`\n**Entity Total:** 75`;
+        expect(textOf(result)).toBe(
+          notice === undefined ? `${body}\n${trailer}` : `${body}\n${trailer}\n> ${String(notice)}`,
+        );
+      },
+    );
+
+    it('carries merged_ids on both surfaces after the groups, with no notice', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 75, groups_count: 2, next_cursor: null, merged_ids: [PAIR] },
+        groups: years,
+      });
+      const result = await runToolContract(analyzeTrendsTool, INPUT);
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.meta).toEqual({
+        count: 75,
+        groups_count: 2,
+        next_cursor: null,
+        merged_ids: [PAIR],
+      });
+      expect(structured).not.toHaveProperty('notice');
+      expect(textOf(result)).toContain(
+        `75 total entities across 2 groups on this page:\n\n2020: 35\n2021: 40\n\n${MERGED_LINE}\n\n\n**Query:**`,
+      );
+    });
+
+    it('renders merged_ids after a nested page’s bullets, outside the last bullet', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 75, groups_count: 1, next_cursor: 'IjE5OTYi', merged_ids: [PAIR] },
+        groups: [
+          {
+            key: '2021',
+            key_display_name: '2021',
+            count: 40,
+            groups: [{ key: 'article', key_display_name: 'article', count: 40 }],
+          },
+        ],
+      });
+      const result = await runToolContract(analyzeTrendsTool, {
+        ...INPUT,
+        group_by: 'publication_year,type',
+      });
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { meta: unknown }).meta).toMatchObject({
+        merged_ids: [PAIR],
+      });
+      const [body = ''] = textOf(result).split('\n\n**Query:**');
+      expect(body).toContain(
+        `- 2021: 40\n  - article: 40\n\n${MERGED_LINE}\n\nUpstream next_cursor:`,
+      );
+      expect(bulletTree(body)).toEqual([
+        { text: '2021: 40', children: [{ text: 'article: 40', children: [] }] },
+      ]);
+    });
+
+    it('carries merged_ids on an empty page', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 0, groups_count: 0, next_cursor: null, merged_ids: [PAIR] },
+        groups: [],
+      });
+      const result = await runToolContract(analyzeTrendsTool, INPUT);
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { meta: unknown }).meta).toMatchObject({
+        merged_ids: [PAIR],
+      });
+      expect(textOf(result)).toContain(
+        `No groups found. (count=0, groups_count=0)\n\n${MERGED_LINE}\n\n\n**Query:**`,
+      );
+    });
+
+    it('carries the pair a merged author filter draws through the real service', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() =>
+          Promise.resolve(
+            new Response(
+              JSON.stringify({
+                meta: { count: 75, groups_count: 2, merged_ids: [PAIR], cost_usd: 0.0001 },
+                group_by: years,
+              }),
+              { status: 200 },
+            ),
+          ),
+        ),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockAnalyze.mockImplementation((...args: unknown[]) =>
+        service.analyze(...(args as Parameters<typeof service.analyze>)),
+      );
+
+      const result = await runToolContract(analyzeTrendsTool, INPUT);
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { meta: unknown }).meta).toEqual({
+        count: 75,
+        groups_count: 2,
+        next_cursor: null,
+        merged_ids: [PAIR],
+      });
+      expect(textOf(result)).toContain(MERGED_LINE);
+    });
   });
 
   /**
@@ -887,14 +1890,6 @@ describe('analyzeTrendsTool', () => {
    * the caller's text reads back as sent; the `echo` field itself stays raw. (gh #127)
    */
   describe('caller text in notices (gh #127)', () => {
-    /** The trailer's `>` lines, and the string they quote with the markers stripped. */
-    const quotedNotice = (text: string) => {
-      const lines = text.split('\n').filter((line) => line.startsWith('>'));
-      return {
-        markdown: lines.join('\n'),
-        quoted: lines.map((line) => line.replace(/^> ?/, '')).join('\n'),
-      };
-    };
     const hostile = {
       group_by: 'type <i>x</i> *y*',
       filters: {
@@ -981,6 +1976,11 @@ describe('analyzeTrendsTool', () => {
         'https://openalex.org/subfields/unknown',
         'unknown',
         'unknown (no value; key https://openalex.org/subfields/unknown): 85',
+      ],
+      [
+        'https://openalex.org/countries/UNKNOWN',
+        'unknown',
+        'unknown (no value; key https://openalex.org/countries/UNKNOWN): 85',
       ],
       ['unknown', 'Not recorded', 'unknown (no value; key unknown, label Not recorded): 85'],
     ])('labels the %s bucket (display %s) as unknown', (key, display, line) => {
@@ -1081,6 +2081,17 @@ describe('analyzeTrendsTool', () => {
       expect(description).toContain('/unknown');
       expect(description).toMatch(/boolean/i);
       expect(description).toMatch(/not a filter value/i);
+    });
+
+    it('names the bare unknown key and the upper-case /UNKNOWN country key (gh #157)', () => {
+      const input = analyzeTrendsTool.input.shape.include_unknown.description ?? '';
+      const output =
+        analyzeTrendsTool.output.shape.groups.element.shape.is_unknown.description ?? '';
+      for (const description of [input, output]) {
+        expect(description).toContain('"unknown"');
+        expect(description).toContain('/countries/UNKNOWN');
+        expect(description).toContain('/unknown');
+      }
     });
   });
 
@@ -1212,8 +2223,6 @@ describe('analyzeTrendsTool', () => {
 
   describe('aggregation contracts through the real service', () => {
     const fetchMock = vi.fn<typeof fetch>();
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
     beforeEach(async () => {
       fetchMock.mockReset();
@@ -1368,10 +2377,13 @@ describe('analyzeTrendsTool', () => {
       expect(textOf(result)).toContain('2021: 388\n2023: 412');
     });
 
-    it('names awards groupings in the group_by description (gh #125)', () => {
+    it('names awards groupings and their amount_usd ranking in the group_by description (gh #125, #151)', () => {
       const description = analyzeTrendsTool.input.shape.group_by.description ?? '';
       expect(description).toContain('Awards: "start_year", "funder.id"');
-      expect(description).toContain('do not sum amount_usd');
+      expect(description).toContain(
+        'rank_by {"field": "amount_usd", "stat": "sum"} ranks them by summed amount_usd',
+      );
+      expect(description).not.toContain('do not sum amount_usd');
     });
 
     it.each([undefined, false, true])(
@@ -1542,6 +2554,521 @@ describe('analyzeTrendsTool', () => {
         expect(description).toContain('short or empty');
       }
     });
+
+    /**
+     * A comma-separated group_by nests up to three levels: each group carries the next level's
+     * groups, on both surfaces, and `content[]` renders them as nested bullets. Fixtures are live
+     * responses (2026-12-05). (gh #150)
+     */
+    describe('multi-field group_by (gh #150)', () => {
+      const urlOf = () => new URL(String(fetchMock.mock.lastCall?.[0]));
+      const noticeOf = (result: { structuredContent?: unknown }) =>
+        (result.structuredContent as { notice?: string }).notice ?? '';
+      const types = (counts: number[]) =>
+        counts.map((count, n) => ({
+          key: `https://openalex.org/types/t${n}`,
+          key_display_name: `t${n}`,
+          count,
+        }));
+
+      const YEARS_BY_TYPE = [
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          groups: [
+            { key: 'https://openalex.org/types/article', key_display_name: 'article', count: 1029 },
+            {
+              key: 'https://openalex.org/types/book-chapter',
+              key_display_name: 'book-chapter',
+              count: 142,
+            },
+            {
+              key: 'https://openalex.org/types/conference-paper',
+              key_display_name: 'conference-paper',
+              count: 103,
+            },
+          ],
+        },
+        {
+          key: '2023',
+          key_display_name: '2023',
+          count: 1395,
+          groups: [
+            { key: 'https://openalex.org/types/article', key_display_name: 'article', count: 998 },
+            {
+              key: 'https://openalex.org/types/conference-paper',
+              key_display_name: 'conference-paper',
+              count: 102,
+            },
+            {
+              key: 'https://openalex.org/types/book-chapter',
+              key_display_name: 'book-chapter',
+              count: 79,
+            },
+          ],
+        },
+      ];
+
+      it('returns three nested groups under each year on both surfaces (request 1)', async () => {
+        reply(YEARS_BY_TYPE, 2808);
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type',
+          filters: { 'primary_topic.id': 'T12543', publication_year: '2022..2023' },
+          per_page: 3,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('group_by')).toBe('publication_year,type');
+        expect(urlOf().searchParams.has('cursor')).toBe(false);
+        expect(urlOf().searchParams.has('sort')).toBe(false);
+        expect((result.structuredContent as AnalyzeResult).groups).toEqual(YEARS_BY_TYPE);
+        const text = textOf(result);
+        expect(text).toContain('2808 total entities across 2 top-level groups on this page');
+        expect(bulletTree(text)).toEqual([
+          {
+            text: '2022: 1413',
+            children: [
+              { text: 'article (https://openalex.org/types/article): 1029', children: [] },
+              { text: 'book-chapter (https://openalex.org/types/book-chapter): 142', children: [] },
+              {
+                text: 'conference-paper (https://openalex.org/types/conference-paper): 103',
+                children: [],
+              },
+            ],
+          },
+          {
+            text: '2023: 1395',
+            children: [
+              { text: 'article (https://openalex.org/types/article): 998', children: [] },
+              {
+                text: 'conference-paper (https://openalex.org/types/conference-paper): 102',
+                children: [],
+              },
+              { text: 'book-chapter (https://openalex.org/types/book-chapter): 79', children: [] },
+            ],
+          },
+        ]);
+        // Two years is short of per_page, but each year's three types fill it.
+        expect(noticeOf(result)).toContain('Each nested level is capped at per_page (3)');
+        expect(noticeOf(result)).not.toContain('top 3 groups by count');
+      });
+
+      it('sorts every level by key with sort=key:asc and no cursor (request 2)', async () => {
+        const groups = [
+          {
+            key: 'https://openalex.org/types/article',
+            key_display_name: 'article',
+            count: 2027,
+            groups: [
+              { key: 'bronze', key_display_name: 'bronze', count: 102 },
+              { key: 'closed', key_display_name: 'closed', count: 562 },
+              { key: 'diamond', key_display_name: 'diamond', count: 639 },
+            ],
+          },
+          {
+            key: 'https://openalex.org/types/book',
+            key_display_name: 'book',
+            count: 25,
+            groups: [
+              { key: 'bronze', key_display_name: 'bronze', count: 6 },
+              { key: 'closed', key_display_name: 'closed', count: 7 },
+              { key: 'diamond', key_display_name: 'diamond', count: 9 },
+            ],
+          },
+          {
+            key: 'https://openalex.org/types/book-chapter',
+            key_display_name: 'book-chapter',
+            count: 221,
+            groups: [
+              { key: 'bronze', key_display_name: 'bronze', count: 7 },
+              { key: 'closed', key_display_name: 'closed', count: 201 },
+              { key: 'diamond', key_display_name: 'diamond', count: 1 },
+            ],
+          },
+        ];
+        reply(groups, 2808);
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'type,oa_status',
+          filters: { 'primary_topic.id': 'T12543', publication_year: '2022..2023' },
+          order: 'key',
+          per_page: 3,
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('key:asc');
+        expect(urlOf().searchParams.has('cursor')).toBe(false);
+        const structured = result.structuredContent as AnalyzeResult & {
+          echo: string;
+          notice: string;
+        };
+        expect(structured.meta.next_cursor).toBeNull();
+        expect(structured.groups).toEqual(groups);
+        expect(structured.echo).toContain('order=key');
+        const text = textOf(result);
+        expect(bulletTree(text).map((b) => b.children.map((c) => c.text))).toEqual([
+          ['bronze: 102', 'closed: 562', 'diamond: 639'],
+          ['bronze: 6', 'closed: 7', 'diamond: 9'],
+          ['bronze: 7', 'closed: 201', 'diamond: 1'],
+        ]);
+        for (const surface of [structured.notice, text]) {
+          expect(surface).toContain('key-ascending');
+          expect(surface).toContain('no further page exists');
+          expect(surface).toContain('groups past per_page (3) at any level are not returned');
+          // No cursor walk, so no wrap guidance and no next_cursor advice.
+          expect(surface).not.toContain('wrap');
+          expect(surface).not.toContain('next_cursor');
+          expect(surface).not.toContain('top 3 groups by count');
+        }
+      });
+
+      it('nests a three-field group_by to the third level on both surfaces', async () => {
+        const groups = [
+          {
+            key: '2023',
+            key_display_name: '2023',
+            count: 1395,
+            groups: [
+              {
+                key: 'https://openalex.org/types/article',
+                key_display_name: 'article',
+                count: 998,
+                groups: [
+                  { key: 'diamond', key_display_name: 'diamond', count: 400 },
+                  { key: 'closed', key_display_name: 'closed', count: 300 },
+                ],
+              },
+            ],
+          },
+        ];
+        reply(groups, 1395);
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type,oa_status',
+        });
+
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('group_by')).toBe('publication_year,type,oa_status');
+        const structured = result.structuredContent as AnalyzeResult;
+        expect(structured.groups).toEqual(groups);
+        expect(structured.groups[0]?.groups?.[0]?.groups?.[0]).not.toHaveProperty('groups');
+        // No level holds per_page (200) groups, so no truncation notice.
+        expect(noticeOf(result)).toBe('');
+        expect(bulletTree(textOf(result))).toEqual([
+          {
+            text: '2023: 1395',
+            children: [
+              {
+                text: 'article (https://openalex.org/types/article): 998',
+                children: [
+                  { text: 'diamond: 400', children: [] },
+                  { text: 'closed: 300', children: [] },
+                ],
+              },
+            ],
+          },
+        ]);
+      });
+
+      it.each([
+        [
+          'include_unknown',
+          'language,publication_year',
+          true,
+          'language:include_unknown,publication_year:include_unknown',
+        ],
+        [
+          'a native suffix on the first field alone',
+          'language:include_unknown,publication_year',
+          false,
+          'language:include_unknown,publication_year',
+        ],
+      ] as const)(
+        'flags the top-level unknown language bucket with %s, on both surfaces',
+        async (_label, groupBy, includeUnknown, sent) => {
+          reply(
+            [
+              {
+                key: 'https://openalex.org/languages/en',
+                key_display_name: 'English',
+                count: 90,
+                groups: [{ key: '2024', key_display_name: '2024', count: 90 }],
+              },
+              {
+                key: 'https://openalex.org/languages/unknown',
+                key_display_name: 'unknown',
+                count: 10,
+                groups: [{ key: '2024', key_display_name: '2024', count: 10 }],
+              },
+            ],
+            100,
+          );
+          const result = await runToolContract(analyzeTrendsTool, {
+            entity_type: 'works',
+            group_by: groupBy,
+            include_unknown: includeUnknown,
+          });
+
+          expect(result.isError).toBeFalsy();
+          expect(urlOf().searchParams.get('group_by')).toBe(sent);
+          const structured = result.structuredContent as AnalyzeResult & { echo: string };
+          expect(structured.groups[1]).toMatchObject({
+            key: 'https://openalex.org/languages/unknown',
+            is_unknown: true,
+          });
+          expect(structured.groups[0]).not.toHaveProperty('is_unknown');
+          expect(structured.echo).toContain('include_unknown=true');
+          expect(bulletTree(textOf(result)).map((b) => b.text)).toEqual([
+            'English (https://openalex.org/languages/en): 90',
+            'unknown (no value; key https://openalex.org/languages/unknown): 10',
+          ]);
+        },
+      );
+
+      it.each([
+        'authorships.countries,oa_status',
+        'oa_status,authorships.countries:include_unknown',
+      ])('discloses the first-100-authorships cap for %s on both surfaces', async (groupBy) => {
+        reply(
+          [
+            {
+              key: 'gold',
+              key_display_name: 'gold',
+              count: 3,
+              groups: [
+                {
+                  key: 'https://openalex.org/countries/US',
+                  key_display_name: 'United States',
+                  count: 3,
+                },
+              ],
+            },
+          ],
+          3,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: groupBy,
+        });
+        expect(result.isError).toBeFalsy();
+        for (const surface of [noticeOf(result), textOf(result)]) {
+          expect(surface).toMatch(/first 100 authorships/);
+          expect(surface).toContain('authorships.institutions.country_code');
+        }
+      });
+
+      it('replaces the key-order advice on a full count-order page with the per-level cap', async () => {
+        reply(
+          [
+            { key: '2024', key_display_name: '2024', count: 50, groups: types([30, 20]) },
+            { key: '2023', key_display_name: '2023', count: 40, groups: types([25]) },
+          ],
+          90,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type',
+          per_page: 2,
+        });
+        expect(result.isError).toBeFalsy();
+        for (const surface of [noticeOf(result), textOf(result)]) {
+          expect(surface).toContain('Showing the top 2 groups by count');
+          expect(surface).toContain('any omitted top-level group has count ≤ 40');
+          expect(surface).toContain('Each nested level is also capped at per_page (2)');
+          expect(surface).not.toContain('order: "key"');
+        }
+      });
+
+      it('flags a full nested list when the top level is short', async () => {
+        reply(
+          [
+            { key: '2024', key_display_name: '2024', count: 60, groups: types([30, 20, 10]) },
+            { key: '2023', key_display_name: '2023', count: 5, groups: types([5]) },
+          ],
+          65,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type',
+          per_page: 3,
+        });
+        expect(result.isError).toBeFalsy();
+        for (const surface of [noticeOf(result), textOf(result)]) {
+          expect(surface).toContain('Each nested level is capped at per_page (3)');
+          expect(surface).not.toContain('top 3 groups by count');
+          expect(surface).not.toContain('order: "key"');
+        }
+      });
+
+      it('reports an empty multi-field page as no groups', async () => {
+        reply([], 0);
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year,type',
+          order: 'key',
+        });
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('sort')).toBe('key:asc');
+        expect(textOf(result)).toContain('No groups found');
+        expect(noticeOf(result)).toContain('No groups returned');
+        expect(noticeOf(result)).not.toContain('no further page');
+      });
+
+      it.each([
+        [
+          'a boolean field',
+          { group_by: 'is_oa,type' },
+          "Field 'is_oa' is not supported in a multi-dimensional group_by. Combine plain group-able fields instead.",
+        ],
+        [
+          'a boolean field under order "key"',
+          { group_by: 'is_oa,type', order: 'key' },
+          "Field 'is_oa' is not supported in a multi-dimensional group_by. Combine plain group-able fields instead.",
+        ],
+        [
+          'a fourth field',
+          { group_by: 'publication_year,type,oa_status,language' },
+          'group_by supports at most 3 dimensions; got 4.',
+        ],
+        [
+          'a caller cursor',
+          { group_by: 'type,oa_status', cursor: 'IjE0MDAi' },
+          'Cursor pagination is not supported with multi-dimensional group_by.',
+        ],
+      ] as const)(
+        'returns the OpenAlex refusal of %s as InvalidParams on both surfaces',
+        async (_label, input, message) => {
+          fetchMock.mockImplementationOnce(async () =>
+            Response.json({ error: 'Invalid query parameters error.', message }, { status: 400 }),
+          );
+          const result = await runToolContract(analyzeTrendsTool, {
+            entity_type: 'works',
+            ...input,
+          });
+          expect(fetchMock).toHaveBeenCalledTimes(1);
+          expect(urlOf().searchParams.get('cursor')).toBe('cursor' in input ? input.cursor : null);
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.InvalidParams,
+              data: { reason: 'upstream_invalid_params_other' },
+            },
+          });
+          expect(textOf(result)).toContain(message);
+        },
+      );
+
+      /**
+       * Regression pin: a single-field call sends the query it always has and renders the same
+       * text and notice, byte for byte — flat lines, no bullets, no `groups` key.
+       */
+      it('keeps a single-field call byte-identical on the wire and both surfaces', async () => {
+        reply(
+          [
+            { key: '2024', key_display_name: '2024', count: 300 },
+            { key: '2023', key_display_name: '2023', count: 250 },
+            { key: '2022', key_display_name: '2022', count: 200 },
+          ],
+          835,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'publication_year',
+          per_page: 3,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(urlOf().searchParams.get('group_by')).toBe('publication_year');
+        expect(urlOf().searchParams.get('per_page')).toBe('3');
+        for (const absent of ['sort', 'cursor', 'filter']) {
+          expect(urlOf().searchParams.has(absent)).toBe(false);
+        }
+        const structured = result.structuredContent as AnalyzeResult & { notice: string };
+        expect(structured.groups.every((g) => !('groups' in g))).toBe(true);
+        expect(structured.notice).toBe(
+          'Showing the top 3 groups by count. Smallest shown has count = 200; any omitted group has count ≤ 200. Narrow with `filters`, raise `per_page` (max 200), or enumerate all with `order: "key"`.',
+        );
+        const formatted = analyzeTrendsTool.format?.(structured) ?? [];
+        expect((formatted[0] as { text: string }).text).toBe(
+          '835 total entities across 3 groups on this page:\n\n2022: 200\n2023: 250\n2024: 300',
+        );
+      });
+
+      it.each([
+        ['works', 'authorships.institutions.country_code', 3524],
+        ['authors', 'last_known_institutions.country_code', 45446770],
+      ] as const)(
+        'flags the /countries/UNKNOWN bucket of %s %s on both surfaces (gh #157)',
+        async (entityType, groupBy, count) => {
+          reply(
+            [
+              {
+                key: 'https://openalex.org/countries/UNKNOWN',
+                key_display_name: 'unknown',
+                count,
+              },
+              {
+                key: 'https://openalex.org/countries/US',
+                key_display_name: 'United States',
+                count: 9,
+              },
+            ],
+            count + 9,
+          );
+          const result = await runToolContract(analyzeTrendsTool, {
+            entity_type: entityType,
+            group_by: groupBy,
+            include_unknown: true,
+            per_page: 5,
+          });
+          expect(result.isError).toBeFalsy();
+          expect(urlOf().pathname).toBe(`/${entityType}`);
+          expect((result.structuredContent as AnalyzeResult).groups[0]).toEqual({
+            key: 'https://openalex.org/countries/UNKNOWN',
+            key_display_name: 'unknown',
+            count,
+            is_unknown: true,
+          });
+          expect(textOf(result)).toContain(
+            `unknown (no value; key https://openalex.org/countries/UNKNOWN): ${count}`,
+          );
+        },
+      );
+
+      it('flags no country bucket with include_unknown off (gh #157)', async () => {
+        reply(
+          [
+            {
+              key: 'https://openalex.org/countries/UNKNOWN',
+              key_display_name: 'unknown',
+              count: 7,
+            },
+          ],
+          7,
+        );
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'authorships.institutions.country_code',
+        });
+        expect((result.structuredContent as AnalyzeResult).groups[0]).not.toHaveProperty(
+          'is_unknown',
+        );
+        expect(textOf(result)).toContain('unknown (https://openalex.org/countries/UNKNOWN): 7');
+      });
+
+      it('states the per-level page and top-level count in the descriptions', () => {
+        expect(analyzeTrendsTool.input.shape.group_by.description).toMatch(/up to three/i);
+        expect(analyzeTrendsTool.input.shape.per_page.description).toMatch(/every level/i);
+        expect(analyzeTrendsTool.input.shape.order.description).toMatch(
+          /several group_by fields[^.]*"key" orders every level by key on one page/,
+        );
+        expect(analyzeTrendsTool.input.shape.cursor.description).toContain(
+          'A multi-field group_by takes no cursor',
+        );
+        expect(analyzeTrendsTool.description).toMatch(/nest/i);
+      });
+    });
   });
 
   /**
@@ -1572,9 +3099,6 @@ describe('analyzeTrendsTool', () => {
     afterEach(() => {
       vi.unstubAllGlobals();
     });
-
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
     async function run(filters: Record<string, string>) {
       const fetchMock = vi.fn((input: unknown) => {
@@ -1787,6 +3311,229 @@ describe('analyzeTrendsTool', () => {
           thrownBy: 'service',
         });
       });
+    });
+  });
+
+  /**
+   * `corpus`, `include_pulled`, and `include_parts` widen OpenAlex's default works view before
+   * aggregation. These run the real service over a stubbed `fetch`, so the URLs pinned are the
+   * ones that ship. (gh #149)
+   */
+  describe('works view inputs (gh #149)', () => {
+    const fetchMock = vi.fn<typeof fetch>();
+    const groups = [
+      { key: 'https://openalex.org/types/article', key_display_name: 'article', count: 5 },
+      { key: 'https://openalex.org/types/dataset', key_display_name: 'dataset', count: 3 },
+    ];
+
+    beforeEach(async () => {
+      fetchMock.mockReset();
+      fetchMock.mockImplementation(async () =>
+        Response.json({ meta: { count: 8, groups_count: 2, next_cursor: null }, group_by: groups }),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockAnalyze.mockImplementation((...args: unknown[]) =>
+        service.analyze(...(args as Parameters<typeof service.analyze>)),
+      );
+    });
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    /** Each request's query string without credentials, so the pin reads the same everywhere. */
+    const queries = () =>
+      fetchMock.mock.calls.map(([input]) => {
+        const params = new URL(String(input)).searchParams;
+        params.delete('api_key');
+        params.delete('mailto');
+        return params.toString();
+      });
+
+    const call = (args: Record<string, unknown>) =>
+      runToolContract(analyzeTrendsTool, args as never);
+
+    describe('omitted: requests and surfaces are unchanged', () => {
+      it('keeps a filtered works group_by byte-identical on the wire and both surfaces', async () => {
+        const result = await call({
+          entity_type: 'works',
+          group_by: 'type',
+          filters: { publication_year: '2020' },
+          per_page: 2,
+        });
+        const structured = result.structuredContent as Record<string, unknown>;
+        const echo = 'entity_type=works | group_by="type" | filters={"publication_year":"2020"}';
+
+        expect(result.isError).toBeFalsy();
+        expect(queries()).toEqual(['group_by=type&filter=publication_year%3A2020&per_page=2']);
+        expect(structured.echo).toBe(echo);
+        expect(structured.meta).toEqual({ count: 8, groups_count: 2, next_cursor: null });
+        expect(textOf(result)).toContain(`**Query:** \`${echo}\``);
+      });
+
+      it('groups authors without a works view parameter', async () => {
+        const result = await call({ entity_type: 'authors', group_by: 'has_orcid' });
+
+        expect(result.isError).toBeFalsy();
+        expect(queries()).toEqual(['group_by=has_orcid&per_page=200']);
+      });
+    });
+
+    it.each([
+      [{ corpus: 'core' }, 'corpus=core', 'corpus=core'],
+      [{ corpus: 'expansion' }, 'corpus=expansion', 'corpus=expansion'],
+      [{ corpus: 'all' }, 'corpus=all', 'corpus=all'],
+      [{ include_pulled: true }, 'include_pulled=true', 'include_pulled=true'],
+      [{ include_pulled: false }, 'include_pulled=false', 'include_pulled=false'],
+      [{ include_parts: true }, 'include_parts=true', 'include_parts=true'],
+      [{ include_parts: false }, 'include_parts=false', 'include_parts=false'],
+      [
+        { include_parts: false, include_pulled: true, corpus: 'all' },
+        'corpus=all&include_pulled=true&include_parts=false',
+        'corpus=all | include_pulled=true | include_parts=false',
+      ],
+    ])(
+      'sends %j before aggregation and echoes it on both surfaces',
+      async (view, onWire, echoed) => {
+        const result = await call({
+          entity_type: 'works',
+          group_by: 'type',
+          filters: { is_retracted: 'true' },
+          per_page: 2,
+          ...view,
+        });
+        const structured = result.structuredContent as Record<string, unknown>;
+        const echo = `entity_type=works | group_by="type" | filters={"is_retracted":"true"} | ${echoed}`;
+
+        expect(result.isError).toBeFalsy();
+        expect(queries()).toEqual([
+          `group_by=type&filter=is_retracted%3Atrue&${onWire}&per_page=2`,
+        ]);
+        expect(structured.echo).toBe(echo);
+        expect(structured.totalCount).toBe(8);
+        expect(textOf(result)).toContain(`**Query:** \`${echo}\``);
+      },
+    );
+
+    it('sends the view again on a key walk with a cursor', async () => {
+      const result = await call({
+        entity_type: 'works',
+        group_by: 'publication_year',
+        cursor: 'IjE0MDAi',
+        corpus: 'all',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries()).toEqual([
+        'group_by=publication_year&corpus=all&per_page=200&cursor=IjE0MDAi',
+      ]);
+      expect((result.structuredContent as { echo: string }).echo).toBe(
+        'entity_type=works | group_by="publication_year" | corpus=all | order=key',
+      );
+    });
+
+    it('names the view in the no-groups notice of an empty first page', async () => {
+      fetchMock.mockImplementation(async () =>
+        Response.json({ meta: { count: 0, groups_count: 0, next_cursor: null }, group_by: [] }),
+      );
+      const result = await call({ entity_type: 'works', group_by: 'type', corpus: 'expansion' });
+      const expected =
+        'No groups returned for entity_type=works | group_by="type" | corpus=expansion. Try removing filters or grouping by a different field.';
+
+      const notice = (result.structuredContent as { notice: string }).notice;
+      expect(renderedText(notice)).toBe(expected);
+      expect(renderedText(textOf(result))).toContain(expected);
+    });
+
+    describe('works_only_input', () => {
+      const RECOVERY =
+        'Drop corpus, include_pulled, and include_parts, or aggregate works: only works have an expansion corpus, pulled works, and components.';
+
+      it.each([
+        ['authors', { corpus: 'all' }, ['corpus'], '`corpus` applies'],
+        ['sources', { corpus: 'core' }, ['corpus'], '`corpus` applies'],
+        ['institutions', { include_pulled: true }, ['include_pulled'], '`include_pulled` applies'],
+        ['topics', { include_pulled: false }, ['include_pulled'], '`include_pulled` applies'],
+        ['keywords', { include_parts: true }, ['include_parts'], '`include_parts` applies'],
+        ['publishers', { include_parts: false }, ['include_parts'], '`include_parts` applies'],
+        ['funders', { corpus: 'expansion' }, ['corpus'], '`corpus` applies'],
+        [
+          'awards',
+          { corpus: 'all', include_pulled: true, include_parts: false },
+          ['corpus', 'include_pulled', 'include_parts'],
+          '`corpus`, `include_pulled`, `include_parts` apply',
+        ],
+      ])(
+        'rejects a %s group_by carrying %j before any request, on both surfaces',
+        async (entityType, view, inputs, lead) => {
+          const result = await call({ entity_type: entityType, group_by: 'type', ...view });
+          const message = `${lead} to works only — entity_type is "${entityType}".`;
+
+          expect(result.isError).toBe(true);
+          expect(fetchMock).not.toHaveBeenCalled();
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.ValidationError,
+              message,
+              data: {
+                reason: 'works_only_input',
+                entityType,
+                inputs,
+                recovery: { hint: RECOVERY },
+              },
+            },
+          });
+          // content[] escapes the message's code spans, so it reads back literally once rendered.
+          const shown = renderedText(textOf(result));
+          expect(shown).toContain(message);
+          expect(shown).toContain(RECOVERY);
+          expect(shown).toContain('works_only_input');
+        },
+      );
+
+      it('declares the reason last, as a handler-local ValidationError', () => {
+        const errors = analyzeTrendsTool.errors ?? [];
+        expect(errors.at(-1)).toMatchObject({
+          reason: 'works_only_input',
+          code: JsonRpcErrorCode.ValidationError,
+          recovery: RECOVERY,
+        });
+        expect(errors.at(-1)).not.toHaveProperty('thrownBy');
+      });
+    });
+
+    it.each([
+      [{ corpus: 'bogus' }, 'corpus: Invalid option: expected one of "core"|"expansion"|"all"'],
+      [{ include_pulled: 'maybe' }, 'include_pulled: Invalid input: expected boolean'],
+      [{ include_parts: 1 }, 'include_parts: Invalid input: expected boolean'],
+    ])('rejects %j before any request', async (view, issue) => {
+      const result = await call({ entity_type: 'works', group_by: 'type', ...view });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { code: JsonRpcErrorCode.InvalidParams },
+      });
+      expect(renderedText(textOf(result))).toContain(issue);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it('describes the default view and the cursor rule', () => {
+      const { corpus, include_pulled, include_parts, cursor } = analyzeTrendsTool.input.shape;
+      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      for (const field of [corpus, include_pulled, include_parts]) {
+        expect(field.description).toMatch(/default view/);
+        expect(field.description).toMatch(/cursor/);
+        expect(field.description).toMatch(/works_only_input/);
+      }
+      expect(corpus.description).toMatch(/expansion/);
+      expect(include_pulled.description).toMatch(/retracted, withdrawn, or removed/);
+      expect(include_parts.description).toMatch(/components of other works/);
+      expect(cursor.description).toMatch(/corpus/);
+      const echo = analyzeTrendsTool.enrichment?.echo.description ?? '';
+      expect(echo).toMatch(/corpus/);
     });
   });
 

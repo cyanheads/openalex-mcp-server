@@ -242,11 +242,10 @@ describe('OpenAlexService', () => {
           'primary_location.source.listed_in',
           'study_designs.id',
           'title_abstract_keywords.search',
-          'volume.id',
         ]),
       );
       expect(catalog.works.select).toEqual(
-        expect.arrayContaining(['rerank_score', 'study_designs', 'volume']),
+        expect.arrayContaining(['rerank_score', 'study_designs']),
       );
       expect(catalog.sources.filter).toEqual(
         expect.arrayContaining(['host_organization.country_code', 'listed_in']),
@@ -270,7 +269,94 @@ describe('OpenAlexService', () => {
         ]),
       );
       expect(awards.filter).not.toContain('openalex');
-      expect(awards.select).toEqual(expect.arrayContaining(DEFAULT_SELECT.awards));
+    });
+
+    /**
+     * The 2026-12-05 regeneration: the part-of links and pulled-work fields OpenAlex added, and
+     * none of the names it lists but refuses — the retired works `volume` select field, and the
+     * filter keys it answers "can't be used as a filter". (gh #152)
+     */
+    it('carries the fields the 2026-12-05 regeneration recovered, and none OpenAlex refuses (gh #152)', async () => {
+      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const catalog = getFieldCatalog();
+      expect(catalog.works.filter).toEqual(
+        expect.arrayContaining([
+          'has_parent_work',
+          'is_pulled',
+          'parent_works.id',
+          'pull_notice_works.id',
+          'ids.arxiv',
+          'lineage',
+        ]),
+      );
+      expect(catalog.works.select).toEqual(
+        expect.arrayContaining(['is_pulled', 'parent_works', 'pull_notice_works', 'lineage']),
+      );
+      expect(catalog.authors.filter).toEqual(expect.arrayContaining(['is_claimed', 'type']));
+      expect(catalog.sources.filter).toContain('is_suspected_hijacked');
+      expect(catalog.funders.select).toEqual(
+        expect.arrayContaining(['awards_api_url', 'works_api_url']),
+      );
+      expect(catalog.awards.select).toEqual(
+        expect.arrayContaining(['keywords', 'sustainable_development_goals']),
+      );
+
+      expect(catalog.works.select).not.toContain('volume');
+      for (const [entityType, refused] of [
+        ['works', ['type_crossref', 'volume.id']],
+        ['authors', ['scopus']],
+        ['sources', ['is_in_jstage']],
+        ['institutions', ['concept.id', 'concepts.id', 'x_concepts.id']],
+      ] as const) {
+        for (const field of refused) {
+          expect(catalog[entityType].filter, `${entityType} lists ${field}`).not.toContain(field);
+        }
+      }
+    });
+
+    /**
+     * Every field a bare lookup requests must be one OpenAlex accepts as a select field: a default
+     * the catalog does not list would fail every call that names no `select`. (gh #152)
+     */
+    it.each(ENTITY_TYPES_UNDER_TEST)(
+      'lists every %s DEFAULT_SELECT field among the catalog select fields (gh #152)',
+      async (entityType) => {
+        const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+        const { select } = getFieldCatalog()[entityType];
+        for (const field of DEFAULT_SELECT[entityType]) {
+          expect(select, `${entityType} DEFAULT_SELECT names ${field}`).toContain(field);
+        }
+      },
+    );
+
+    it('lists the select fields the pulled-work and institution-status defaults name (gh #152)', async () => {
+      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const catalog = getFieldCatalog();
+      expect(catalog.works.select).toEqual(
+        expect.arrayContaining(['is_pulled', 'pull_notice_works']),
+      );
+      expect(catalog.institutions.select).toContain('status');
+    });
+
+    it('widens a dotted select under a field the regeneration added to that field (gh #152)', async () => {
+      vi.mocked(globalThis.fetch).mockResolvedValue(
+        jsonResponse({ id: 'https://openalex.org/W1', display_name: 'T', parent_works: [] }),
+      );
+      const service = await getService();
+
+      await service.search(
+        {
+          entityType: 'works',
+          id: 'W1',
+          select: ['parent_works.id', 'pull_notice_works.link_type'],
+        },
+        createMockContext(),
+      );
+
+      expect(lastFetchUrl().pathname).toBe('/works/W1');
+      expect(lastFetchUrl().searchParams.get('select')).toBe(
+        'id,display_name,parent_works,pull_notice_works',
+      );
     });
 
     it('suggests a recovered field for a near-miss upstream rejects (gh #104)', async () => {
@@ -4169,6 +4255,13 @@ describe('OpenAlexService', () => {
       ['apc_list.value_usd', '-111', '-111'],
       ['apc_paid.value_usd (order: key)', 'unknown', 'unknown'],
       ['primary_topic.subfield.id', 'https://openalex.org/subfields/unknown', 'unknown'],
+      ['language', 'https://openalex.org/languages/unknown', 'unknown'],
+      // Country-code fields key it in upper case (gh #157).
+      [
+        'authorships.institutions.country_code',
+        'https://openalex.org/countries/UNKNOWN',
+        'unknown',
+      ],
     ])('flags the %s bucket keyed %s with is_unknown', async (_field, key, display) => {
       respondWithGroups([
         { key, key_display_name: display, count: 48777 },
@@ -4185,10 +4278,58 @@ describe('OpenAlexService', () => {
       ]);
     });
 
+    /**
+     * Every country-code group_by field the tool lists keys its missing-value bucket
+     * `https://openalex.org/countries/UNKNOWN`, upper case, unlike the lower-case `/unknown` of
+     * other ID fields (live sweep of every groupable field on all nine entity types, 2026-12-05).
+     * (gh #157)
+     */
+    it.each([
+      ['works', 'authorships.countries'],
+      ['works', 'authorships.institutions.country_code'],
+      ['works', 'institutions.country_code'],
+      ['works', 'institution_assertions.country_code'],
+      ['authors', 'affiliations.institution.country_code'],
+      ['authors', 'last_known_institutions.country_code'],
+      ['sources', 'country_code'],
+      ['funders', 'country_code'],
+      ['awards', 'institution_awarded.country_code'],
+      ['awards', 'recipient_countries.country_code'],
+    ] as const)(
+      'flags the upper-case country bucket on %s %s (gh #157)',
+      async (entityType, field) => {
+        respondWithGroups([
+          {
+            key: 'https://openalex.org/countries/UNKNOWN',
+            key_display_name: 'unknown',
+            count: 3524,
+          },
+          { key: 'https://openalex.org/countries/US', key_display_name: 'United States', count: 9 },
+        ]);
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType, groupBy: field, includeUnknown: true },
+          createMockContext(),
+        );
+        expect(lastFetchUrl().pathname).toBe(`/${entityType}`);
+        expect(lastFetchUrl().searchParams.get('group_by')).toBe(`${field}:include_unknown`);
+        expect(result.groups).toEqual([
+          {
+            key: 'https://openalex.org/countries/UNKNOWN',
+            key_display_name: 'unknown',
+            count: 3524,
+            is_unknown: true,
+          },
+          { key: 'https://openalex.org/countries/US', key_display_name: 'United States', count: 9 },
+        ]);
+      },
+    );
+
     it('never flags a group when include_unknown is off', async () => {
       respondWithGroups([
         { key: '-111', key_display_name: '-111', count: 5 },
         { key: 'unknown', key_display_name: 'unknown', count: 3 },
+        { key: 'https://openalex.org/countries/UNKNOWN', key_display_name: 'unknown', count: 2 },
       ]);
       const service = await getService();
       const result = await service.analyze(
@@ -4247,6 +4388,20 @@ describe('OpenAlexService', () => {
         createMockContext(),
       );
       expect(result.groups.every((g) => !('is_unknown' in g))).toBe(true);
+    });
+
+    it('matches only the /unknown path segment case-insensitively, never a bare value in another case', async () => {
+      respondWithGroups([
+        { key: 'Unknown', key_display_name: 'Unknown', count: 5 },
+        { key: 'https://openalex.org/I1unknown', key_display_name: 'Inst', count: 4 },
+        { key: 'https://openalex.org/countries/Unknown', key_display_name: 'unknown', count: 3 },
+      ]);
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'authorships.institutions.id', includeUnknown: true },
+        createMockContext(),
+      );
+      expect(result.groups.map((g) => g.is_unknown === true)).toEqual([false, false, true]);
     });
   });
 
@@ -4527,10 +4682,11 @@ describe('OpenAlexService', () => {
     /**
      * Characterization: what 0.11.0 sent for each select it accepted. A comma-free entry keeps
      * its bytes — `[""]` still sends a trailing empty name, `" doi"` its space — so every request
-     * that worked unsplit is unchanged.
+     * that worked unsplit is unchanged. The two default rows send the curated works default,
+     * which carries retraction and pull status since gh #154.
      */
     const curatedWorks =
-      'id,display_name,doi,publication_year,type,cited_by_count,open_access,primary_topic,primary_location,best_oa_location';
+      'id,display_name,doi,publication_year,type,cited_by_count,is_retracted,is_pulled,pull_notice_works,open_access,primary_topic,primary_location,best_oa_location';
     it.each([
       [undefined, curatedWorks],
       [[], curatedWorks],
@@ -5455,6 +5611,43 @@ describe('OpenAlexService', () => {
     });
   });
 
+  // --- Works status, topic keywords, institution status in the defaults (gh #153, #154, #156) ---
+
+  describe('default projections on searches and id lookups (gh #153, #154, #156)', () => {
+    const WORKS =
+      'id,display_name,doi,publication_year,type,cited_by_count,is_retracted,is_pulled,pull_notice_works,open_access,primary_topic,primary_location,best_oa_location';
+    const TOPICS = 'id,display_name,description,subfield,field,domain,works_count,cited_by_count';
+    const INSTITUTIONS = 'id,display_name,ror,country_code,type,status,works_count,cited_by_count';
+
+    it.each([
+      ['works', undefined, WORKS],
+      ['works', 'W2905407753', WORKS],
+      ['topics', undefined, TOPICS],
+      ['topics', 'T10048', TOPICS],
+      ['institutions', undefined, INSTITUTIONS],
+      ['institutions', 'I114531698', INSTITUTIONS],
+    ] as const)('sends the %s default (id %s) without a select', async (entityType, id, sent) => {
+      routeFetch({
+        [`/${entityType}`]: () => jsonResponse({ meta: { count: 0, per_page: 25 }, results: [] }),
+        ...(id && { [`/${entityType}/${id}`]: () => jsonResponse({ id, display_name: 'Test' }) }),
+      });
+      const service = await getService();
+      await service.search({ entityType, ...(id && { id }) }, createMockContext());
+
+      expect(lastFetchUrl().pathname).toBe(id ? `/${entityType}/${id}` : `/${entityType}`);
+      expect(lastFetchUrl().searchParams.get('select')).toBe(sent);
+    });
+
+    it('still returns topic keywords to a select naming them', async () => {
+      const service = await getService();
+      await service.search(
+        { entityType: 'topics', query: 'groundwater', select: ['keywords'] },
+        createMockContext(),
+      );
+      expect(lastFetchUrl().searchParams.get('select')).toBe('id,display_name,keywords');
+    });
+  });
+
   // --- best_oa_location in the default works projection (gh #79) ---
 
   describe('default works projection carries best_oa_location (gh #79)', () => {
@@ -5532,6 +5725,224 @@ describe('OpenAlexService', () => {
         license: 'cc-by',
         version: 'acceptedVersion',
         source: { display_name: 'Institutional Repository' },
+      });
+    });
+  });
+
+  /**
+   * OpenAlex's default works view leaves out the expansion corpus, pulled works, and components
+   * of other works; `corpus`, `include_pulled`, and `include_parts` widen it. Each is sent only
+   * when set, `false` included, so a request setting none is the URL it always was. (gh #149)
+   */
+  describe('works view parameters (gh #149)', () => {
+    /** Every request's query string, credentials dropped, in the order they were sent. */
+    const sentQueries = () =>
+      vi.mocked(globalThis.fetch).mock.calls.map(([input]) => {
+        const params = new URL(String(input)).searchParams;
+        params.delete('api_key');
+        params.delete('mailto');
+        return params.toString();
+      });
+
+    describe('omitted: the request is unchanged', () => {
+      it('sends a filtered, sorted works list as before', async () => {
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            query: 'kelp',
+            filters: { publication_year: '2020' },
+            sort: '-cited_by_count',
+            select: ['doi'],
+            perPage: 5,
+          },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([
+          'search=kelp&filter=publication_year%3A2020&sort=cited_by_count%3Adesc&select=id%2Cdisplay_name%2Cdoi&per_page=5&cursor=*',
+        ]);
+      });
+
+      it('sends a semantic page as before', async () => {
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            query: 'kelp forests',
+            searchMode: 'semantic',
+            select: ['doi'],
+            perPage: 10,
+            page: 2,
+          },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([
+          'search.semantic=kelp+forests&select=id%2Cdisplay_name%2Cdoi&per_page=10&page=2',
+        ]);
+      });
+
+      it('sends a seeded sample page and its population request as before', async () => {
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            filters: { type: 'dataset' },
+            select: ['doi'],
+            perPage: 20,
+            sample: 40,
+            seed: '7',
+            page: 2,
+          },
+          createMockContext(),
+        );
+        expect(sentQueries().sort()).toEqual([
+          'filter=type%3Adataset&select=id%2Cdisplay_name%2Cdoi&per_page=1&cursor=*',
+          'filter=type%3Adataset&select=id%2Cdisplay_name%2Cdoi&per_page=20&sample=40&seed=7&page=2',
+        ]);
+      });
+
+      it('sends a by-ID lookup as before', async () => {
+        vi.mocked(globalThis.fetch).mockResolvedValue(
+          jsonResponse({ id: 'https://openalex.org/W2741809807', display_name: 'A work' }),
+        );
+        const service = await getService();
+        await service.search(
+          { entityType: 'works', id: 'W2741809807', select: ['doi'] },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual(['select=id%2Cdisplay_name%2Cdoi']);
+      });
+
+      it('sends a group_by and a key walk as before', async () => {
+        vi.mocked(globalThis.fetch).mockImplementation(() =>
+          Promise.resolve(jsonResponse({ meta: { count: 3 }, group_by: [] })),
+        );
+        const service = await getService();
+        await service.analyze(
+          { entityType: 'works', groupBy: 'type', filters: { is_oa: 'true' }, perPage: 50 },
+          createMockContext(),
+        );
+        await service.analyze(
+          { entityType: 'works', groupBy: 'publication_year', order: 'key', cursor: '*' },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([
+          'group_by=type&filter=is_oa%3Atrue&per_page=50',
+          'group_by=publication_year&cursor=*',
+        ]);
+      });
+    });
+
+    describe('set: each is sent as written, false included', () => {
+      const views = [
+        [{ corpus: 'core' }, 'corpus=core'],
+        [{ corpus: 'expansion' }, 'corpus=expansion'],
+        [{ corpus: 'all' }, 'corpus=all'],
+        [{ includePulled: true }, 'include_pulled=true'],
+        [{ includePulled: false }, 'include_pulled=false'],
+        [{ includeParts: true }, 'include_parts=true'],
+        [{ includeParts: false }, 'include_parts=false'],
+        [
+          { includeParts: true, includePulled: false, corpus: 'all' },
+          'corpus=all&include_pulled=false&include_parts=true',
+        ],
+      ] as const;
+
+      it.each(views)('sends %j on a works list, after the filter', async (view, onWire) => {
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            query: 'kelp',
+            filters: { publication_year: '2020' },
+            select: ['doi'],
+            perPage: 5,
+            ...view,
+          },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([
+          `search=kelp&filter=publication_year%3A2020&${onWire}&select=id%2Cdisplay_name%2Cdoi&per_page=5&cursor=*`,
+        ]);
+      });
+
+      it.each(views)('sends %j on a group_by, after the filter', async (view, onWire) => {
+        vi.mocked(globalThis.fetch).mockImplementation(() =>
+          Promise.resolve(jsonResponse({ meta: { count: 3 }, group_by: [] })),
+        );
+        const service = await getService();
+        await service.analyze(
+          { entityType: 'works', groupBy: 'type', filters: { is_oa: 'true' }, ...view },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([`group_by=type&filter=is_oa%3Atrue&${onWire}`]);
+      });
+
+      it('sends the view on a semantic page', async () => {
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            query: 'kelp forests',
+            searchMode: 'semantic',
+            select: ['doi'],
+            perPage: 10,
+            corpus: 'expansion',
+          },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual([
+          'search.semantic=kelp+forests&corpus=expansion&select=id%2Cdisplay_name%2Cdoi&per_page=10',
+        ]);
+      });
+
+      it('carries the view onto the population request, so meta.count counts the same view', async () => {
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          const url = new URL(String(input));
+          const count = url.searchParams.has('sample') ? 20 : 78_054_649;
+          return Promise.resolve(jsonResponse({ meta: { count, per_page: 20 }, results: [] }));
+        });
+        const service = await getService();
+        const result = await service.search(
+          {
+            entityType: 'works',
+            filters: { type: 'dataset' },
+            select: ['doi'],
+            perPage: 20,
+            sample: 20,
+            seed: '7',
+            corpus: 'all',
+            includePulled: true,
+          },
+          createMockContext(),
+        );
+        expect(result.meta.count).toBe(78_054_649);
+        expect(sentQueries().sort()).toEqual([
+          'filter=type%3Adataset&corpus=all&include_pulled=true&select=id%2Cdisplay_name%2Cdoi&per_page=1&cursor=*',
+          'filter=type%3Adataset&corpus=all&include_pulled=true&select=id%2Cdisplay_name%2Cdoi&per_page=20&sample=20&seed=7',
+        ]);
+      });
+
+      it('leaves a by-ID lookup as it was: a single work answers under any view', async () => {
+        vi.mocked(globalThis.fetch).mockResolvedValue(
+          jsonResponse({
+            id: 'https://openalex.org/W7071374342',
+            display_name: 'An expansion work',
+          }),
+        );
+        const service = await getService();
+        await service.search(
+          {
+            entityType: 'works',
+            id: 'W7071374342',
+            select: ['doi'],
+            corpus: 'all',
+            includePulled: true,
+            includeParts: false,
+          },
+          createMockContext(),
+        );
+        expect(sentQueries()).toEqual(['select=id%2Cdisplay_name%2Cdoi']);
       });
     });
   });
@@ -6199,6 +6610,720 @@ describe('OpenAlexService', () => {
     );
   });
 
+  // --- Multi-field group_by (gh #150) ---
+
+  /**
+   * OpenAlex nests up to three comma-separated group_by fields: each group carries the next
+   * level's `groups`, `per_page` applies at every level, `:include_unknown` is per field, and a
+   * multi-field request refuses `cursor` but honors `sort=key:asc` at every level. Fixtures are
+   * trimmed from live responses (2026-12-05); a group whose nested field is empty for every
+   * entity carries `groups: []`.
+   */
+  describe('multi-field group_by (gh #150)', () => {
+    type Node = { key: string; key_display_name: string | null; count: number; groups?: Node[] };
+
+    function respond(groups: Node[], path = '/works') {
+      routeFetch({
+        [path]: () =>
+          jsonResponse({ meta: { count: 2808, groups_count: groups.length }, group_by: groups }),
+      });
+    }
+
+    /** Every group in the result tree as `depth:key:flag`, depth-first. */
+    function flatten(groups: GroupTree[], depth = 1): string[] {
+      return groups.flatMap((g) => [
+        `${depth}:${g.key}:${g.is_unknown === true ? 'unknown' : '-'}`,
+        ...flatten(g.groups ?? [], depth + 1),
+      ]);
+    }
+    type GroupTree = { key: string; is_unknown?: true; groups?: GroupTree[] };
+
+    it('keeps the nested level of a two-field group_by, labels normalized, deepest level bare', async () => {
+      respond([
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              key_display_name: 'article',
+              count: 1029,
+            },
+            {
+              key: 'https://openalex.org/types/book-chapter',
+              key_display_name: 'book &amp; <i>chapter</i>',
+              count: 142,
+            },
+          ],
+        },
+        { key: '1801', key_display_name: '1801', count: 7, groups: [] },
+      ]);
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'publication_year,type', perPage: 3 },
+        createMockContext(),
+      );
+
+      expect(lastFetchUrl().searchParams.get('group_by')).toBe('publication_year,type');
+      expect(result.groups).toEqual([
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              key_display_name: 'article',
+              count: 1029,
+            },
+            {
+              key: 'https://openalex.org/types/book-chapter',
+              key_display_name: 'book & chapter',
+              count: 142,
+            },
+          ],
+        },
+        { key: '1801', key_display_name: '1801', count: 7, groups: [] },
+      ]);
+      expect(result.groups[0]?.groups?.[0]).not.toHaveProperty('groups');
+      expect(result.meta).toEqual({ count: 2808, groups_count: 2, next_cursor: null });
+    });
+
+    it('nests a three-field group_by to the third level, which carries no groups key', async () => {
+      respond([
+        {
+          key: '2023',
+          key_display_name: '2023',
+          count: 1395,
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              key_display_name: 'article',
+              count: 998,
+              groups: [
+                { key: 'gold', key_display_name: 'gold', count: 400 },
+                { key: 'closed', key_display_name: 'closed', count: 300 },
+              ],
+            },
+          ],
+        },
+      ]);
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'publication_year,type,oa_status' },
+        createMockContext(),
+      );
+
+      const third = result.groups[0]?.groups?.[0]?.groups;
+      expect(third).toEqual([
+        { key: 'gold', key_display_name: 'gold', count: 400 },
+        { key: 'closed', key_display_name: 'closed', count: 300 },
+      ]);
+      for (const group of third ?? []) expect(group).not.toHaveProperty('groups');
+    });
+
+    it('leaves a single-field group without a groups key (gh #150 regression)', async () => {
+      respond([{ key: '2024', key_display_name: '2024', count: 50 }]);
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'publication_year' },
+        createMockContext(),
+      );
+      expect(result.groups).toEqual([{ key: '2024', key_display_name: '2024', count: 50 }]);
+      expect(result.groups[0]).not.toHaveProperty('groups');
+    });
+
+    /**
+     * Each level carries its own unknown flag: `include_unknown` suffixes every field, and a
+     * native suffix enables only the field it is written on. The fixture holds an unknown bucket
+     * at all three levels, in each of the key shapes OpenAlex uses there.
+     */
+    const UNKNOWN_TREE: Node[] = [
+      {
+        key: 'https://openalex.org/languages/unknown',
+        key_display_name: 'unknown',
+        count: 9,
+        groups: [
+          {
+            key: '-111',
+            key_display_name: '-111',
+            count: 6,
+            groups: [
+              {
+                key: 'https://openalex.org/countries/UNKNOWN',
+                key_display_name: 'unknown',
+                count: 4,
+              },
+              {
+                key: 'https://openalex.org/countries/US',
+                key_display_name: 'United States',
+                count: 2,
+              },
+            ],
+          },
+          {
+            key: '2024',
+            key_display_name: '2024',
+            count: 3,
+            groups: [
+              {
+                key: 'https://openalex.org/countries/UNKNOWN',
+                key_display_name: 'unknown',
+                count: 3,
+              },
+            ],
+          },
+        ],
+      },
+      {
+        key: 'https://openalex.org/languages/en',
+        key_display_name: 'English',
+        count: 5,
+        groups: [
+          {
+            key: '2024',
+            key_display_name: '2024',
+            count: 5,
+            groups: [
+              {
+                key: 'https://openalex.org/countries/US',
+                key_display_name: 'United States',
+                count: 5,
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const FIELDS = ['language', 'publication_year', 'authorships.institutions.country_code'];
+
+    it.each([
+      [
+        'include_unknown on every field',
+        FIELDS.join(','),
+        true,
+        FIELDS.map((f) => `${f}:include_unknown`).join(','),
+        [true, true, true],
+      ],
+      [
+        'a native suffix on the first field alone',
+        `${FIELDS[0]}:include_unknown,${FIELDS[1]},${FIELDS[2]}`,
+        false,
+        `${FIELDS[0]}:include_unknown,${FIELDS[1]},${FIELDS[2]}`,
+        [true, false, false],
+      ],
+      [
+        'a native suffix on the middle field alone',
+        `${FIELDS[0]},${FIELDS[1]}:include_unknown,${FIELDS[2]}`,
+        false,
+        `${FIELDS[0]},${FIELDS[1]}:include_unknown,${FIELDS[2]}`,
+        [false, true, false],
+      ],
+      [
+        'a native suffix on the last field alone',
+        `${FIELDS.join(',')}:include_unknown`,
+        false,
+        `${FIELDS.join(',')}:include_unknown`,
+        [false, false, true],
+      ],
+      [
+        'a native suffix beside include_unknown, added once per field',
+        `${FIELDS[0]}:include_unknown,${FIELDS[1]},${FIELDS[2]}`,
+        true,
+        FIELDS.map((f) => `${f}:include_unknown`).join(','),
+        [true, true, true],
+      ],
+      ['include_unknown off', FIELDS.join(','), false, FIELDS.join(','), [false, false, false]],
+    ] as const)(
+      'flags the unknown bucket per level with %s',
+      async (_label, groupBy, includeUnknown, sent, [top, middle, deepest]) => {
+        respond(UNKNOWN_TREE);
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType: 'works', groupBy, includeUnknown },
+          createMockContext(),
+        );
+
+        expect(lastFetchUrl().searchParams.get('group_by')).toBe(sent);
+        const flag = (on: boolean) => (on ? 'unknown' : '-');
+        expect(flatten(result.groups)).toEqual([
+          `1:https://openalex.org/languages/unknown:${flag(top)}`,
+          `2:-111:${flag(middle)}`,
+          `3:https://openalex.org/countries/UNKNOWN:${flag(deepest)}`,
+          '3:https://openalex.org/countries/US:-',
+          '2:2024:-',
+          `3:https://openalex.org/countries/UNKNOWN:${flag(deepest)}`,
+          '1:https://openalex.org/languages/en:-',
+          '2:2024:-',
+          '3:https://openalex.org/countries/US:-',
+        ]);
+      },
+    );
+
+    /**
+     * One decision sets `sort` and `cursor`: a single non-boolean field walks key order with
+     * `cursor=*`; several fields under order "key" send `sort=key:asc`, which OpenAlex applies at
+     * every level, and never `cursor=*`, which it refuses for a multi-field group_by. A caller's
+     * own cursor is forwarded as-is.
+     */
+    it.each([
+      ['publication_year', 'key', undefined, null, '*'],
+      ['publication_year', undefined, undefined, null, null],
+      ['publication_year', 'count', undefined, null, null],
+      ['is_oa', 'key', undefined, null, null],
+      ['publication_year', undefined, 'IjE0MDAi', null, 'IjE0MDAi'],
+      ['type,oa_status', 'key', undefined, 'key:asc', null],
+      ['type,oa_status', 'count', undefined, null, null],
+      ['type,oa_status', undefined, undefined, null, null],
+      ['publication_year,type,oa_status', 'key', undefined, 'key:asc', null],
+      ['type,oa_status:include_unknown', 'key', undefined, 'key:asc', null],
+      ['type,is_oa', 'key', undefined, 'key:asc', null],
+      ['is_oa,type', 'key', undefined, 'key:asc', null],
+      ['type,oa_status', undefined, 'IjE0MDAi', null, 'IjE0MDAi'],
+    ] as const)(
+      'group_by %s with order %s and cursor %s sends sort %s and cursor %s',
+      async (groupBy, order, cursor, sort, sentCursor) => {
+        respond([]);
+        const service = await getService();
+        await service.analyze({ entityType: 'works', groupBy, order, cursor }, createMockContext());
+        expect(lastFetchUrl().searchParams.get('sort')).toBe(sort);
+        expect(lastFetchUrl().searchParams.get('cursor')).toBe(sentCursor);
+      },
+    );
+
+    it.each([
+      [
+        'a boolean field',
+        'is_oa,type',
+        "Field 'is_oa' is not supported in a multi-dimensional group_by. Combine plain group-able fields instead.",
+      ],
+      [
+        'a fourth field',
+        'publication_year,type,oa_status,language',
+        'group_by supports at most 3 dimensions; got 4.',
+      ],
+      [
+        'a domain field',
+        'primary_topic.domain.id,type',
+        "Field 'primary_topic.domain.id' is not supported in a multi-dimensional group_by. Combine plain group-able fields instead.",
+      ],
+    ] as const)(
+      'passes OpenAlex refusal of %s through as InvalidParams, sending no cursor',
+      async (_label, groupBy, message) => {
+        routeFetch({
+          '/works': () => jsonResponse({ error: 'Invalid query parameters error.', message }, 400),
+        });
+        const service = await getService();
+        const error = await service
+          .analyze({ entityType: 'works', groupBy, order: 'key' }, createMockContext())
+          .then(
+            () => {
+              throw new Error('expected analyze to reject');
+            },
+            (e: unknown) => e as { code: number; message: string; data: { reason?: unknown } },
+          );
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data.reason).toBe('upstream_invalid_params_other');
+        expect(error.message).toContain(message);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        expect(lastFetchUrl().searchParams.get('group_by')).toBe(groupBy);
+        expect(lastFetchUrl().searchParams.has('cursor')).toBe(false);
+      },
+    );
+  });
+
+  // --- Ranked aggregation (gh #151) ---
+
+  /**
+   * `rankBy` is sent as `sort=<field>.<stat>:desc`; OpenAlex returns the statistic as a sibling
+   * of `count` keyed `<stat>_<field>` (dots as underscores) on every group at every level, and the
+   * normalizer lifts that one key into `metric`. Fixtures are trimmed from live responses
+   * (2026-12-05).
+   */
+  describe('rank_by (gh #151)', () => {
+    type Node = {
+      key: string;
+      key_display_name: string | null;
+      count: number;
+      groups?: Node[];
+      [statistic: string]: unknown;
+    };
+
+    function respond(groups: Node[], path = '/works') {
+      routeFetch({
+        [path]: () =>
+          jsonResponse({ meta: { count: 6843, groups_count: groups.length }, group_by: groups }),
+      });
+    }
+
+    it('without rankBy, drops the statistic keys upstream sends beside count, at every level', async () => {
+      respond([
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          sum_cited_by_count: 14470.0,
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              key_display_name: 'article',
+              count: 1029,
+              sum_cited_by_count: 13401.0,
+            },
+          ],
+        },
+      ]);
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'publication_year,type' },
+        createMockContext(),
+      );
+
+      expect(lastFetchUrl().searchParams.has('sort')).toBe(false);
+      expect(result.groups).toEqual([
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          groups: [
+            { key: 'https://openalex.org/types/article', key_display_name: 'article', count: 1029 },
+          ],
+        },
+      ]);
+    });
+
+    /** Every group in the result tree as `depth:key:metric name=value`, depth-first. */
+    type MetricTree = {
+      key: string;
+      metric?: { name: string; value: number | null };
+      groups?: MetricTree[];
+    };
+    function flattenMetrics(groups: MetricTree[], depth = 1): string[] {
+      return groups.flatMap((g) => [
+        `${depth}:${g.key}:${g.metric ? `${g.metric.name}=${g.metric.value}` : '-'}`,
+        ...flattenMetrics(g.groups ?? [], depth + 1),
+      ]);
+    }
+
+    /**
+     * A three-field tree carrying `<stat>_cited_by_count` at every level, null on one group at
+     * each nested level, beside a statistic of another field the request did not name.
+     */
+    function rankedTree(stat: string): Node[] {
+      const metric = `${stat}_cited_by_count`;
+      return [
+        {
+          key: '2022',
+          key_display_name: '2022',
+          count: 1413,
+          [metric]: 14470.0,
+          mean_fwci: 1.2,
+          groups: [
+            {
+              key: 'https://openalex.org/types/article',
+              key_display_name: 'article',
+              count: 1029,
+              [metric]: 13401.5,
+              groups: [
+                { key: 'gold', key_display_name: 'gold', count: 229, [metric]: 5865.0 },
+                { key: 'closed', key_display_name: 'closed', count: 315, [metric]: null },
+              ],
+            },
+            {
+              key: 'https://openalex.org/types/book-chapter',
+              key_display_name: 'book-chapter',
+              count: 142,
+              [metric]: null,
+              groups: [{ key: 'closed', key_display_name: 'closed', count: 136, [metric]: 0.0 }],
+            },
+          ],
+        },
+      ];
+    }
+
+    it.each(['sum', 'mean', 'min', 'max'] as const)(
+      'sends sort=cited_by_count.%s:desc and lifts that statistic into metric at every level',
+      async (stat) => {
+        respond(rankedTree(stat));
+        const service = await getService();
+        const result = await service.analyze(
+          {
+            entityType: 'works',
+            groupBy: 'publication_year,type,oa_status',
+            rankBy: { field: 'cited_by_count', stat },
+          },
+          createMockContext(),
+        );
+
+        expect(lastFetchUrl().searchParams.get('sort')).toBe(`cited_by_count.${stat}:desc`);
+        expect(lastFetchUrl().searchParams.has('cursor')).toBe(false);
+        const name = `${stat}_cited_by_count`;
+        expect(flattenMetrics(result.groups)).toEqual([
+          `1:2022:${name}=14470`,
+          `2:https://openalex.org/types/article:${name}=13401.5`,
+          `3:gold:${name}=5865`,
+          `3:closed:${name}=null`,
+          `2:https://openalex.org/types/book-chapter:${name}=null`,
+          `3:closed:${name}=0`,
+        ]);
+        // The raw upstream key is lifted, not copied; a statistic the request did not name is dropped.
+        expect(JSON.stringify(result.groups)).not.toContain(`"${name}":`);
+        expect(JSON.stringify(result.groups)).not.toContain('mean_fwci');
+        expect(result.groups[0]?.groups?.[0]?.groups?.[0]).not.toHaveProperty('groups');
+      },
+    );
+
+    /**
+     * OpenAlex keys the statistic `<stat>_<field>` with every dot of the field an underscore, on
+     * every entity type, and ranks a true/false field too (live, 2026-12-05).
+     */
+    it.each([
+      [
+        'authors',
+        'last_known_institutions.id',
+        { field: 'summary_stats.h_index', stat: 'max' },
+        'summary_stats.h_index.max:desc',
+        { name: 'max_summary_stats_h_index', value: null },
+      ],
+      [
+        'awards',
+        'funder.id',
+        { field: 'amount_usd', stat: 'sum' },
+        'amount_usd.sum:desc',
+        { name: 'sum_amount_usd', value: 230144317705.94 },
+      ],
+      [
+        'works',
+        'apc_paid.value_usd',
+        { field: 'apc_paid.value_usd', stat: 'mean' },
+        'apc_paid.value_usd.mean:desc',
+        { name: 'mean_apc_paid_value_usd', value: null },
+      ],
+      [
+        'works',
+        'is_oa',
+        { field: 'cited_by_count', stat: 'sum' },
+        'cited_by_count.sum:desc',
+        { name: 'sum_cited_by_count', value: 40560 },
+      ],
+    ] as const)(
+      'ranks %s by %s with %j: sends %s and lifts %j',
+      async (entityType, groupBy, rankBy, sort, metric) => {
+        respond(
+          [
+            {
+              key: 'https://openalex.org/X1',
+              key_display_name: 'X',
+              count: 7,
+              [metric.name]: metric.value,
+            },
+          ],
+          `/${entityType}`,
+        );
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType, groupBy, rankBy, order: undefined },
+          createMockContext(),
+        );
+
+        expect(lastFetchUrl().pathname).toBe(`/${entityType}`);
+        expect(lastFetchUrl().searchParams.get('group_by')).toBe(groupBy);
+        expect(lastFetchUrl().searchParams.get('sort')).toBe(sort);
+        expect(lastFetchUrl().searchParams.has('cursor')).toBe(false);
+        expect(result.groups).toEqual([
+          { key: 'https://openalex.org/X1', key_display_name: 'X', count: 7, metric },
+        ]);
+      },
+    );
+
+    it('lifts the metric onto the unknown bucket and onto a group whose nested list is empty', async () => {
+      respond([
+        {
+          key: 'https://openalex.org/languages/unknown',
+          key_display_name: 'unknown',
+          count: 1,
+          sum_cited_by_count: 0.0,
+          groups: [],
+        },
+      ]);
+      const service = await getService();
+      const result = await service.analyze(
+        {
+          entityType: 'works',
+          groupBy: 'language,type',
+          includeUnknown: true,
+          rankBy: { field: 'cited_by_count', stat: 'sum' },
+        },
+        createMockContext(),
+      );
+
+      expect(result.groups).toEqual([
+        {
+          key: 'https://openalex.org/languages/unknown',
+          key_display_name: 'unknown',
+          count: 1,
+          is_unknown: true,
+          metric: { name: 'sum_cited_by_count', value: 0 },
+          groups: [],
+        },
+      ]);
+    });
+
+    /**
+     * A ranking decides the request alone, whatever `order` or `cursor` say — the tool rejects
+     * those pairs first — and an empty ranked page is an honest empty result.
+     */
+    it.each([
+      ['publication_year', undefined, undefined],
+      ['publication_year,type', 'key', undefined],
+      ['publication_year', 'key', 'IjE0MDAi'],
+    ] as const)(
+      'sends only the ranking sort for group_by %s with order %s and cursor %s',
+      async (groupBy, order, cursor) => {
+        respond([]);
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType: 'works', groupBy, order, cursor, rankBy: { field: 'fwci', stat: 'mean' } },
+          createMockContext(),
+        );
+
+        expect(lastFetchUrl().searchParams.get('sort')).toBe('fwci.mean:desc');
+        expect(lastFetchUrl().searchParams.has('cursor')).toBe(false);
+        expect(result.groups).toEqual([]);
+      },
+    );
+
+    /**
+     * OpenAlex accepts a ranking sort on a continent group_by, or works `version` or
+     * `best_open_version`, and ignores it: it serves the plain count-order groups with the
+     * statistic on none of them (live, 2026-12-05; a multi-field group_by refuses those fields).
+     * The groups come back without `metric`, for the tool to disclose.
+     */
+    it('returns the groups without a metric when OpenAlex sends the statistic on none of them', async () => {
+      respond(
+        [
+          { key: 'unknown', key_display_name: 'unknown', count: 45446770 },
+          { key: 'Q48', key_display_name: 'Asia', count: 23589194 },
+        ],
+        '/authors',
+      );
+      const service = await getService();
+      const result = await service.analyze(
+        {
+          entityType: 'authors',
+          groupBy: 'last_known_institutions.continent',
+          rankBy: { field: 'works_count', stat: 'sum' },
+        },
+        createMockContext(),
+      );
+
+      expect(lastFetchUrl().searchParams.get('sort')).toBe('works_count.sum:desc');
+      expect(result.groups).toEqual([
+        { key: 'unknown', key_display_name: 'unknown', count: 45446770 },
+        { key: 'Q48', key_display_name: 'Asia', count: 23589194 },
+      ]);
+    });
+
+    it.each([
+      ['absent from a nested group', undefined],
+      ['a string', '2090.0'],
+    ] as const)(
+      'fails a ranked page whose statistic is %s rather than reporting no metric',
+      async (_label, nestedValue) => {
+        respond([
+          {
+            key: '2022',
+            key_display_name: '2022',
+            count: 3,
+            sum_cited_by_count: 9.0,
+            groups: [
+              {
+                key: 'https://openalex.org/types/article',
+                key_display_name: 'article',
+                count: 3,
+                ...(nestedValue === undefined ? {} : { sum_cited_by_count: nestedValue }),
+              },
+            ],
+          },
+        ]);
+        const service = await getService();
+
+        await expect(
+          service.analyze(
+            {
+              entityType: 'works',
+              groupBy: 'publication_year,type',
+              rankBy: { field: 'cited_by_count', stat: 'sum' },
+            },
+            createMockContext(),
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.stringContaining(
+            'no sum_cited_by_count value for the group https://openalex.org/types/article',
+          ),
+          data: { reason: 'upstream_unavailable' },
+        });
+      },
+    );
+  });
+
+  /**
+   * OpenAlex reads a group_by segment byte for byte: `publication_year, type` fails with HTTP 400
+   * " type is not a valid field" (2026-12-05). Each segment is trimmed before it is sent, its
+   * native suffix read after the trim.
+   */
+  describe('group_by whitespace around a comma', () => {
+    it.each([
+      ['publication_year, type', false, 'publication_year,type', false],
+      [
+        ' publication_year ,  type:include_unknown ',
+        false,
+        'publication_year,type:include_unknown',
+        true,
+      ],
+      [
+        'publication_year,\ttype',
+        true,
+        'publication_year:include_unknown,type:include_unknown',
+        true,
+      ],
+    ] as const)(
+      'sends group_by %j (include_unknown %s) as %j',
+      async (groupBy, includeUnknown, sent, flagsNested) => {
+        routeFetch({
+          '/works': () =>
+            jsonResponse({
+              meta: { count: 3, groups_count: 1 },
+              group_by: [
+                {
+                  key: '2024',
+                  key_display_name: '2024',
+                  count: 3,
+                  groups: [
+                    {
+                      key: 'https://openalex.org/types/unknown',
+                      key_display_name: 'unknown',
+                      count: 3,
+                    },
+                  ],
+                },
+              ],
+            }),
+        });
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType: 'works', groupBy, includeUnknown },
+          createMockContext(),
+        );
+
+        expect(lastFetchUrl().searchParams.get('group_by')).toBe(sent);
+        expect(result.groups[0]?.groups?.[0]?.is_unknown).toBe(flagsNested ? true : undefined);
+      },
+    );
+  });
+
   // --- Response metrics ---
 
   /**
@@ -6689,6 +7814,190 @@ describe('OpenAlexService', () => {
 
       expect(getEnrichment(first).budget).toMatchObject({ costUsd: 0.001 });
       expect(getEnrichment(second).budget).toMatchObject({ costUsd: 0.001 });
+    });
+  });
+
+  /**
+   * OpenAlex answers a filter naming a merged-away ID with the surviving record and names each
+   * such ID in `meta.merged_ids` — on a list page and on a `group_by` page alike, a nested one
+   * included. The service carries the well-formed pairs on both and adds no key when OpenAlex
+   * sends none. (gh #155)
+   */
+  describe('merged IDs in list meta (gh #155)', () => {
+    const W_MERGE = {
+      id: 'https://openalex.org/W4298487478',
+      merge_into_id: 'https://openalex.org/W83951533',
+    };
+    const A_MERGE = {
+      id: 'https://openalex.org/A5107411446',
+      merge_into_id: 'https://openalex.org/A5107863564',
+    };
+    /** The `meta` keys OpenAlex sends beside `merged_ids` on a list page, as measured live. */
+    const upstreamMeta = {
+      count: 2,
+      db_response_time_ms: 13,
+      page: 1,
+      per_page: 25,
+      groups_count: null,
+      cost_usd: 0.0001,
+    };
+    const records = [
+      { id: 'https://openalex.org/W83951533', display_name: 'Survivor' },
+      { id: 'https://openalex.org/W2905407753', display_name: 'Other' },
+    ];
+
+    async function listMeta(meta: Record<string, unknown>) {
+      routeFetch({ '/works': () => jsonResponse({ meta, results: records }) });
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', filters: { openalex: 'W4298487478|W2905407753' } },
+        createMockContext(),
+      );
+      return result.meta;
+    }
+
+    async function analyzeMeta(meta: Record<string, unknown>, groupBy = 'publication_year') {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({
+            meta,
+            group_by: [{ key: '2020', key_display_name: '2020', count: 75 }],
+          }),
+      });
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy, filters: { 'authorships.author.id': 'A5107411446' } },
+        createMockContext(),
+      );
+      return result.meta;
+    }
+
+    it('adds no merged_ids key to a list page OpenAlex sent none on', async () => {
+      const meta = await listMeta({ ...upstreamMeta, next_cursor: null });
+      expect(meta).not.toHaveProperty('merged_ids');
+      expect(meta).toMatchObject({ count: 2, per_page: 25, next_cursor: null });
+    });
+
+    it('carries a list page’s merged_ids pairs as OpenAlex sent them', async () => {
+      const meta = await listMeta({ ...upstreamMeta, merged_ids: [W_MERGE] });
+      expect(meta.merged_ids).toEqual([W_MERGE]);
+      expect(meta).toMatchObject({ count: 2, per_page: 25, next_cursor: null });
+    });
+
+    it('keeps every pair of a batch naming several merged-away IDs, in upstream order', async () => {
+      const second = {
+        id: 'https://openalex.org/W4302314821',
+        merge_into_id: 'https://openalex.org/W1874710839',
+      };
+      const meta = await listMeta({ ...upstreamMeta, merged_ids: [W_MERGE, second] });
+      expect(meta.merged_ids).toEqual([W_MERGE, second]);
+    });
+
+    it('keeps only well-formed pairs, with no other keys, and no key when none is', async () => {
+      const meta = await listMeta({
+        ...upstreamMeta,
+        merged_ids: [
+          { ...W_MERGE, merge_date: '2025-03-04' },
+          { id: 'https://openalex.org/W1' },
+          { id: 7, merge_into_id: 'https://openalex.org/W2' },
+          'https://openalex.org/W3',
+          null,
+        ],
+      });
+      expect(meta.merged_ids).toEqual([W_MERGE]);
+
+      for (const malformed of [[], {}, 'W4298487478', null, [{ id: 'https://openalex.org/W1' }]]) {
+        expect(await listMeta({ ...upstreamMeta, merged_ids: malformed })).not.toHaveProperty(
+          'merged_ids',
+        );
+      }
+    });
+
+    it('carries merged_ids from the drawn page of a sample, beside the population count', async () => {
+      routeFetch({
+        '/works': (url) =>
+          url.searchParams.has('sample')
+            ? jsonResponse({ meta: { ...upstreamMeta, merged_ids: [A_MERGE] }, results: records })
+            : jsonResponse({ meta: { count: 75, per_page: 1 }, results: [] }),
+      });
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', filters: { 'authorships.author.id': 'A5107411446' }, sample: 2 },
+        createMockContext(),
+      );
+      expect(result.meta).toMatchObject({ count: 75, merged_ids: [A_MERGE] });
+    });
+
+    it('returns no merged_ids on a singleton lookup, whose response carries none', async () => {
+      routeFetch({
+        '/works/W4298487478': () =>
+          jsonResponse({ id: 'https://openalex.org/W83951533', display_name: 'Survivor' }),
+      });
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', id: 'W4298487478' },
+        createMockContext(),
+      );
+      expect(result.meta).toEqual({ count: 1, per_page: 1, next_cursor: null });
+    });
+
+    it('adds no merged_ids key to a group_by page OpenAlex sent none on', async () => {
+      const meta = await analyzeMeta({ count: 75, groups_count: 1 });
+      expect(meta).toEqual({ count: 75, groups_count: 1, next_cursor: null });
+    });
+
+    it.each([
+      ['a single-field', 'publication_year'],
+      ['a nested', 'publication_year,type'],
+    ])('carries the merged_ids of %s group_by page', async (_label, groupBy) => {
+      const meta = await analyzeMeta(
+        { count: 75, groups_count: 1, merged_ids: [A_MERGE], cost_usd: 0.0001 },
+        groupBy,
+      );
+      expect(meta).toEqual({
+        count: 75,
+        groups_count: 1,
+        next_cursor: null,
+        merged_ids: [A_MERGE],
+      });
+    });
+
+    it('carries merged_ids on a key-ordered group_by walk beside its cursor', async () => {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({
+            meta: { count: 75, groups_count: 1, next_cursor: 'IjE5OTYi', merged_ids: [A_MERGE] },
+            group_by: [{ key: '1996', key_display_name: '1996', count: 1 }],
+          }),
+      });
+      const service = await getService();
+      const result = await service.analyze(
+        {
+          entityType: 'works',
+          groupBy: 'publication_year',
+          filters: { 'authorships.author.id': 'A5107411446' },
+          order: 'key',
+        },
+        createMockContext(),
+      );
+      expect(result.meta).toEqual({
+        count: 75,
+        groups_count: 1,
+        next_cursor: 'IjE5OTYi',
+        merged_ids: [A_MERGE],
+      });
+    });
+
+    it('keeps only the well-formed pairs of a group_by page', async () => {
+      const meta = await analyzeMeta({
+        count: 75,
+        groups_count: 1,
+        merged_ids: [A_MERGE, { id: 'https://openalex.org/A1', merge_into_id: null }],
+      });
+      expect(meta.merged_ids).toEqual([A_MERGE]);
+      expect(
+        await analyzeMeta({ count: 75, groups_count: 1, merged_ids: [{ id: 1 }] }),
+      ).not.toHaveProperty('merged_ids');
     });
   });
 
@@ -8475,6 +9784,202 @@ describe('OpenAlexService', () => {
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
 
+    /**
+     * A gateway 504 carries an HTML page, not OpenAlex's JSON `message`, so the error text is the
+     * framework's `Fetch failed for <url>`, its URL already reduced to the origin and `/…`.
+     */
+    it('names an upstream 504 by its redacted URL, the elided path readable', async () => {
+      vi.useFakeTimers();
+      vi.mocked(globalThis.fetch).mockImplementation(() =>
+        Promise.resolve(
+          new Response('<html><body>504 Gateway Time-out</body></html>', {
+            status: 504,
+            statusText: 'Gateway Timeout',
+            headers: { 'Content-Type': 'text/html' },
+          }),
+        ),
+      );
+
+      const service = await getService();
+      const promise = service.search({ entityType: 'works', id: 'W1' }, createMockContext());
+      const rejection = expect(promise).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message:
+          'Fetch failed for https://api.openalex.org/…. Status: 504 (failed after 3 attempts)',
+        data: { reason: 'upstream_timeout', path: '/works/W1' },
+      });
+
+      await vi.runAllTimersAsync();
+
+      await rejection;
+      expect(globalThis.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    /**
+     * `fetchWithTimeout` follows redirects itself (up to 127 hops), so a merged record's 301
+     * resolves to the record it points at. A chain it refuses — past the hop limit
+     * (`too_many_redirects`) or to a `Location` that is not http(s) (`invalid_url`) — arrives as a
+     * statusless `ValidationError` carrying the framework's hint "Request the final URL directly
+     * …", which no caller of this server can act on. Both are faults in OpenAlex's answer, so they
+     * fail as `upstream_unavailable`, the reason every upstream-calling tool declares, never
+     * retried: a loop repeats on every attempt, each up to 128 requests.
+     */
+    describe('upstream redirects', () => {
+      function redirectTo(location: string): Response {
+        return new Response(null, { status: 301, headers: { Location: location } });
+      }
+
+      const REDIRECT_HINT =
+        'The same request fails the same way until OpenAlex fixes its redirect. Reach the entity another way: look it up by another of its identifiers (DOI, ORCID, ROR, PMID), or find it with a search.';
+
+      /** A contract whose generic outage recovery and `retryable` a redirect failure must not take. */
+      const UNAVAILABLE_CONTRACT: readonly ErrorContract[] = [
+        {
+          reason: 'upstream_unavailable',
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          when: 'OpenAlex is unavailable',
+          retryable: true,
+          recovery: 'DISTINCTIVE_UNAVAILABLE_HINT wait and retry.',
+        },
+      ];
+
+      it.each([
+        [
+          'a redirect loop',
+          (url: URL) => redirectTo(url.href),
+          'OpenAlex redirected /works/W1 in a loop, so the request never reached a response.',
+          128,
+        ],
+        [
+          'a redirect to a non-HTTP location',
+          () => redirectTo('ftp://api.openalex.org/works/W2'),
+          'OpenAlex redirected /works/W1 to a location that is not an http(s) URL, so the request never reached a response.',
+          1,
+        ],
+      ])(
+        'reports %s as a non-retryable upstream_unavailable with a recovery the caller can follow',
+        async (_label, route, message, calls) => {
+          routeFetch({ '/works/W1': route });
+          const service = await getService();
+
+          const error = await failThroughContract(UNAVAILABLE_CONTRACT, (ctx) =>
+            service.search({ entityType: 'works', id: 'W1' }, ctx),
+          );
+
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            message,
+            data: {
+              reason: 'upstream_unavailable',
+              retryable: false,
+              path: '/works/W1',
+              recovery: { hint: REDIRECT_HINT },
+            },
+          });
+          expect(JSON.stringify(error)).not.toMatch(
+            /Request the final URL|DISTINCTIVE_UNAVAILABLE_HINT|too_many_redirects|invalid_url|api_key|mailto|test-key/,
+          );
+          expect(globalThis.fetch).toHaveBeenCalledTimes(calls);
+        },
+      );
+
+      it.each([
+        [
+          'openalex_search_entities',
+          async () => {
+            const { searchEntitiesTool } = await import(
+              '@/mcp-server/tools/definitions/search-entities.tool.js'
+            );
+            return runToolContract(searchEntitiesTool, { entity_type: 'works', id: 'W1' });
+          },
+        ],
+        [
+          'openalex_get_citation_graph',
+          async () => {
+            const { getCitationGraphTool } = await import(
+              '@/mcp-server/tools/definitions/citation-graph.tool.js'
+            );
+            return runToolContract(getCitationGraphTool, { seed_id: 'W1', direction: 'cites' });
+          },
+        ],
+      ])('gives a redirect loop on %s its recovery on both surfaces', async (_name, call) => {
+        routeFetch({ '/works/W1': (url) => redirectTo(url.href) });
+        await getService();
+
+        const result = await call();
+
+        expect(result.isError).toBe(true);
+        expect((result.structuredContent as { error: ErrorEnvelope }).error).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            reason: 'upstream_unavailable',
+            retryable: false,
+            recovery: { hint: REDIRECT_HINT },
+          },
+        });
+        const text = renderedText(
+          (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n'),
+        );
+        expect(text).toContain(
+          'Error: OpenAlex redirected /works/W1 in a loop, so the request never reached a response.',
+        );
+        expect(text).toContain(`Recovery: ${REDIRECT_HINT}`);
+        expect(text).toContain('(reason upstream_unavailable · not retryable');
+        expect(text).not.toMatch(/Request the final URL|Wait and retry/);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(128);
+      });
+
+      it('follows a 301 to the record it points at', async () => {
+        routeFetch({
+          '/works/W1': () => redirectTo('/works/W2'),
+          '/works/W2': () => jsonResponse({ id: 'https://openalex.org/W2', display_name: 'Two' }),
+        });
+
+        const service = await getService();
+        const result = await service.search({ entityType: 'works', id: 'W1' }, createMockContext());
+
+        expect(result.results).toEqual([
+          expect.objectContaining({ id: 'https://openalex.org/W2', display_name: 'Two' }),
+        ]);
+        const paths = vi
+          .mocked(globalThis.fetch)
+          .mock.calls.map(([input]) => new URL(String(input)).pathname);
+        expect(paths).toEqual(['/works/W1', '/works/W2']);
+      });
+
+      it('fails a redirect loop once, without retrying it', async () => {
+        routeFetch({ '/works/W1': (url) => redirectTo(url.href) });
+
+        const service = await getService();
+
+        await expect(
+          service.search({ entityType: 'works', id: 'W1' }, createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.not.stringMatching(/api_key|mailto|test-key/),
+          data: { reason: 'upstream_unavailable', retryable: false },
+        });
+        // One chain: the first request plus 127 followed hops, never a second attempt.
+        expect(globalThis.fetch).toHaveBeenCalledTimes(128);
+      });
+
+      it('fails a redirect to a non-HTTP location on its first hop, without retrying it', async () => {
+        routeFetch({ '/works/W1': () => redirectTo('ftp://api.openalex.org/works/W2') });
+
+        const service = await getService();
+
+        await expect(
+          service.search({ entityType: 'works', id: 'W1' }, createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message: expect.not.stringMatching(/api_key|mailto|test-key/),
+          data: { reason: 'upstream_unavailable', retryable: false },
+        });
+        // The refused target is never requested.
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      });
+    });
+
     it('sends the configured credential as api_key, not mailto', async () => {
       const service = await getService();
       await service.search({ entityType: 'works' }, createMockContext());
@@ -8869,6 +10374,31 @@ describe('OpenAlexService', () => {
         },
       );
 
+      /**
+       * A multi-field group_by is matched field by field: the whole comma-joined string never
+       * equals the one field OpenAlex names, so a typo in one field of several was ranked against
+       * filter fields and suggested a raw date a group_by retry fails on.
+       */
+      it.each([
+        ['the second field of two', { groupBy: 'type,publication_dat' }],
+        [
+          'the suffixed first field of three',
+          { groupBy: 'publication_dat:include_unknown,type,oa_status' },
+        ],
+        ['under include_unknown', { groupBy: 'type,publication_dat', includeUnknown: true }],
+        ['written after a comma and a space', { groupBy: 'type, publication_dat' }],
+      ])(
+        'ranks a rejected key in a multi-field group_by against groupable fields only, %s',
+        async (_label, params) => {
+          mockTruncatedRejection('publication_dat');
+
+          const suggestions = suggestionsIn(await analyzeMessage(params));
+
+          expect(suggestions?.[0]).toBe('publication_year');
+          expect(suggestions).not.toContain('publication_date');
+        },
+      );
+
       it('ranks a rejected filter key on a group_by request against every filter field', async () => {
         mockTruncatedRejection('publication_dat');
 
@@ -9187,6 +10717,25 @@ describe('OpenAlexService', () => {
           remainingUsd: 0.5,
           resetsInSeconds: 99,
         });
+      });
+
+      /**
+       * The landing-page lookup is a list request, and a list's default view leaves pulled works
+       * out (gh #149) — an ID lookup answers whatever the work's status, so the fallback must too.
+       */
+      it('asks the landing-page list for pulled works, which the default view leaves out', async () => {
+        landingRoutes(() => listOf(landingRow('W7204606861', ARXIV_SOURCE)));
+        const service = await getService();
+
+        await service.search({ entityType: 'works', id: '2608.25542' }, createMockContext());
+
+        const landing = vi
+          .mocked(globalThis.fetch)
+          .mock.calls.map(([input]) => new URL(String(input)))
+          .find((url) => url.pathname === '/works' && url.searchParams.has('filter'));
+        expect(landing?.searchParams.get('include_pulled')).toBe('true');
+        expect(landing?.searchParams.has('corpus')).toBe(false);
+        expect(landing?.searchParams.has('include_parts')).toBe(false);
       });
 
       it('carries the dropped version through the landing-page path', async () => {

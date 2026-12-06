@@ -55,9 +55,13 @@ import {
   ENTITY_TYPES,
   type EntityRecord,
   type EntityType,
+  type GroupMetric,
   type GroupRecord,
+  type MergedId,
+  type RankStat,
   type SearchParams,
   type SearchResult,
+  type WorksView,
 } from './types.js';
 import { redactUrlsInMessage } from './url-redaction.js';
 
@@ -70,25 +74,110 @@ const UNPREFIXED_BOOLEAN_GROUP_BY_FIELDS: ReadonlySet<string> = new Set([
   'open_access.any_repository_has_fulltext',
 ]);
 
+/** The native suffix that adds a field's missing-value bucket to a group_by. */
+const UNKNOWN_BUCKET_SUFFIX = ':include_unknown';
+
 /**
- * Whether this aggregation keeps count order, ignoring the native unknown-bucket suffix: a
- * true/false field, which never has more than two groups and whose `cursor=*` OpenAlex answers
- * with HTTP 400 ("Cannot use cursor pagination when grouping fields that return true or false.").
+ * Whether one group_by field is true/false, ignoring the native unknown-bucket suffix: such a
+ * field never has more than two groups, and OpenAlex answers its `cursor=*` with HTTP 400
+ * ("Cannot use cursor pagination when grouping fields that return true or false.").
  *
  * A field is boolean when any dotted segment starts with `is_` or `has_` — the segment, not the
  * leaf, so `has_content.pdf` counts — or when it is one of the unprefixed fields above. That
  * covered every groupable boolean on every entity type in a live sweep (2026-10-28), and no
- * groupable field it matches is anything but true/false. The service (whether to send `cursor`)
- * and `openalex_analyze_trends` (the echoed order and the key-order notice) both read this one
- * predicate, so they cannot disagree about a field.
+ * groupable field it matches is anything but true/false. `resolveGroupOrder` reads it to keep
+ * such a field out of a cursor walk.
  */
-export function isBooleanGroupBy(groupBy: string): boolean {
-  const suffix = ':include_unknown';
-  const baseField = groupBy.endsWith(suffix) ? groupBy.slice(0, -suffix.length) : groupBy;
+export function isBooleanGroupBy(field: string): boolean {
+  const baseField = field.endsWith(UNKNOWN_BUCKET_SUFFIX)
+    ? field.slice(0, -UNKNOWN_BUCKET_SUFFIX.length)
+    : field;
   return (
     UNPREFIXED_BOOLEAN_GROUP_BY_FIELDS.has(baseField) ||
     baseField.split('.').some((segment) => segment.startsWith('is_') || segment.startsWith('has_'))
   );
+}
+
+/** One field of a group_by, and whether its missing-value bucket is requested. */
+export interface GroupByField {
+  field: string;
+  includeUnknown: boolean;
+}
+
+/**
+ * Split a group_by into its fields, outermost first. OpenAlex nests up to three comma-separated
+ * fields — each group carries the next field's groups — and refuses a fourth with HTTP 400, so a
+ * longer list passes through to that refusal. `:include_unknown` is per field upstream:
+ * `includeUnknown` requests the bucket on every field, and a native suffix enables only the field
+ * it is written on. Each segment is trimmed: OpenAlex reads a segment byte for byte and refuses
+ * `publication_year, type` (" type is not a valid field").
+ */
+export function parseGroupBy(groupBy: string, includeUnknown: boolean): GroupByField[] {
+  return groupBy.split(',').map((untrimmed) => {
+    const segment = untrimmed.trim();
+    const field = segment.endsWith(UNKNOWN_BUCKET_SUFFIX)
+      ? segment.slice(0, -UNKNOWN_BUCKET_SUFFIX.length)
+      : segment;
+    return { field, includeUnknown: includeUnknown || field !== segment };
+  });
+}
+
+/** The group_by OpenAlex is sent: each field once, suffixed where its bucket is requested. */
+function groupByParam(fields: readonly GroupByField[]): string {
+  return fields
+    .map(({ field, includeUnknown }) =>
+      includeUnknown ? `${field}${UNKNOWN_BUCKET_SUFFIX}` : field,
+    )
+    .join(',');
+}
+
+/**
+ * How an aggregation is ordered and continued:
+ * - `count`: neither `sort` nor `cursor` — count-descending at every level, one page.
+ * - `key_walk`: `cursor` — key-ascending, continued by `next_cursor`; `*` opens the walk.
+ * - `key_sort`: `sort=key:asc` and no `cursor` — key-ascending at every level of a multi-field
+ *   group_by, one page.
+ * - `rank`: `sort` set to `<field>.<stat>:desc` and no `cursor` — the statistic descending at
+ *   every level, one page; OpenAlex returns it beside `count` on every group, keyed `metricName`,
+ *   except on a group_by it does not rank by (see `carriesStatistic`).
+ */
+export type GroupOrder =
+  | { kind: 'count' }
+  | { kind: 'key_walk'; cursor: string }
+  | { kind: 'key_sort' }
+  | { kind: 'rank'; metricName: string; sort: string; stat: RankStat };
+
+/**
+ * The one ordering decision for an aggregation: the service sends it and
+ * `openalex_analyze_trends` reports it in its echo and notices, so the two cannot disagree.
+ *
+ * A ranking decides alone: the tool rejects it beside `order` or a cursor, and OpenAlex serves a
+ * ranked aggregation without a continuation. Its value comes back keyed `<stat>_<field>`, dots as
+ * underscores (`sum_cited_by_count`, `max_summary_stats_h_index`). Otherwise a caller's cursor
+ * continues a key walk whatever `order` says; on a multi-field group_by OpenAlex refuses it
+ * ("Cursor pagination is not supported with multi-dimensional group_by."), and that refusal
+ * passes through. Order "key" opens a walk at `cursor=*` on one field, except a true/false field,
+ * which keeps count order. Several fields sort by key instead, which OpenAlex applies at every
+ * level and serves without a continuation.
+ */
+export function resolveGroupOrder(
+  fields: readonly GroupByField[],
+  { order, cursor, rankBy }: Pick<AnalyzeParams, 'order' | 'cursor' | 'rankBy'>,
+): GroupOrder {
+  if (rankBy) {
+    return {
+      kind: 'rank',
+      metricName: `${rankBy.stat}_${rankBy.field.replaceAll('.', '_')}`,
+      sort: `${rankBy.field}.${rankBy.stat}:desc`,
+      stat: rankBy.stat,
+    };
+  }
+  if (cursor) return { kind: 'key_walk', cursor };
+  if (order !== 'key') return { kind: 'count' };
+  if (fields.length > 1) return { kind: 'key_sort' };
+  return fields.some(({ field }) => isBooleanGroupBy(field))
+    ? { kind: 'count' }
+    : { kind: 'key_walk', cursor: '*' };
 }
 
 /** One upstream filter clause: the canonical key and the value it constrains. */
@@ -571,6 +660,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * The `merged_ids` member of a list or `group_by` page's `meta`: each `{id, merge_into_id}` pair
+ * OpenAlex sent with both values strings, nothing else of the entry, and no member at all when
+ * it sent none (gh #155).
+ */
+function mergedIdsMeta(value: unknown): { merged_ids?: MergedId[] } {
+  const pairs = (Array.isArray(value) ? value : []).flatMap((entry: unknown) =>
+    isRecord(entry) && typeof entry.id === 'string' && typeof entry.merge_into_id === 'string'
+      ? [{ id: entry.id, merge_into_id: entry.merge_into_id }]
+      : [],
+  );
+  return pairs.length > 0 ? { merged_ids: pairs } : {};
+}
+
 function hasAbstractInvertedIndex(
   record: EntityRecord,
 ): record is EntityRecord & { abstract_inverted_index: Record<string, number[]> } {
@@ -666,26 +769,85 @@ function normalizeAutocompleteRecords(
   return results.map((r) => normalizeProviderValue(r));
 }
 
+/** The path segment ending an ID field's missing-value key, in any case. */
+const UNKNOWN_KEY_SEGMENT = '/unknown';
+
 /**
  * Keys OpenAlex gives the missing-value bucket `:include_unknown` adds: `-111`/`-111.0` on
- * numeric fields in count order, `unknown` on string fields and under key-ascending traversal,
- * and `https://openalex.org/<type>/unknown` on ID fields.
+ * numeric fields in count order; `unknown` on text fields, under key-ascending traversal, and on
+ * entity-ID fields; and an OpenAlex URL ending in that segment on the other ID fields — lower
+ * case (`/languages/unknown`, `/domains/unknown`) except on every country-code field, which keys
+ * it `/countries/UNKNOWN` (live sweep of every groupable field on all nine entity types,
+ * 2026-12-05). Only the segment matches in any case: the bare key stays exact, since a text
+ * field can hold a real value spelled `Unknown`.
  */
 function isUnknownGroupKey(key: string): boolean {
-  return key === '-111' || key === '-111.0' || key === 'unknown' || key.endsWith('/unknown');
+  return (
+    key === '-111' ||
+    key === '-111.0' ||
+    key === 'unknown' ||
+    key.slice(-UNKNOWN_KEY_SEGMENT.length).toLowerCase() === UNKNOWN_KEY_SEGMENT
+  );
 }
 
 /**
- * Normalize one aggregation group. `key` stays byte-identical to upstream — it is what a caller
- * matches and filters on — while the label is provider text. The unknown bucket is flagged only
- * when it was requested, since no other page can carry one.
+ * Whether any group, at any level, carries the key `name`. OpenAlex accepts a ranking sort on a
+ * few group_by fields it does not rank by — every continent field, and works `version` and
+ * `best_open_version`, none of which a multi-field group_by takes — and serves their plain
+ * count-order groups with the statistic on none of them (live, 2026-12-05).
  */
-function normalizeGroup(group: GroupRecord, includeUnknown: boolean): GroupRecord {
+function carriesStatistic(groups: readonly GroupRecord[], name: string): boolean {
+  return groups.some(
+    (group) =>
+      Object.hasOwn(group, name) ||
+      (group.groups !== undefined && carriesStatistic(group.groups, name)),
+  );
+}
+
+/**
+ * The statistic a ranked aggregation returned for one group, read from the key the request named.
+ * Once any group carries it (`carriesStatistic`), OpenAlex sends it beside `count` on every group
+ * at every level — the unknown bucket and a group with `groups: []` included — and null for a
+ * group none of whose entities has a value (live, 2026-12-05). A group without a number or null
+ * there is a body this server cannot read, not a group without a statistic.
+ */
+function groupMetric(group: GroupRecord, name: string): GroupMetric {
+  const value: unknown = Reflect.get(group, name);
+  if (typeof value === 'number' || value === null) return { name, value };
+  throw serviceUnavailable(
+    `OpenAlex returned no ${name} value for the group ${group.key} of a ranked aggregation, which carries it on every group.`,
+    { reason: 'upstream_unavailable' },
+  );
+}
+
+/**
+ * Normalize one aggregation group and every level nested under it. `key` stays byte-identical to
+ * upstream — it is what a caller matches and filters on — while the label is provider text. A
+ * level flags its unknown bucket only when its own field requested one (`fields[depth]`), since
+ * no other level can carry one. A multi-field group_by nests the next field's groups under every
+ * group but the deepest, which OpenAlex returns with no `groups` key; a group whose entities all
+ * lack the next field carries `groups: []`. A ranked aggregation's statistic, named by
+ * `metricName`, is lifted into `metric` at every level; every other key upstream adds is dropped.
+ */
+function normalizeGroup(
+  group: GroupRecord,
+  fields: readonly GroupByField[],
+  depth: number,
+  metricName: string | undefined,
+): GroupRecord {
   return {
     key: group.key,
     key_display_name: normalizeProviderValue(group.key_display_name),
     count: group.count,
-    ...(includeUnknown && isUnknownGroupKey(group.key) ? { is_unknown: true as const } : {}),
+    ...(fields[depth]?.includeUnknown && isUnknownGroupKey(group.key)
+      ? { is_unknown: true as const }
+      : {}),
+    ...(metricName === undefined ? {} : { metric: groupMetric(group, metricName) }),
+    ...(group.groups
+      ? {
+          groups: group.groups.map((child) => normalizeGroup(child, fields, depth + 1, metricName)),
+        }
+      : {}),
   };
 }
 
@@ -1198,6 +1360,18 @@ function hasEntries(record?: Record<string, string>): record is Record<string, s
 }
 
 /**
+ * The works view switches as OpenAlex's query parameters, each present only when set — `false`
+ * included — so a request setting none is the default-view URL it always was.
+ */
+function worksViewParams(view: WorksView): Record<string, string> {
+  return {
+    ...(view.corpus !== undefined && { corpus: view.corpus }),
+    ...(view.includePulled !== undefined && { include_pulled: String(view.includePulled) }),
+    ...(view.includeParts !== undefined && { include_parts: String(view.includeParts) }),
+  };
+}
+
+/**
  * Running budget total for one tool call, keyed by the request `Context` every request in
  * that call shares. A tool call can bill several upstream requests, and `ctx.enrich` is
  * last-wins per key, so the accumulator is what makes the reported cost the sum rather than
@@ -1589,13 +1763,34 @@ function domainMessageForFetchFailure(error: McpError, path: string): string | u
   }
 }
 
+/** Recovery for a request OpenAlex redirects in a loop or to a location that is not http(s). */
+const REDIRECT_FAILURE_HINT =
+  'The same request fails the same way until OpenAlex fixes its redirect. Reach the entity another way: look it up by another of its identifiers (DOI, ORCID, ROR, PMID), or find it with a search.';
+
+/**
+ * The message for a redirect `fetchWithTimeout` refused to follow, or undefined for any other
+ * failure: a chain past its hop limit (`too_many_redirects`), or a `Location` that is not an
+ * http(s) URL (`invalid_url` — never the request URL itself, since the config accepts only an
+ * http(s) base URL).
+ */
+function redirectFailureMessage(error: McpError, path: string): string | undefined {
+  switch (error.data?.reason) {
+    case 'too_many_redirects':
+      return `OpenAlex redirected ${path} in a loop, so the request never reached a response.`;
+    case 'invalid_url':
+      return `OpenAlex redirected ${path} to a location that is not an http(s) URL, so the request never reached a response.`;
+    default:
+      return;
+  }
+}
+
 /**
  * Which field list a rejected field belongs to. A select rejection says so ("… is not a valid
  * select field"). A rejected group_by key reads exactly like a rejected filter key ("… is not a
- * valid field."), so the request's own `group_by`, its `:include_unknown` suffix dropped, tells
- * the two apart: a group_by key is ranked against the groupable filter fields only, so no
- * suggestion names a field a group_by retry would fail on (`publication_dat` → `publication_date`,
- * a raw date).
+ * valid field."), so the fields of the request's own `group_by` — each of up to three, its
+ * `:include_unknown` suffix dropped — tell the two apart: a group_by key is ranked against the
+ * groupable filter fields only, so no suggestion names a field a group_by retry would fail on
+ * (`publication_dat` → `publication_date`, a raw date).
  */
 function inferContext(
   message: string,
@@ -1603,7 +1798,9 @@ function inferContext(
   requestParams: Record<string, string>,
 ): 'filter' | 'group_by' | 'select' {
   if (/\bselect\b/i.test(message)) return 'select';
-  return requestParams.group_by?.replace(/:include_unknown$/, '') === rejectedField
+  const groupBy = requestParams.group_by;
+  return groupBy !== undefined &&
+    parseGroupBy(groupBy, false).some(({ field }) => field === rejectedField)
     ? 'group_by'
     : 'filter';
 }
@@ -1904,6 +2101,26 @@ class OpenAlexService {
         { cause: error },
       );
     }
+    // A redirect `fetchWithTimeout` refused arrives as a statusless `ValidationError` whose hint
+    // ("Request the final URL directly …") names a fix no caller can make. The fault is in
+    // OpenAlex's answer, so it fails as the outage reason every tool declares, with a recovery the
+    // caller can follow. `retryable: false` keeps it out of `withRetry`, as its `ValidationError`
+    // did — a loop repeats on every attempt, each up to 128 requests — and overrides the
+    // contract's `retryable: true` on the wire, so the caller reads the same verdict.
+    const redirectMessage = redirectFailureMessage(error, path);
+    if (redirectMessage !== undefined) {
+      throw serviceUnavailable(
+        redirectMessage,
+        {
+          ...error.data,
+          path,
+          reason: 'upstream_unavailable',
+          retryable: false,
+          recovery: { hint: REDIRECT_FAILURE_HINT },
+        },
+        { cause: error },
+      );
+    }
     // Status-mapped failures classify off the HTTP status. Everything else — the client-side
     // `REQUEST_TIMEOUT_MS` abort, DNS/connection failures, and the `parseResponse` throws
     // (empty body, HTML, invalid JSON) — never carries a status, so the error's own code is
@@ -2050,6 +2267,8 @@ class OpenAlexService {
     if (hasEntries(params.filters)) {
       queryParams.filter = buildSearchFilter(params.entityType, params.filters);
     }
+    // The sample's population request below copies these, so it counts the same view.
+    Object.assign(queryParams, worksViewParams(params));
 
     const sort = normalizeSort(params.sort);
     if (sort) {
@@ -2088,7 +2307,7 @@ class OpenAlexService {
       ctx,
       params.deadlineMs,
     ) as Promise<{
-      meta: SearchResult['meta'];
+      meta: Omit<SearchResult['meta'], 'merged_ids'> & { merged_ids?: unknown };
       results: EntityRecord[];
     }>;
 
@@ -2108,12 +2327,14 @@ class OpenAlexService {
     }
 
     const [data, populationData] = await Promise.all([searchRequest, populationRequest]);
+    const { merged_ids: mergedIds, ...upstreamMeta } = data.meta;
 
     return {
       meta: {
-        ...data.meta,
+        ...upstreamMeta,
         ...(populationData !== undefined && { count: populationData.meta.count }),
         next_cursor: data.meta.next_cursor ?? null,
+        ...mergedIdsMeta(mergedIds),
       },
       results: normalizeEntityRecords(
         data.results,
@@ -2245,6 +2466,8 @@ class OpenAlexService {
           filter: `locations.landing_page_url:${urls.join('|')}`,
           select: 'id,locations',
           per_page: String(ARXIV_LANDING_PAGE_ROWS),
+          // A list's default view leaves pulled works out; the ID lookup this stands in for does not.
+          include_pulled: 'true',
         },
         ctx,
         timeLeft(),
@@ -2298,42 +2521,46 @@ class OpenAlexService {
     return await this.request(path, params, ctx, deadlineMs);
   }
 
-  /** Group-by aggregation. */
+  /** Group-by aggregation over one field, or up to three nested ones. */
   async analyze(params: AnalyzeParams, ctx: Context): Promise<AnalyzeResult> {
-    const queryParams: Record<string, string> = {};
-
-    const baseField = params.groupBy.replace(/:include_unknown$/, '');
-    const includeUnknown = params.includeUnknown === true || baseField !== params.groupBy;
-    queryParams.group_by = includeUnknown ? `${baseField}:include_unknown` : baseField;
+    const fields = parseGroupBy(params.groupBy, params.includeUnknown === true);
+    const queryParams: Record<string, string> = { group_by: groupByParam(fields) };
 
     if (hasEntries(params.filters)) {
       queryParams.filter = buildSearchFilter(params.entityType, params.filters);
     }
+    Object.assign(queryParams, worksViewParams(params));
 
     if (params.perPage !== undefined) {
       queryParams.per_page = String(params.perPage);
     }
 
-    // Boolean group_by fields (see `isBooleanGroupBy`) only produce two groups (true/false) and
-    // reject cursor pagination with a 400, so they keep count order even under order "key".
-    //
-    // For all other fields, cursor behaviour follows the sort order:
-    //   - count-desc (default): omit cursor on the first page so OpenAlex returns groups
-    //     count-descending. `next_cursor` will be null — count-desc has no next page.
-    //   - key-asc (order: "key"): send cursor=* on the first page. OpenAlex returns groups
-    //     in key-ascending order and emits a `next_cursor` for full enumeration.
-    //   - subsequent pages: forward the caller-supplied cursor as-is.
-    const keyAscOrder = !isBooleanGroupBy(baseField) && params.order === 'key';
-
-    if (params.cursor) {
-      queryParams.cursor = params.cursor;
-    } else if (keyAscOrder) {
-      queryParams.cursor = '*';
+    const order = resolveGroupOrder(fields, params);
+    switch (order.kind) {
+      case 'count':
+        break;
+      case 'key_walk':
+        queryParams.cursor = order.cursor;
+        break;
+      case 'key_sort':
+        queryParams.sort = 'key:asc';
+        break;
+      case 'rank':
+        queryParams.sort = order.sort;
+        break;
+      default:
+        order satisfies never;
     }
+    const metricName = order.kind === 'rank' ? order.metricName : undefined;
 
     const path = `/${params.entityType}`;
     const data = (await this.request(path, queryParams, ctx)) as {
-      meta: { count: number; groups_count?: number | null; next_cursor?: string | null };
+      meta: {
+        count: number;
+        groups_count?: number | null;
+        next_cursor?: string | null;
+        merged_ids?: unknown;
+      };
       group_by?: AnalyzeResult['groups'] | undefined;
     };
 
@@ -2348,13 +2575,19 @@ class OpenAlexService {
       );
     }
 
+    // A ranking OpenAlex ignored leaves its groups without a metric for the tool to disclose.
+    const lifted =
+      metricName !== undefined && carriesStatistic(data.group_by, metricName)
+        ? metricName
+        : undefined;
     return {
       meta: {
         count: data.meta.count,
         groups_count: data.meta.groups_count ?? data.group_by.length,
         next_cursor: data.meta.next_cursor ?? null,
+        ...mergedIdsMeta(data.meta.merged_ids),
       },
-      groups: data.group_by.map((group) => normalizeGroup(group, includeUnknown)),
+      groups: data.group_by.map((group) => normalizeGroup(group, fields, 0, lifted)),
     };
   }
 

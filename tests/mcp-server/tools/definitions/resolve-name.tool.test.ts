@@ -13,6 +13,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AutocompleteEntityType, AutocompleteResult } from '@/services/openalex/types.js';
 import { nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
+import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockAutocomplete = vi.fn<() => Promise<AutocompleteResult>>();
 const mockResolveIdentifier = vi.fn<() => Promise<AutocompleteResult>>();
@@ -1740,9 +1741,6 @@ describe('resolveNameTool', () => {
       vi.unstubAllGlobals();
     });
 
-    const textOf = (result: { content?: { type: string; text?: string }[] }) =>
-      (result.content ?? []).map((block) => block.text ?? '').join('\n');
-
     async function run(filters: Record<string, string>) {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
@@ -1984,13 +1982,6 @@ describe('resolveNameTool', () => {
     });
 
     /** The trailer's `>` lines, and the string they quote with the markers stripped. */
-    const quotedNotice = (text: string) => {
-      const lines = text.split('\n').filter((line) => line.startsWith('>'));
-      return {
-        markdown: lines.join('\n'),
-        quoted: lines.map((line) => line.replace(/^> ?/, '')).join('\n'),
-      };
-    };
 
     /** Run `args`, then check the notice against `expected`, the text a reader must see. */
     async function expectNoticeReadsBack(
@@ -2169,6 +2160,99 @@ describe('resolveNameTool', () => {
           ],
         });
       });
+    });
+  });
+
+  /**
+   * OpenAlex answers a merged-away ID with the record it was merged into and says nothing of it,
+   * so an OpenAlex ID that resolves to another ID of its own letter gets a notice naming both.
+   * External identifiers and name searches never do. (gh #155)
+   */
+  describe('merged IDs (gh #155)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const survivor = {
+      id: 'https://openalex.org/W83951533',
+      display_name: 'Survivor',
+      entity_type: 'work',
+      external_id: null,
+      cited_by_count: 12,
+      works_count: null,
+      hint: '2004',
+    };
+    const NOTICE = 'W4298487478 was merged into W83951533; the record below is W83951533.';
+
+    it.each([
+      ['W4298487478', survivor, NOTICE],
+      ['https://openalex.org/works/w4298487478', survivor, NOTICE],
+      [
+        'A5107411446',
+        {
+          ...survivor,
+          id: 'https://openalex.org/A5107863564',
+          entity_type: 'author',
+          works_count: 75,
+        },
+        'A5107411446 was merged into A5107863564; the record below is A5107863564.',
+      ],
+    ])('notices %s resolving to the record it was merged into', async (query, record, notice) => {
+      mockResolveIdentifier.mockResolvedValue({ results: [record] });
+      const result = await runToolContract(resolveNameTool, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toEqual({ results: [record], notice });
+      expect(contentText(result)).toContain(`> ${notice}`);
+    });
+
+    it('notices the merge after saying what did not apply', async () => {
+      mockResolveIdentifier.mockResolvedValue({ results: [survivor] });
+      const result = await runToolContract(resolveNameTool, {
+        query: 'W4298487478',
+        entity_type: 'authors',
+      });
+      expect((result.structuredContent as { notice: string }).notice).toBe(
+        `Resolved "W4298487478" by OpenAlex ID — it identifies one work directly, so entity_type="authors" did not apply. ${NOTICE}`,
+      );
+    });
+
+    it('notices a merged ID through the real service, with no name search after it', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/works/W4298487478'
+          ? jsonResponse({ id: survivor.id, display_name: 'Survivor', publication_year: 2004 })
+          : undefined,
+      );
+      const result = await runToolContract(resolveNameTool, { query: 'W4298487478' });
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/works/W4298487478']);
+      expect(result.structuredContent).toMatchObject({
+        results: [{ id: survivor.id }],
+        notice: NOTICE,
+      });
+    });
+
+    it.each([
+      ['the same ID', 'W2741809807', 'https://openalex.org/W2741809807'],
+      [
+        'the same ID as a URL',
+        'https://openalex.org/works/W2741809807',
+        'https://openalex.org/W2741809807',
+      ],
+      ['a DOI', '10.1038/nature12373', 'https://openalex.org/W2741809807'],
+      ['a ROR', 'https://ror.org/013meh722', 'https://openalex.org/I241749'],
+    ])('adds no notice for %s', async (_label, query, id) => {
+      mockResolveIdentifier.mockResolvedValue({ results: [{ ...survivor, id }] });
+      const result = await runToolContract(resolveNameTool, { query });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('adds no notice to a name search, a legacy venue ID included', async () => {
+      mockAutocomplete.mockResolvedValue({
+        results: [{ ...survivor, id: 'https://openalex.org/S137773608', entity_type: 'source' }],
+      });
+      const result = await runToolContract(resolveNameTool, { query: 'V137773608' });
+      expect(result.isError).toBeFalsy();
+      expect(mockResolveIdentifier).not.toHaveBeenCalled();
+      expect(result.structuredContent).not.toHaveProperty('notice');
     });
   });
 

@@ -38,6 +38,13 @@ export type EntityType = (typeof ENTITY_TYPES)[number];
  * hosting source — and on a green-OA work that copy sits in a repository, not at the closed
  * publisher page `primary_location` points to. Without it, finding a paper and reading it takes
  * two calls.
+ *
+ * `is_retracted`, `is_pulled`, and `pull_notice_works` are the only sign that a work is retracted,
+ * withdrawn, or removed; each covers works the other two miss, and together they add 62 bytes of
+ * JSON and 76 of rendered text to a record with no notice. `status` on institutions marks an
+ * inactive or withdrawn ROR record that otherwise reads as current. Topics leave `keywords` out:
+ * dozens of objects a topic, three quarters of a default topics page, and a drill-down one
+ * `select` away.
  */
 export const DEFAULT_SELECT: Record<EntityType, string[]> = {
   works: [
@@ -47,6 +54,9 @@ export const DEFAULT_SELECT: Record<EntityType, string[]> = {
     'publication_year',
     'type',
     'cited_by_count',
+    'is_retracted',
+    'is_pulled',
+    'pull_notice_works',
     'open_access',
     'primary_topic',
     'primary_location',
@@ -68,6 +78,7 @@ export const DEFAULT_SELECT: Record<EntityType, string[]> = {
     'ror',
     'country_code',
     'type',
+    'status',
     'works_count',
     'cited_by_count',
   ],
@@ -85,7 +96,6 @@ export const DEFAULT_SELECT: Record<EntityType, string[]> = {
     'id',
     'display_name',
     'description',
-    'keywords',
     'subfield',
     'field',
     'domain',
@@ -114,7 +124,28 @@ export const DEFAULT_SELECT: Record<EntityType, string[]> = {
   ],
 };
 
-export interface SearchParams {
+/**
+ * OpenAlex's works corpora: the curated `core` (the default), the `expansion` layer of mostly
+ * dataset and repository records (`is_xpac`), or `all` of both.
+ */
+export const CORPUS_VALUES = ['core', 'expansion', 'all'] as const;
+
+export type Corpus = (typeof CORPUS_VALUES)[number];
+
+/**
+ * OpenAlex's switches over its default works view, which leaves out the expansion corpus, pulled
+ * works (retracted, withdrawn, or removed), and components of other works. Each is sent only when
+ * set — `false` included, since `include_pulled=false` keeps pulled works out even under a filter
+ * that would bring them back — and only on a works list request: a by-ID fetch answers under any
+ * view, and the other entity types reject all three.
+ */
+export interface WorksView {
+  corpus?: Corpus | undefined;
+  includeParts?: boolean | undefined;
+  includePulled?: boolean | undefined;
+}
+
+export interface SearchParams extends WorksView {
   cursor?: string | undefined;
   /**
    * Milliseconds the whole call may take from when `search()` starts — every request it sends,
@@ -146,8 +177,20 @@ export interface SearchResult {
     count: number;
     per_page: number;
     next_cursor: string | null;
+    /** Present only on a list response OpenAlex reported a merged-away ID on (gh #155). */
+    merged_ids?: MergedId[];
   };
   results: EntityRecord[];
+}
+
+/**
+ * A merged-away ID a list request's filters named, and the ID OpenAlex merged it into and
+ * answered with in its place, both as OpenAlex URLs (gh #155). OpenAlex follows a chain of
+ * merges to its end, so `merge_into_id` is the surviving record.
+ */
+export interface MergedId {
+  id: string;
+  merge_into_id: string;
 }
 
 /**
@@ -167,21 +210,32 @@ export interface ArxivResolution {
   via: 'doi' | 'landing_page';
 }
 
-export interface AnalyzeParams {
+export interface AnalyzeParams extends WorksView {
   cursor?: string | undefined;
   entityType: EntityType;
   filters?: Record<string, string> | undefined;
+  /**
+   * One field, or up to three comma-separated fields that OpenAlex nests outermost first. A
+   * native `:include_unknown` suffix on a field requests that field's missing-value bucket.
+   */
   groupBy: string;
+  /** Request the missing-value bucket on every field of `groupBy`. */
   includeUnknown?: boolean | undefined;
   /**
    * Sort order for groups. Omit (or `"count"`) for count-descending — the top-N groups by
    * count, matching OpenAlex's native default. Pass `"key"` to enumerate all distinct values
-   * in key-ascending order with cursor pagination. Boolean fields keep count order and do not
-   * support cursor pagination. A supplied cursor selects key order when upstream accepts it.
-   * OpenAlex can wrap to earlier groups; stop on a repeated first key or a short/empty page.
+   * of one field in key-ascending order with cursor pagination, or to sort every level of a
+   * multi-field group_by by key on one page. Boolean fields keep count order and do not support
+   * cursor pagination. A supplied cursor selects key order when upstream accepts it. OpenAlex
+   * can wrap to earlier groups; stop on a repeated first key or a short/empty page.
    */
   order?: 'count' | 'key' | undefined;
   perPage?: number | undefined;
+  /**
+   * Rank groups by a statistic of a number field, descending, at every level. Never set beside
+   * `order` or `cursor`: `openalex_analyze_trends` rejects both pairs before any request.
+   */
+  rankBy?: RankBy | undefined;
 }
 
 export interface AnalyzeResult {
@@ -190,6 +244,8 @@ export interface AnalyzeResult {
     count: number;
     groups_count: number | null;
     next_cursor: string | null;
+    /** Present only when OpenAlex reported a merged-away ID the filters named (gh #155). */
+    merged_ids?: MergedId[];
   };
 }
 
@@ -220,16 +276,49 @@ export interface EntityRecord {
   [key: string]: unknown;
 }
 
+/** The statistics OpenAlex ranks aggregation groups by (`sort=<field>.<stat>:desc`). */
+export const RANK_STATS = ['sum', 'mean', 'min', 'max'] as const;
+
+export type RankStat = (typeof RANK_STATS)[number];
+
+/** A ranking of aggregation groups: `stat` of the number field `field` over each group. */
+export interface RankBy {
+  field: string;
+  stat: RankStat;
+}
+
+/** The statistic a ranked aggregation computes for one group. */
+export interface GroupMetric {
+  /** OpenAlex's key for the value: `<stat>_<field>`, dots as underscores (`sum_cited_by_count`). */
+  name: string;
+  /**
+   * Null when none of the group's entities has a value for the field, and on every group for a
+   * field OpenAlex does not aggregate.
+   */
+  value: number | null;
+}
+
 export interface GroupRecord {
   count: number;
   /**
+   * The next field's groups within this one, on every level of a multi-field group_by but the
+   * deepest; empty when none of this group's entities has a value for that field. Absent on a
+   * single-field group_by.
+   */
+  groups?: GroupRecord[];
+  /**
    * Set only on the missing-value bucket `include_unknown` adds, whose key is an OpenAlex
-   * sentinel (`-111`, `unknown`, `…/unknown`) rather than a measured value.
+   * sentinel (`-111`, `unknown`, `…/unknown`, `…/UNKNOWN`) rather than a measured value.
    */
   is_unknown?: true;
   key: string;
   /** Null when OpenAlex has no display label; the group key remains available. */
   key_display_name: string | null;
+  /**
+   * Set on every group, at every level, of an aggregation ranked by `rankBy` — unless OpenAlex
+   * returned the statistic on no group, for a group_by it does not rank by.
+   */
+  metric?: GroupMetric;
 }
 
 export interface AutocompleteRecord {

@@ -1,5 +1,6 @@
 /**
- * @fileoverview One-hop citation graph traversal: cites / cited_by / related_to from a seed work.
+ * @fileoverview One-hop citation graph traversal: citations / references / related_to from a seed
+ * work, with the seed's own retraction and pull status.
  * @module mcp-server/tools/definitions/citation-graph.tool
  */
 
@@ -7,6 +8,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
+import { idMerge, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
 import { clampPageSize, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
 import {
   buildRecordPage,
@@ -19,6 +21,11 @@ import {
   recordSelectStringConversion,
   selectInput,
 } from '@/mcp-server/tools/select-input.js';
+import {
+  type WorksViewInput,
+  worksView,
+  worksViewParts,
+} from '@/mcp-server/tools/works-view-input.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
 import { quoteCallerText } from '@/services/openalex/filter-values.js';
 import {
@@ -26,6 +33,7 @@ import {
   getOpenAlexService,
   translateFilterKey,
 } from '@/services/openalex/openalex-service.js';
+import { CORPUS_VALUES, type EntityRecord } from '@/services/openalex/types.js';
 
 const OPENALEX_URL_PREFIX = 'https://openalex.org/';
 
@@ -39,32 +47,160 @@ const CALL_DEADLINE_MS = 50_000;
 /** What `meta.count` counts, in the rendered header. */
 const EDGE_NOUN = 'edge(s)';
 
-const DIRECTIONS = ['cites', 'cited_by', 'related_to'] as const;
+/** The OpenAlex filters a walk runs as. `direction` sets one, so `filters` may not name any. */
+const GRAPH_FILTERS = ['cites', 'cited_by', 'related_to'] as const;
+type GraphFilter = (typeof GRAPH_FILTERS)[number];
+
+/**
+ * `citations` and `references` say what they return. `cites` and `cited_by`, OpenAlex's own names
+ * for the same two walks, read the other way round in plain English (gh #24) and stay as synonyms.
+ */
+const DIRECTIONS = ['citations', 'references', ...GRAPH_FILTERS] as const;
 type Direction = (typeof DIRECTIONS)[number];
 
-const RESERVED_FILTER_KEYS: ReadonlySet<string> = new Set<string>(DIRECTIONS);
+const DIRECTION_FILTER: Record<Direction, GraphFilter> = {
+  citations: 'cites',
+  references: 'cited_by',
+  cites: 'cites',
+  cited_by: 'cited_by',
+  related_to: 'related_to',
+};
+
+const RESERVED_FILTER_KEYS: ReadonlySet<string> = new Set<string>(GRAPH_FILTERS);
+
+/**
+ * What the seed lookup selects, still one unbilled by-ID request: `id` confirms the seed, the
+ * counts are its own tallies of the works citing it and the works it cites, and the status fields
+ * say whether OpenAlex marks it retracted, withdrawn, or removed.
+ */
+const SEED_SELECT = [
+  'id',
+  'cited_by_count',
+  'referenced_works_count',
+  'is_retracted',
+  'is_pulled',
+  'pull_notice_works',
+];
+
+/**
+ * The seed ID OpenAlex answered with the work it was merged into, which the graph is then walked
+ * from — the lookup says nothing of the merge, so the IDs are compared (gh #155).
+ */
+function mergedSeedNotice(seedId: string, seed: EntityRecord): string | undefined {
+  const merge = idMerge(seedId, seed.id);
+  return merge
+    ? `The seed ${merge.from} was merged into ${merge.into}; the edges below are walked from ${merge.into}.`
+    : undefined;
+}
+
+/**
+ * The seed's retraction or pull status and the notice works OpenAlex links to it. The flags are
+ * the status: a notice link on a work neither flag marks is no sign of either, and a record
+ * without them says nothing, so both stay silent. A notice is authored Markdown, so the OpenAlex
+ * text it repeats is escaped.
+ */
+function seedStatusNotice(workId: string, seed: EntityRecord): string | undefined {
+  const status =
+    seed.is_retracted === true
+      ? 'retracted'
+      : seed.is_pulled === true
+        ? 'withdrawn or removed'
+        : undefined;
+  if (status === undefined) return;
+  const notices = (Array.isArray(seed.pull_notice_works) ? seed.pull_notice_works : []).flatMap(
+    (entry: unknown) => {
+      if (typeof entry !== 'object' || entry === null || !('id' in entry)) return [];
+      if (typeof entry.id !== 'string') return [];
+      const id = escapeMarkdown(entry.id.replace(OPENALEX_URL_PREFIX, ''));
+      return 'link_type' in entry && typeof entry.link_type === 'string'
+        ? [`${id} (${escapeMarkdown(entry.link_type)})`]
+        : [id];
+    },
+  );
+  const named =
+    notices.length === 0
+      ? ''
+      : ` ${notices.length === 1 ? 'Notice' : 'Notices'}: ${notices.join(', ')}.`;
+  return `OpenAlex marks the seed work ${escapeMarkdown(workId)} as ${status}.${named}`;
+}
+
+/** The seed's own tally for each walk that has one: the works citing it, and the works it cites. */
+const SEED_TALLY: Partial<Record<GraphFilter, { field: string; noun: string }>> = {
+  cites: { field: 'cited_by_count', noun: 'citing works' },
+  cited_by: { field: 'referenced_works_count', noun: 'references' },
+};
+
+/** Each works view input at the value that widens the default view, and what it brings back. */
+const WIDENINGS: readonly { widened: (view: WorksViewInput) => boolean; label: string }[] = [
+  { widened: (view) => view.corpus === 'all', label: '`corpus: "all"` (expansion-corpus works)' },
+  {
+    widened: (view) => view.include_pulled === true,
+    label: '`include_pulled: true` (retracted, withdrawn, or removed works)',
+  },
+  {
+    widened: (view) => view.include_parts === true,
+    label: '`include_parts: true` (components of other works)',
+  },
+];
+
+const LIST_FORMAT = new Intl.ListFormat('en-US', { type: 'conjunction' });
+
+/**
+ * A first, unfiltered `cites`/`cited_by` page matching fewer edges than the seed's own tally for
+ * that walk: both numbers, and the works view inputs the call has not widened. Filters or a later
+ * page make the two counts incomparable, and `related_to` has no tally. The tally is OpenAlex's
+ * own count, which even the widest view can exceed (1,798 works cite W2741809807 under
+ * `corpus=all` against a `cited_by_count` of 1,794), so the notice never promises to close it.
+ */
+function countGapNotice(
+  workId: string,
+  seed: EntityRecord,
+  input: WorksViewInput & {
+    direction: Direction;
+    filters?: Record<string, string> | undefined;
+    cursor?: string | undefined;
+  },
+  matched: number,
+): string | undefined {
+  const tally = SEED_TALLY[DIRECTION_FILTER[input.direction]];
+  if (!tally || input.cursor !== undefined || Object.keys(input.filters ?? {}).length > 0) return;
+  const recorded = seed[tally.field];
+  if (typeof recorded !== 'number' || recorded <= matched) return;
+  const open = WIDENINGS.filter((widening) => !widening.widened(input)).map((w) => w.label);
+  const widen =
+    open.length === 0
+      ? 'Every works view input is already widened.'
+      : `Not yet widened here, each bringing back works the default view leaves out: ${LIST_FORMAT.format(open)}.`;
+  return `The seed work ${escapeMarkdown(workId)} records ${recorded.toLocaleString('en-US')} ${tally.noun} (\`${tally.field}\`), more than the ${matched.toLocaleString('en-US')} this walk matches. ${widen} The seed's count is OpenAlex's own tally, which no view is guaranteed to match.`;
+}
 
 /**
  * The request as one line: caller text is JSON-encoded, so a line break in it stays escaped.
- * Raw, as the `echo` field carries it; a notice repeating it escapes it for Markdown.
+ * Raw, as the `echo` field carries it; a notice repeating it escapes it for Markdown. A
+ * `citations` or `references` direction names the filter it ran as.
  */
-function buildCitationEcho(input: {
-  seed_id: string;
-  direction: Direction;
-  filters?: Record<string, string> | undefined;
-  sort?: string | undefined;
-}): string {
-  const parts = [`seed_id=${JSON.stringify(input.seed_id)}`, `direction=${input.direction}`];
+function buildCitationEcho(
+  input: WorksViewInput & {
+    seed_id: string;
+    direction: Direction;
+    filters?: Record<string, string> | undefined;
+    sort?: string | undefined;
+  },
+): string {
+  const filter = DIRECTION_FILTER[input.direction];
+  const direction = filter === input.direction ? filter : `${input.direction} (${filter})`;
+  const parts = [`seed_id=${JSON.stringify(input.seed_id)}`, `direction=${direction}`];
   if (input.filters && Object.keys(input.filters).length > 0) {
     parts.push(`filters=${JSON.stringify(input.filters)}`);
   }
+  parts.push(...worksViewParts(input).map((part) => part.rendered));
   if (input.sort) parts.push(`sort=${JSON.stringify(input.sort)}`);
   return parts.join(' | ');
 }
 
 export const getCitationGraphTool = tool('openalex_get_citation_graph', {
   description:
-    "Walk the citation graph one hop from a seed work. Direction picks the edge: incoming citations (`cites`), the seed's own references (`cited_by`), or OpenAlex's algorithmically-related works (`related_to`). Note: `direction` follows OpenAlex's filter convention, which inverts the common English reading — `cites` returns works that cite the seed; `cited_by` returns works the seed cites. Results use the works schema; combine with filters/sort to narrow further. A page holds `per_page` works and `next_cursor` continues it.",
+    "Walk the citation graph one hop from a seed work. `direction` picks the edge: `citations`, the works that cite the seed; `references`, the works the seed cites; or `related_to`, OpenAlex's algorithmically-related works. `cites` is a synonym of `citations` and `cited_by` of `references` — OpenAlex's own filter names, which invert the common English reading. Results use the works schema; combine with filters/sort to narrow further. A page holds `per_page` works and `next_cursor` continues it. Edges come from OpenAlex's default works view, which leaves out the expansion corpus, pulled works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it.",
   sourceUrl:
     'https://github.com/cyanheads/openalex-mcp-server/blob/main/src/mcp-server/tools/definitions/citation-graph.tool.ts',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -115,10 +251,10 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, or a body that was empty, HTML, or unparseable JSON.',
+      when: 'OpenAlex was unreachable or unusable — HTTP 503, a connection failure, a body that was empty, HTML, or unparseable JSON, or a redirect that loops or points to a non-http(s) location.',
       retryable: true,
       recovery:
-        'Wait and retry; check https://openalex.org for service status if the outage persists.',
+        'Wait and retry; check https://openalex.org for service status if the outage persists. A failed redirect is not retryable: reach the entity by another of its identifiers or a search.',
       thrownBy: 'service',
     },
     {
@@ -274,12 +410,30 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     direction: z
       .enum(DIRECTIONS)
       .describe(
-        '"cites": works that cite seed_id (incoming citations). "cited_by": works that seed_id cites (its reference list). "related_to": OpenAlex algorithmically-related works (~8-30 typical, may be empty for less-cited seeds).',
+        '"citations": works that cite seed_id (incoming citations). "references": works that seed_id cites (its reference list). "related_to": OpenAlex algorithmically-related works (~8-30 typical, may be empty for less-cited seeds). "cites" is a synonym of "citations" and "cited_by" of "references": OpenAlex\'s filter names, which invert the common English reading.',
       ),
     filters: filtersInput({ nativeString: false })
       .optional()
       .describe(
         'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
+      ),
+    corpus: z
+      .enum(CORPUS_VALUES)
+      .optional()
+      .describe(
+        'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count` or `referenced_works_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
+      ),
+    include_pulled: z
+      .boolean()
+      .optional()
+      .describe(
+        "true brings back pulled works — retracted, withdrawn, or removed — which OpenAlex's default view leaves out of the graph page under every `corpus`; false keeps them out even where a filter would bring them back (`is_retracted`, `is_pulled`, `pull_notice_works`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
+      ),
+    include_parts: z
+      .boolean()
+      .optional()
+      .describe(
+        "true brings back components of other works — a figure or data file with its own DOI, a book's front matter, single records of a data series — which OpenAlex's default view leaves out of the graph page; false keeps them out even where a filter would bring them back (`has_parent_work`, `parent_works`, `lineage`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
       ),
     sort: z
       .string()
@@ -302,7 +456,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       .min(1)
       .optional()
       .describe(
-        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for the first page.',
+        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for the first page. A cursor does not carry `corpus`, `include_pulled`, or `include_parts`: send the values the first page used with every cursor.',
       ),
   }),
   output: z.object({
@@ -322,6 +476,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
           .describe(
             'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists, except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page.',
           ),
+        merged_ids: mergedIdsOutputSchema,
       })
       .describe('Result metadata including pagination.'),
     results: z
@@ -354,14 +509,14 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     echo: z
       .string()
       .describe(
-        'Compact echo of seed_id, direction, filters, sort — surfaces what was actually queried when no edges are returned.',
+        'Compact echo of seed_id, direction, filters, corpus, include_pulled, include_parts, sort — surfaces what was actually queried when no edges are returned. A `citations` or `references` direction is followed by the filter it ran as: `direction=references (cited_by)`.',
       ),
     totalCount: z.number().describe('Total edges from seed_id in this direction across all pages.'),
     notice: z
       .string()
       .optional()
       .describe(
-        "Guidance notice. Set when per_page was clamped (requested and applied sizes), the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID seed's version was dropped or the seed was found by its billed landing-page lookup, when no edges are returned — a first call suggests verifying the seed_id, broadening filters, or trying a different direction; a cursor continuation says the walk is already past its last edge — and when a work carries exactly 100 authorships or author_list entries (possibly capped). Absent otherwise.",
+        "Guidance notice. Set when per_page was clamped (requested and applied sizes), the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID seed's version was dropped or the seed was found by its billed landing-page lookup, when the seed's OpenAlex ID was merged into another work, which the edges are walked from (naming both IDs; merged IDs the filters name are in `meta.merged_ids` instead), when the seed work is retracted, or withdrawn or removed, as OpenAlex marks it (naming the notice works OpenAlex links to it; the status describes the seed, not its edges), when a first page of a citations or references walk with no filters matches fewer edges than the seed's own `cited_by_count` or `referenced_works_count` (both numbers, and the works view inputs not yet widened, which may still not close the gap), when no edges are returned — a first call suggests verifying the seed_id, broadening filters, or trying a different direction; a cursor continuation says the walk is already past its last edge — and when a work carries exactly 100 authorships or author_list entries (possibly capped). Absent otherwise.",
       ),
     budget: z
       .object({
@@ -428,11 +583,11 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
      * non-existent W-ID returns zero edges, indistinguishable from a valid seed with no citations
      * yet. A singleton `/works/{id}` lookup gates the query so bad seeds surface as NotFound
      * (a 404 bubbles from the service as `entity_not_found` too) and good seeds with empty graphs
-     * return honest empty results.
+     * return honest empty results. The same request reads the seed's own status (`SEED_SELECT`).
      */
     const startedAt = Date.now();
     const seedLookup = await service.search(
-      { entityType: 'works', id: input.seed_id, select: ['id'], deadlineMs: CALL_DEADLINE_MS },
+      { entityType: 'works', id: input.seed_id, select: SEED_SELECT, deadlineMs: CALL_DEADLINE_MS },
       ctx,
     );
     const seedRecord = seedLookup.results[0];
@@ -448,13 +603,14 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
 
     const mergedFilters: Record<string, string> = {
       ...(input.filters ?? {}),
-      [input.direction]: workId,
+      [DIRECTION_FILTER[input.direction]]: workId,
     };
 
     const result = await service.search(
       {
         entityType: 'works',
         filters: mergedFilters,
+        ...worksView(input),
         sort: input.sort,
         select: input.select?.value,
         perPage: pageSize.applied,
@@ -491,15 +647,20 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
         count: result.meta.count,
         per_page: result.meta.per_page,
         next_cursor: result.meta.next_cursor,
+        ...(result.meta.merged_ids && { merged_ids: result.meta.merged_ids }),
       },
       noun: EDGE_NOUN,
       echo,
       totalCount: result.meta.count,
       totalLabel: 'Total Edges',
+      // The seed notices — how it was resolved, then what OpenAlex marks it — precede the page's.
       notices: [
         pageSize.notice,
         filterRepairs,
         seedLookup.arxiv && arxivResolutionNotice(seedLookup.arxiv),
+        mergedSeedNotice(input.seed_id, seedRecord),
+        seedStatusNotice(workId, seedRecord),
+        countGapNotice(workId, seedRecord, input, result.meta.count),
         ...selected.notices,
         emptyNotice,
       ],

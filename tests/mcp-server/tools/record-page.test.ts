@@ -15,6 +15,7 @@ import {
   bareId,
   buildRecordPage,
   buildSlicePage,
+  formatRecordPage,
   type PageOutcome,
   RESPONSE_CEILING_BYTES,
   trailerTextBytes,
@@ -831,6 +832,78 @@ describe('record pages (gh #131)', () => {
       ]);
       expect(renderedText(line)).toBe(
         `Window: https://openalex.org/keywords/groundwater ${field} — offset 0, 1 shown of 3 — next: openalex_search_entities ${JSON.stringify(next?.arguments)}`,
+      );
+    });
+  });
+
+  /**
+   * A list page's `meta.merged_ids` renders under the count header, and the ceiling measures it
+   * on both surfaces like the rest of the page. (gh #155)
+   */
+  describe('merged IDs (gh #155)', () => {
+    const pairs = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `https://openalex.org/W${i + 10}`,
+        merge_into_id: `https://openalex.org/W${i + 100_000}`,
+      }));
+    const page = {
+      meta: { count: 1, per_page: 25, next_cursor: 'c2' },
+      results: [{ id: 'https://openalex.org/W1', display_name: 'One' }],
+    };
+    const HEADER = '**1 result(s) — 25 per page** — next cursor: `c2`';
+
+    it('renders the pairs under the count header, and nothing there without them', () => {
+      const [plain] = formatRecordPage(page, 'result(s)');
+      expect(plain?.text).toBe(`${HEADER}\n\n### One\n**ID:** https://openalex.org/W1`);
+      const [merged] = formatRecordPage(
+        { ...page, meta: { ...page.meta, merged_ids: pairs(2) } },
+        'result(s)',
+      );
+      expect(merged?.text).toBe(
+        `${HEADER}\n\n**Merged IDs:** https://openalex.org/W10 merged into https://openalex.org/W100000; https://openalex.org/W11 merged into https://openalex.org/W100001\n\n### One\n**ID:** https://openalex.org/W1`,
+      );
+    });
+
+    it('returns a list page at exactly the ceiling with its pairs, and refuses one a byte over', async () => {
+      const merged = pairs(2_000);
+      const serve = (bytes: number) =>
+        mockSearch.mockResolvedValue({
+          meta: { count: 1, per_page: 1, next_cursor: null, merged_ids: merged },
+          results: [padded(1, bytes)],
+        });
+      const list = () =>
+        runToolContract(searchEntitiesTool, {
+          entity_type: 'works',
+          filters: { openalex: 'W1' },
+          select: ['note'],
+          per_page: 1,
+        });
+
+      serve(1_000);
+      const probe = await list();
+      expect(probe.isError).toBeFalsy();
+      expect(
+        (probe.structuredContent as { meta: { merged_ids: unknown } }).meta.merged_ids,
+      ).toEqual(merged);
+      const probeBytes = surfaces(probe);
+      const busier = Math.max(probeBytes.structured, probeBytes.text);
+      const headroom = RESPONSE_CEILING_BYTES - BUDGET_FIELD_ALLOWANCE_BYTES - busier;
+
+      serve(1_000 + headroom);
+      const fit = await list();
+      expect(fit.isError).toBeFalsy();
+      const fitBytes = surfaces(fit);
+      expect(Math.max(fitBytes.structured, fitBytes.text) + BUDGET_FIELD_ALLOWANCE_BYTES).toBe(
+        RESPONSE_CEILING_BYTES,
+      );
+
+      serve(1_001 + headroom);
+      const over = await list();
+      expect(over.isError).toBe(true);
+      const data = errorData(over);
+      expect(data).toMatchObject({ reason: 'response_too_large' });
+      expect(Math.max(data.structuredBytes as number, data.textBytes as number)).toBe(
+        RESPONSE_CEILING_BYTES + 1,
       );
     });
   });

@@ -85,6 +85,17 @@ describe('literatureReviewPrompt', () => {
   });
 
   /**
+   * `cites` and `cited_by` read backwards in plain English, and this step once shipped them
+   * swapped (gh #24); the step names the values that say what they return. (gh #148)
+   */
+  it('traces citations with the self-describing direction values', async () => {
+    const trace = step(await generatedText(), '**Trace citations**');
+    expect(trace).toContain('direction "citations" to find subsequent work that cites it');
+    expect(trace).toContain('direction "references" to find foundational work it references');
+    expect(trace).not.toMatch(/"cites"|"cited_by"/);
+  });
+
+  /**
    * OpenAlex counts `authorships.institutions.id` over every authorship of a work; only
    * `authorships.countries`, which this workflow never groups by, stops at the first 100. The
    * landscape step must not tell a caller its institution counts are capped. (gh #91)
