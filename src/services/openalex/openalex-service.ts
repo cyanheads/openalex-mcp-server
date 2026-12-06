@@ -807,9 +807,10 @@ function carriesStatistic(groups: readonly GroupRecord[], name: string): boolean
 /**
  * The statistic a ranked aggregation returned for one group, read from the key the request named.
  * Once any group carries it (`carriesStatistic`), OpenAlex sends it beside `count` on every group
- * at every level — the unknown bucket and a group with `groups: []` included — and null for a
- * group none of whose entities has a value (live, 2026-12-05). A group without a number or null
- * there is a body this server cannot read, not a group without a statistic.
+ * at every level — the unknown bucket and a group with `groups: []` included — and, except under
+ * `sum`, which gives 0, null for a group none of whose entities has a value (live, 2026-12-05).
+ * A group without a number or null there is a body this server cannot read, not a group without
+ * a statistic.
  */
 function groupMetric(group: GroupRecord, name: string): GroupMetric {
   const value: unknown = Reflect.get(group, name);

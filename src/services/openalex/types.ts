@@ -292,8 +292,9 @@ export interface GroupMetric {
   /** OpenAlex's key for the value: `<stat>_<field>`, dots as underscores (`sum_cited_by_count`). */
   name: string;
   /**
-   * Null when none of the group's entities has a value for the field, and on every group for a
-   * field OpenAlex does not aggregate.
+   * Under `mean`, `min`, and `max`, null when none of the group's entities has a value for the
+   * field, and on every group for a field OpenAlex does not aggregate; a `sum` is 0 there, never
+   * null.
    */
   value: number | null;
 }

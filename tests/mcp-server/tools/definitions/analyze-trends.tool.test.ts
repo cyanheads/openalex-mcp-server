@@ -803,8 +803,12 @@ describe('analyzeTrendsTool', () => {
     });
 
     const FULL_BOUNDED =
-      'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 1350; any omitted group has sum_cited_by_count ≤ 1350 or null. Narrow with `filters` or raise `per_page` (max 200).';
+      'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 1350; any omitted group has sum_cited_by_count ≤ 1350. Narrow with `filters` or raise `per_page` (max 200).';
 
+    /**
+     * Under mean and min OpenAlex lists null groups first, so a page that reaches a value has shown
+     * them all, and every group past it has a value; a sum is never null. (live, 2026-12-05)
+     */
     it('bounds a full page led by null values by its last value, on both surfaces', async () => {
       mockAnalyze.mockResolvedValue({
         meta: { count: 6843, groups_count: 3, next_cursor: null },
@@ -822,8 +826,7 @@ describe('analyzeTrendsTool', () => {
         per_page: 3,
       });
 
-      const bound =
-        'Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5 or null.';
+      const bound = 'Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5.';
       expect(noticeOf(result)).toContain(bound);
       expect(textOf(result)).toContain(bound);
       expect(textOf(result).split('\n')[0]).toContain('ranked by mean_fwci, descending');
@@ -849,6 +852,17 @@ describe('analyzeTrendsTool', () => {
         'Showing the top 3 groups by max_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. The last group shown has a null max_fwci, after the groups with a value, so the omitted groups have no value either. Narrow with `filters` or raise `per_page` (max 200).',
       ],
       [
+        'a full page under max bounded by its last value',
+        { field: 'fwci', stat: 'max' },
+        'authorships.institutions.lineage',
+        [
+          group('a', 1, 9.5, 'max_fwci'),
+          group('b', 1, 2, 'max_fwci'),
+          group('c', 1, 1.5, 'max_fwci'),
+        ],
+        'Showing the top 3 groups by max_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has max_fwci = 1.5; any omitted group has max_fwci ≤ 1.5 or null. Narrow with `filters` or raise `per_page` (max 200).',
+      ],
+      [
         'a full page led by null values',
         { field: 'fwci', stat: 'mean' },
         'authorships.institutions.lineage',
@@ -857,7 +871,7 @@ describe('analyzeTrendsTool', () => {
           group('b', 1, null, 'mean_fwci'),
           group('c', 1, 1.5, 'mean_fwci'),
         ],
-        'Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. The first 2 groups have a null mean_fwci: under mean, OpenAlex lists groups without a value ahead of every value. Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5 or null. Narrow with `filters` or raise `per_page` (max 200).',
+        'Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. The first 2 groups have a null mean_fwci: under mean, OpenAlex lists groups without a value ahead of every value. Lowest shown has mean_fwci = 1.5; any omitted group has mean_fwci ≤ 1.5. Narrow with `filters` or raise `per_page` (max 200).',
       ],
       [
         'a full page tied at one value',
@@ -868,7 +882,18 @@ describe('analyzeTrendsTool', () => {
           group('company', 8, 0, 'sum_summary_stats_h_index'),
           group('education', 1, 0, 'sum_summary_stats_h_index'),
         ],
-        "Every group on this page has sum_summary_stats_h_index = 0, so they tie and come back in OpenAlex's key order, not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. A ranked page has no continuation; any omitted group has sum_summary_stats_h_index ≤ 0 or null. Narrow with `filters` or raise `per_page` (max 200).",
+        "Every group on this page has sum_summary_stats_h_index = 0, so they tie and come back in OpenAlex's key order, not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. A ranked page has no continuation; any omitted group has sum_summary_stats_h_index ≤ 0. Narrow with `filters` or raise `per_page` (max 200).",
+      ],
+      [
+        'a full page under max tied at one value',
+        { field: 'publication_year', stat: 'max' },
+        'type',
+        [
+          group('article', 9, 2027, 'max_publication_year'),
+          group('book', 3, 2027, 'max_publication_year'),
+          group('dataset', 2, 2027, 'max_publication_year'),
+        ],
+        "Every group on this page has max_publication_year = 2027, so they tie and come back in OpenAlex's key order, not ranked by it. A ranked page has no continuation; any omitted group has max_publication_year ≤ 2027 or null. Narrow with `filters` or raise `per_page` (max 200).",
       ],
       [
         'a short page tied at a nonzero value',
@@ -896,7 +921,7 @@ describe('analyzeTrendsTool', () => {
           ]),
           group('2021', 7, 0.7, 'mean_fwci', [group('t3', 7, null, 'mean_fwci')]),
         ],
-        "Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has mean_fwci = 0.7; any omitted top-level group has mean_fwci ≤ 0.7 or null. Each nested level is also ranked by mean_fwci and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. 2 nested lists hold only groups with a null mean_fwci, in OpenAlex's key order, not ranked by it. Under mean, OpenAlex lists groups without a value first, so a full one may leave out groups that have a value. Narrow with `filters` or raise `per_page` (max 200).",
+        "Showing the top 3 groups by mean_fwci, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has mean_fwci = 0.7; any omitted top-level group has mean_fwci ≤ 0.7. Each nested level is also ranked by mean_fwci and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. 2 nested lists hold only groups with a null mean_fwci, in OpenAlex's key order, not ranked by it. Under mean, OpenAlex lists groups without a value first, so a full one may leave out groups that have a value. Narrow with `filters` or raise `per_page` (max 200).",
       ],
       [
         'a short page',
@@ -927,7 +952,7 @@ describe('analyzeTrendsTool', () => {
           group('2023', 8, 20, undefined, [group('t0', 8, 20)]),
           group('2021', 7, 10, undefined, []),
         ],
-        'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 10; any omitted top-level group has sum_cited_by_count ≤ 10 or null. Each nested level is also ranked by sum_cited_by_count and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. Narrow with `filters` or raise `per_page` (max 200).',
+        'Showing the top 3 groups by sum_cited_by_count, descending; a ranked page has no continuation, so lower-ranked groups are not returned. Lowest shown has sum_cited_by_count = 10; any omitted top-level group has sum_cited_by_count ≤ 10. Each nested level is also ranked by sum_cited_by_count and capped at per_page (3), so a nested list of 3 groups may omit lower-ranked ones. Narrow with `filters` or raise `per_page` (max 200).',
       ],
     ] as const)(
       'notices %s with the ranking, never the count bound, on both surfaces',
@@ -952,8 +977,8 @@ describe('analyzeTrendsTool', () => {
     );
 
     /**
-     * OpenAlex returns null for a group none of whose entities has a value — on every group for a
-     * field it does not aggregate — and serves tied groups in key order, so a page whose groups are
+     * Under mean, min, and max OpenAlex returns null for a group none of whose entities has a
+     * value — on every group for a field it does not aggregate — and serves tied groups in key order, so a page whose groups are
      * all null is not a ranking. The groups and counts stay; the ranking claim goes on both
      * surfaces. Under mean and min OpenAlex lists null groups ahead of every value, so a full page
      * of them may hide the groups that have one; under max it lists them last. (live, 2026-12-05)
@@ -1241,7 +1266,7 @@ describe('analyzeTrendsTool', () => {
         );
         for (const surface of [structured.notice, text]) {
           expect(surface).toContain('Showing the top 5 groups by sum_cited_by_count, descending');
-          expect(surface).toContain('any omitted group has sum_cited_by_count ≤ 1350 or null');
+          expect(surface).toContain('any omitted group has sum_cited_by_count ≤ 1350.');
           expect(surface).not.toContain('any omitted group has count');
         }
       });

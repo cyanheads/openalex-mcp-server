@@ -72,7 +72,7 @@ function groupFields() {
           .number()
           .nullable()
           .describe(
-            "The statistic over this group's entities, as OpenAlex computes it; null when none of them has a value for the field, and on every group of a field OpenAlex does not aggregate.",
+            "The statistic over this group's entities, as OpenAlex computes it. Under mean, min, and max it is null when none of them has a value for the field, and on every group of a field OpenAlex does not aggregate; a sum is 0 there, never null.",
           ),
       })
       .optional()
@@ -365,7 +365,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       })
       .optional()
       .describe(
-        "Rank groups by a statistic of a number field instead of by count, descending — sent as OpenAlex's sort=<field>.<stat>:desc, which applies at every level of a multi-field group_by. Every group at every level then carries metric: {name, value}, name being OpenAlex's key for the value (<stat>_<field>, dots as underscores: sum_cited_by_count). A ranked page has no continuation — it holds the top per_page groups at each level — so rank_by beside order or cursor fails before any request. mean, min, and max let one entity decide a group's value, so single-entity groups often lead. A group none of whose entities has a value gets null, which OpenAlex lists ahead of every value under mean and min (a mean of fwci by type leads with the types that have none) and after them under max; its sum is 0. Some fields OpenAlex does not aggregate at all — the summary_stats fields, and on works apc_paid.value_usd, citation_normalized_percentile.value, and cited_by_percentile_year.max, among others — and returns null on every group under mean, min, and max and 0 under sum; such a page comes back in key order, and the notice says it is not ranked. A continent group_by, or works version or best_open_version, gets no statistic at all, its groups in count order. OpenAlex refuses a field that is not numeric or not known, and any other statistic.",
+        "Rank groups by a statistic of a number field instead of by count, descending — sent as OpenAlex's sort=<field>.<stat>:desc, which applies at every level of a multi-field group_by. Every group at every level then carries metric: {name, value}, name being OpenAlex's key for the value (<stat>_<field>, dots as underscores: sum_cited_by_count). A ranked page has no continuation — it holds the top per_page groups at each level — so rank_by beside order or cursor fails before any request. mean and min let one entity decide a small group's value, so single-entity groups often lead. A group none of whose entities has a value gets null, which OpenAlex lists ahead of every value under mean and min (a mean of fwci by type leads with the types that have none) and after them under max; its sum is 0. Some fields OpenAlex does not aggregate at all — the summary_stats fields, and on works apc_paid.value_usd, citation_normalized_percentile.value, and cited_by_percentile_year.max, among others — and returns null on every group under mean, min, and max and 0 under sum; such a page comes back in key order, and the notice says it is not ranked. A continent group_by, or works version or best_open_version, gets no statistic at all, its groups in count order. OpenAlex refuses a field that is not numeric or not known, and any other statistic.",
       ),
     cursor: z
       .string()
@@ -700,9 +700,9 @@ function nestedTruncationNotice(
 const NULLS_FIRST_STATS: ReadonlySet<RankStat> = new Set(['mean', 'min']);
 
 /**
- * A sibling list the statistic does not order. OpenAlex returns null for a group none of whose
- * entities has a value — for every group of a field it does not aggregate — and serves tied
- * groups in key order, so a list whose groups all carry one value (null, or one number across
+ * A sibling list the statistic does not order. Under mean, min, and max OpenAlex returns null for
+ * a group none of whose entities has a value — for every group of a field it does not aggregate,
+ * which a sum gives 0 — and serves tied groups in key order, so a list whose groups all carry one value (null, or one number across
  * two or more groups) comes back in key order. Undefined for a list the statistic orders, or one
  * whose groups carry no metric.
  */
@@ -750,6 +750,8 @@ function rankNotice(
 ): string | undefined {
   const name = escapeMarkdown(metricName);
   const nullsFirst = NULLS_FIRST_STATS.has(stat);
+  // Only `max` lists null groups after the values, so only there can an omitted group lack one.
+  const orNull = stat === 'max' ? ' or null' : '';
   const topFull = groups.length > 0 && groups.length === perPage;
   const advice = 'Narrow with `filters` or raise `per_page` (max 200).';
   const top = unrankedBy(groups);
@@ -773,7 +775,7 @@ function rankNotice(
         ? 'OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total.'
         : undefined,
       topFull
-        ? `A ranked page has no continuation; any omitted ${multiField ? 'top-level ' : ''}group has ${name} ≤ ${top.value} or null.`
+        ? `A ranked page has no continuation; any omitted ${multiField ? 'top-level ' : ''}group has ${name} ≤ ${top.value}${orNull}.`
         : undefined,
     );
   } else {
@@ -791,7 +793,7 @@ function rankNotice(
       // A page that has values and ends on a null lists its nulls last, so the rest are null too.
       sentences.push(
         typeof lowest === 'number'
-          ? `Lowest shown has ${name} = ${lowest}; any omitted ${multiField ? 'top-level ' : ''}group has ${name} ≤ ${lowest} or null.`
+          ? `Lowest shown has ${name} = ${lowest}; any omitted ${multiField ? 'top-level ' : ''}group has ${name} ≤ ${lowest}${orNull}.`
           : `The last group shown has a null ${name}, after the groups with a value, so the omitted groups have no value either.`,
       );
     }
