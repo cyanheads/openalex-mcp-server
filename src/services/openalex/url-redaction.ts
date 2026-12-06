@@ -28,20 +28,29 @@ const CALLER_PARAMS = new Set([
   'sample',
   'seed',
   'group_by',
+  'corpus',
+  'include_pulled',
+  'include_parts',
 ]);
 
-/** Drop every query param except the caller-controlled allowlist. */
+/** Sentence punctuation a greedy URL match can carry past the URL's own end. */
+const TRAILING_PUNCTUATION = new Set(['.', ',', ';', ')', ']', '!']);
+
+/**
+ * Drop every query param except the caller-controlled allowlist. Everything before the query is
+ * kept as written: re-serializing it through `URL` would percent-encode the `…` the framework's
+ * fetch helper puts in place of a path (`/%E2%80%A6`), and any non-ASCII ID in it. The query is
+ * filtered whether or not the whole string parses as a URL, in one pass over its params, so the
+ * work stays linear in the query's length.
+ */
 export function redactUrl(url: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return url;
-  }
-  for (const key of [...parsed.searchParams.keys()]) {
-    if (!CALLER_PARAMS.has(key)) parsed.searchParams.delete(key);
-  }
-  return parsed.toString();
+  const queryStart = url.indexOf('?');
+  if (queryStart < 0) return url;
+  const params = [...new URLSearchParams(url.slice(queryStart + 1))];
+  const kept = params.filter(([key]) => CALLER_PARAMS.has(key));
+  if (kept.length === params.length) return url;
+  const query = new URLSearchParams(kept).toString();
+  return `${url.slice(0, queryStart)}${query ? `?${query}` : ''}`;
 }
 
 /**
@@ -52,10 +61,10 @@ export function redactUrl(url: string): string {
 export function redactUrlsInMessage(message: string): string {
   return message.replace(/https?:\/\/\S+/g, (match) => {
     // Greedy match may slurp sentence punctuation (the trailing `.` in "URL. Status: …").
-    // Peel it off, sanitize the body, restore the trailing chars outside the URL.
-    const split = /^(.+?)([.,;)\]!]*)$/.exec(match);
-    if (!split) return match;
-    const [, body, trailing] = split;
-    return redactUrl(body ?? match) + (trailing ?? '');
+    // Peel it off, sanitize the body, restore the trailing chars outside the URL. The scheme's
+    // `:` and `/` stop the scan, so the body is never empty.
+    let end = match.length;
+    while (TRAILING_PUNCTUATION.has(match.charAt(end - 1))) end--;
+    return redactUrl(match.slice(0, end)) + match.slice(end);
   });
 }

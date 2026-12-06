@@ -52,6 +52,15 @@ describe('redactUrl', () => {
     expect(redacted).toContain('group_by=type');
   });
 
+  it('keeps the works view params the caller sets (gh #149)', () => {
+    const redacted = redactUrl(
+      'https://api.openalex.org/works?filter=cites%3AW1&corpus=all&include_pulled=true&include_parts=false&api_key=secret',
+    );
+    expect(redacted).toBe(
+      'https://api.openalex.org/works?filter=cites%3AW1&corpus=all&include_pulled=true&include_parts=false',
+    );
+  });
+
   it('keeps dotted search-mode keys (search.exact, search.semantic)', () => {
     expect(redactUrl('https://api.openalex.org/works?mailto=x&search.exact=foo')).toContain(
       'search.exact=foo',
@@ -70,6 +79,24 @@ describe('redactUrl', () => {
   it('returns the input unchanged when not a parseable URL', () => {
     expect(redactUrl('not a url')).toBe('not a url');
     expect(redactUrl('')).toBe('');
+  });
+
+  it('drops the credential from a URL that does not parse', () => {
+    expect(redactUrl('https://[api.openalex.org/works?api_key=secret&select=id')).toBe(
+      'https://[api.openalex.org/works?select=id',
+    );
+  });
+
+  it('keeps the path as written while dropping a credential from the query', () => {
+    expect(redactUrl('https://api.openalex.org/…?api_key=secret&select=id')).toBe(
+      'https://api.openalex.org/…?select=id',
+    );
+  });
+
+  it('returns a URL with nothing to drop exactly as written', () => {
+    const url =
+      'https://api.openalex.org/works/doi:10.1000/über?select=id%2Cdoi&filter=is_oa%3Atrue';
+    expect(redactUrl(url)).toBe(url);
   });
 });
 
@@ -113,4 +140,32 @@ describe('redactUrlsInMessage', () => {
   it('passes through messages with no URL unchanged', () => {
     expect(redactUrlsInMessage('No entity found for W404.')).toBe('No entity found for W404.');
   });
+
+  /**
+   * The framework's fetch helper writes every URL it puts in a message as its origin, `/…` for a
+   * path, and `?…` for a query. Each shape below reaches the caller through this function when
+   * the failure carries no upstream message of its own.
+   */
+  it.each([
+    [
+      'an HTTP status failure',
+      'Fetch failed for https://api.openalex.org/…?…. Status: 504',
+      'Fetch failed for https://api.openalex.org/…. Status: 504',
+    ],
+    [
+      'a caller abort',
+      'fetch GET https://api.openalex.org/…?… was aborted.',
+      'fetch GET https://api.openalex.org/… was aborted.',
+    ],
+    [
+      'a caller deadline',
+      'fetch GET https://api.openalex.org/…?… timed out.',
+      'fetch GET https://api.openalex.org/… timed out.',
+    ],
+  ])(
+    'shows the elided path of %s as an ellipsis, not percent-encoded',
+    (_label, message, expected) => {
+      expect(redactUrlsInMessage(message)).toBe(expected);
+    },
+  );
 });
