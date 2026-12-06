@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-11-11 08:24:27
+Generated on: 2026-12-06 04:19:03
 
 ```text
 openalex-mcp-server/
@@ -153,7 +153,6 @@ openalex-mcp-server/
 │       └── SKILL.md
 ├── src/
 │   ├── config/
-│   │   ├── env-file.ts
 │   │   └── server-config.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
@@ -169,11 +168,13 @@ openalex-mcp-server/
 │   │       │   └── search-entities.tool.ts
 │   │       ├── escape-markdown.ts
 │   │       ├── filters-input.ts
+│   │       ├── merged-ids.ts
 │   │       ├── page-size.ts
 │   │       ├── record-page.ts
 │   │       ├── render-budget.ts
 │   │       ├── render-entity-record.ts
-│   │       └── select-input.ts
+│   │       ├── select-input.ts
+│   │       └── works-view-input.ts
 │   ├── services/
 │   │   └── openalex/
 │   │       ├── arxiv-id.ts
@@ -191,11 +192,11 @@ openalex-mcp-server/
 │   └── index.ts
 ├── tests/
 │   ├── config/
-│   │   ├── env-file.test.ts
 │   │   └── server-config.test.ts
 │   ├── helpers/
 │   │   ├── markdown.ts
-│   │   └── openalex-records.ts
+│   │   ├── openalex-records.ts
+│   │   └── tool-result.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -210,20 +211,24 @@ openalex-mcp-server/
 │   │       │   └── search-entities.tool.test.ts
 │   │       ├── escape-markdown.test.ts
 │   │       ├── filters-input.test.ts
+│   │       ├── merged-ids.test.ts
 │   │       ├── record-page.test.ts
 │   │       ├── render-budget.test.ts
 │   │       ├── render-entity-record.test.ts
 │   │       └── select-input.test.ts
-│   └── services/
-│       └── openalex/
-│           ├── arxiv-id.test.ts
-│           ├── budget.test.ts
-│           ├── field-ranker.test.ts
-│           ├── groupable-fields.test.ts
-│           ├── openalex-service.test.ts
-│           ├── provider-text.test.ts
-│           ├── security.test.ts
-│           └── url-redaction.test.ts
+│   ├── scripts/
+│   │   └── generate-field-catalog.test.ts
+│   ├── services/
+│   │   └── openalex/
+│   │       ├── arxiv-id.test.ts
+│   │       ├── budget.test.ts
+│   │       ├── field-ranker.test.ts
+│   │       ├── groupable-fields.test.ts
+│   │       ├── openalex-service.test.ts
+│   │       ├── provider-text.test.ts
+│   │       ├── security.test.ts
+│   │       └── url-redaction.test.ts
+│   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

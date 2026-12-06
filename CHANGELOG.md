@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-05
+
+Nests up to three group_by fields in openalex_analyze_trends and ranks groups by a sum, mean, min, or max; adds corpus, include_pulled, and include_parts to works queries; reports merged-away IDs; and carries retraction and pull status in default works records. Adds opt-in usage reports.
+
 ## [0.11.2](changelog/0.11.x/0.11.2.md) — 2026-11-17
 
 Fixes openalex_resolve_name sending filter keys untranslated (year, cited_works, id), stops rewriting a keywords id filter to openalex, and refuses a negative whole number at the top level of a filters record instead of sending it as an open range.
