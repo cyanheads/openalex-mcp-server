@@ -1,5 +1,5 @@
 /**
- * @fileoverview Vitest config for the consumer server. Uses Vitest 4 `projects`
+ * @fileoverview Vitest config for the consumer server. Uses Vitest `projects`
  * so you can split suites (unit/smoke/integration/fuzz) and run each with
  * `--project <name>` as the surface grows. Extends the framework's base config
  * for shared `resolve`, `ssr`, and coverage settings.
@@ -17,6 +17,12 @@ export default mergeConfig(
   defineConfig({
     resolve: { alias },
     test: {
+      /**
+       * Blank the OpenAlex credentials for every test. Bun loads the repo's `.env` into the test
+       * process, and a value already in the environment wins over the framework's own `.env`
+       * load, so without this a failing assertion on a request URL prints the developer's key.
+       */
+      env: { OPENALEX_API_KEY: '', OPENALEX_MAILTO: '' },
       projects: [
         {
           extends: true,

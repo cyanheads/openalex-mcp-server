@@ -136,6 +136,17 @@ describe('OpenAlex environment configuration', () => {
     },
   );
 
+  /**
+   * Bun loads the repo's `.env` into the test process; `vitest.config.ts` blanks the credentials so
+   * a failing assertion on a request URL never prints a developer's key.
+   */
+  it('runs tests with blank OpenAlex credentials, whatever ./.env holds', async () => {
+    const { getServerConfig } = await import('@/config/server-config.js');
+    expect(process.env.OPENALEX_API_KEY).toBe('');
+    expect(process.env.OPENALEX_MAILTO).toBe('');
+    expect(getServerConfig()).toMatchObject({ apiKey: '', mailto: '' });
+  });
+
   it('preserves supplied values, including embedded placeholder text', async () => {
     vi.stubEnv('OPENALEX_API_KEY', `key-\${suffix}`);
     vi.stubEnv('OPENALEX_MAILTO', 'researcher@example.org');
@@ -157,6 +168,16 @@ describe('OpenAlex environment configuration', () => {
     const { getServerConfig } = await import('@/config/server-config.js');
     expect(() => getServerConfig()).toThrow('OPENALEX_BASE_URL');
   });
+
+  /** The fetch helper refuses any other scheme on every request, so the server would never answer. */
+  it.each(['ftp://api.openalex.org', 'htps://api.openalex.org'])(
+    'rejects the non-HTTP base URL %s at the config boundary',
+    async (value) => {
+      vi.stubEnv('OPENALEX_BASE_URL', value);
+      const { getServerConfig } = await import('@/config/server-config.js');
+      expect(() => getServerConfig()).toThrow('OPENALEX_BASE_URL');
+    },
+  );
 
   it.each([
     ['true', true],

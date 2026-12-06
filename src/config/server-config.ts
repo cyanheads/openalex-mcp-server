@@ -19,7 +19,10 @@ const ServerConfigSchema = z.object({
     .describe(
       'Optional email sent upstream as mailto= to identify yourself to OpenAlex (the "polite pool"); a courtesy identifier, separate from and not a substitute for the API key',
     ),
-  baseUrl: z.string().url().default('https://api.openalex.org').describe('OpenAlex API base URL'),
+  baseUrl: z
+    .url({ protocol: /^https?$/ })
+    .default('https://api.openalex.org')
+    .describe('OpenAlex API base URL'),
   filterStringInput: z
     .stringbool()
     .default(true)
