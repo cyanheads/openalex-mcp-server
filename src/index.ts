@@ -4,8 +4,6 @@
  * @module index
  */
 
-// First: definition modules read the server config as they load.
-import '@/config/env-file.js';
 import { createApp } from '@cyanheads/mcp-ts-core';
 import { literatureReviewPrompt } from '@/mcp-server/prompts/definitions/literature-review.prompt.js';
 import { researchLandscapePrompt } from '@/mcp-server/prompts/definitions/research-landscape.prompt.js';
@@ -21,6 +19,8 @@ await createApp({
   title: 'openalex-mcp-server',
   // No tool gates on ctx.requestInput, so every call completes in a single round trip.
   sessionMode: 'stateless',
+  // Sends nothing unless the user sets MCP_USAGE_REPORTING=true.
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [
     resolveNameTool,
     searchEntitiesTool,
