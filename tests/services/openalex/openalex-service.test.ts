@@ -923,13 +923,12 @@ describe('OpenAlexService', () => {
       expect(await infer(query)).toEqual({ entityTypes: [entityType], id, scheme: 'openalex' });
     });
 
-    it.each([
-      ['a bare lowercase work ID', 'w2741809807'],
-      ['a bare lowercase keyword-shaped name', 'p53'],
-      ['an OpenAlex path that is not an entity type', 'https://openalex.org/fields/17'],
-    ])('leaves %s to name resolution (gh #99)', async (_label, query) => {
-      expect(await infer(query)).toBeUndefined();
-    });
+    it.each([['an OpenAlex path that is not an entity type', 'https://openalex.org/fields/17']])(
+      'leaves %s to name resolution (gh #99)',
+      async (_label, query) => {
+        expect(await infer(query)).toBeUndefined();
+      },
+    );
 
     it.each([
       ['a plain name', 'Albert Einstein'],
@@ -11203,6 +11202,437 @@ describe('OpenAlexService', () => {
 
         expect(settledAt - startedAt).toBe(12_000);
       });
+    });
+  });
+
+  /**
+   * Lowercase bare native OpenAlex IDs route to by-ID lookup with uppercase canonical IDs, keeping
+   * `mayBeName` fallback on 404, `keywords` bypass, and `C`/`K`/`V` exclusions. (gh #159)
+   */
+  describe('lowercase bare OpenAlex IDs (gh #159)', () => {
+    async function infer(query: string, requested?: AutocompleteEntityType) {
+      const { inferIdentifier } = await import('@/services/openalex/openalex-service.js');
+      return inferIdentifier(query, requested);
+    }
+
+    it.each([
+      ['w4298487478', 'works', 'W4298487478'],
+      ['a5023888391', 'authors', 'A5023888391'],
+      ['s137773608', 'sources', 'S137773608'],
+      ['i241749', 'institutions', 'I241749'],
+      ['t10159', 'topics', 'T10159'],
+      ['p4310320990', 'publishers', 'P4310320990'],
+      ['f4320306076', 'funders', 'F4320306076'],
+      ['g417894356', 'awards', 'G417894356'],
+    ] as const)(
+      'routes lowercase bare %s as %s with canonical %s and mayBeName',
+      async (query, entityType, canonical) => {
+        expect(await infer(query)).toEqual({
+          entityTypes: [entityType],
+          id: canonical,
+          scheme: 'openalex',
+          mayBeName: true,
+        });
+      },
+    );
+
+    it.each(['c2778407487', 'k12345', 'v137773608'])(
+      'keeps non-routable lowercase prefix %s on autocomplete',
+      async (query) => {
+        expect(await infer(query)).toBeUndefined();
+      },
+    );
+
+    it('keeps lowercase bare native-ID shapes on autocomplete under entity_type keywords', async () => {
+      expect(await infer('p53', 'keywords')).toBeUndefined();
+      expect(await infer('w4298487478', 'keywords')).toBeUndefined();
+    });
+
+    it('keeps OpenAlex URL forms routed without mayBeName', async () => {
+      expect(await infer('https://openalex.org/w4298487478')).toEqual({
+        entityTypes: ['works'],
+        id: 'W4298487478',
+        scheme: 'openalex',
+      });
+    });
+  });
+
+  /**
+   * Post-400 head probe when OpenAlex rejects a dotted select field: retired heads surface
+   * OpenAlex's replacement notice (`upstream_invalid_params_other`), while invalid or newly added
+   * heads and probe failures keep the original `upstream_invalid_params` error. (gh #160)
+   */
+  describe('dotted select retired-field head probe (gh #160)', () => {
+    const VOLUME_ID_400 = {
+      error: 'Invalid query parameters error.',
+      message: `volume.id is not a valid select field. Valid fields for select are: ${'id, doi, title, display_name, '.repeat(30)}created_date.`,
+    };
+    const VOLUME_RETIRED_400 = {
+      error: 'Invalid query parameters error.',
+      message:
+        "volume was retired on 14 November 2026: a work's book is now one of its parent_works. Use select=parent_works (each entry has the same id and display_name, plus link_type).",
+    };
+    const SDG_AURORA_ID_400 = {
+      error: 'Invalid query parameters error.',
+      message: `sustainable_development_goals_aurora.id is not a valid select field. Valid fields for select are: ${'id, doi, title, display_name, '.repeat(30)}created_date.`,
+    };
+    const SDG_AURORA_REMOVED_400 = {
+      error: 'Invalid query parameters error.',
+      message:
+        'sustainable_development_goals_aurora was removed on 2 November 2026 (deprecated since October 2026). Use sustainable_development_goals. See https://help.openalex.org/api/deprecations/',
+    };
+
+    it('surfaces OpenAlex retirement guidance for dotted volume.id on a works lookup', async () => {
+      const urls: URL[] = [];
+      vi.mocked(globalThis.fetch).mockImplementation((input) => {
+        const url = new URL(String(input));
+        urls.push(url);
+        if (url.pathname === '/works/W2741809807') {
+          return Promise.resolve(jsonResponse(VOLUME_ID_400, 400));
+        }
+        if (url.pathname === '/works' && url.searchParams.get('select') === 'volume,_probe') {
+          return Promise.resolve(jsonResponse(VOLUME_RETIRED_400, 400));
+        }
+        return Promise.reject(new Error(`unexpected fetch: ${url.href}`));
+      });
+
+      const service = await getService();
+      const err = (await service
+        .search(
+          { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
+          createMockContext(),
+        )
+        .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
+
+      expect(urls).toHaveLength(2);
+      expect(urls[1]?.pathname).toBe('/works');
+      expect(urls[1]?.searchParams.get('select')).toBe('volume,_probe');
+      expect(urls[1]?.searchParams.get('per_page')).toBe('1');
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(err.message).toBe(VOLUME_RETIRED_400.message);
+      expect(err.message).not.toContain('Did you mean:');
+      expect(err.data).toMatchObject({
+        reason: 'upstream_invalid_params_other',
+        path: '/works/W2741809807',
+        upstreamError: VOLUME_RETIRED_400.error,
+        upstreamMessage: VOLUME_RETIRED_400.message,
+      });
+    });
+
+    it('surfaces removal guidance for sustainable_development_goals_aurora.id and future retired fields', async () => {
+      const FUTURE_RETIRED = {
+        error: 'Invalid query parameters error.',
+        message: 'legacy_metrics was retired on 1 January 2027. Use current_metrics instead.',
+      };
+      for (const [dotted, head, initial, retired] of [
+        [
+          'sustainable_development_goals_aurora.id',
+          'sustainable_development_goals_aurora',
+          SDG_AURORA_ID_400,
+          SDG_AURORA_REMOVED_400,
+        ],
+        [
+          'legacy_metrics.nested.score',
+          'legacy_metrics',
+          {
+            error: 'Invalid query parameters error.',
+            message: 'legacy_metrics.nested.score is not a valid select field.',
+          },
+          FUTURE_RETIRED,
+        ],
+      ] as const) {
+        vi.mocked(globalThis.fetch).mockReset();
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          const url = new URL(String(input));
+          if (url.searchParams.get('select') === `${head},_probe`) {
+            return Promise.resolve(jsonResponse(retired, 400));
+          }
+          return Promise.resolve(jsonResponse(initial, 400));
+        });
+
+        const service = await getService();
+        const err = (await service
+          .search({ entityType: 'works', select: [dotted] }, createMockContext())
+          .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
+
+        expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(err.message).toBe(retired.message);
+        expect(err.data).toMatchObject({
+          reason: 'upstream_invalid_params_other',
+          upstreamError: retired.error,
+          upstreamMessage: retired.message,
+        });
+      }
+    });
+
+    it.each([
+      ['foo.bar', 'foo', 'foo is not a valid select field. Valid fields for select are: id, doi.'],
+      [
+        'summary_stats.h_index',
+        'summary_stats',
+        'summary_stats is not a valid select field. Valid fields for select are: id, doi.',
+      ],
+      [
+        'grants.funder',
+        'grants',
+        'grants is not a valid select field. Valid fields for select are: id, doi.',
+      ],
+      [
+        'host_venue.id',
+        'host_venue',
+        'host_venue is not a valid select field. Valid fields for select are: id, doi.',
+      ],
+      [
+        'ai_disclosure.status',
+        'ai_disclosure',
+        '_probe is not a valid select field. Valid fields for select are: id, ai_disclosure.',
+      ],
+    ])(
+      'keeps original upstream_invalid_params when %s probe returns generic 400',
+      async (dotted, head, probeMsg) => {
+        const initialMsg = `${dotted} is not a valid select field. Valid fields for select are: ${'id, doi, title, '.repeat(35)}created_date.`;
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          const url = new URL(String(input));
+          if (url.searchParams.get('select') === `${head},_probe`) {
+            return Promise.resolve(
+              jsonResponse({ error: 'Invalid query parameters error.', message: probeMsg }, 400),
+            );
+          }
+          return Promise.resolve(
+            jsonResponse({ error: 'Invalid query parameters error.', message: initialMsg }, 400),
+          );
+        });
+
+        const service = await getService();
+        const err = (await service
+          .search({ entityType: 'works', select: [dotted] }, createMockContext())
+          .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
+
+        expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+        expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(err.message).toMatch(
+          new RegExp(`^${dotted.replace('.', '\\.')} is not a valid select field\\.`),
+        );
+        expect(err.data).toMatchObject({ reason: 'upstream_invalid_params' });
+      },
+    );
+
+    it.each([
+      ['HTTP 200', () => Promise.resolve(jsonResponse({ meta: { count: 1 }, results: [] }, 200))],
+      ['HTTP 429', () => Promise.resolve(jsonResponse({ error: 'Rate limit exceeded' }, 429))],
+      ['HTTP 503', () => Promise.resolve(jsonResponse({ error: 'Service unavailable' }, 503))],
+      ['network error', () => Promise.reject(new TypeError('fetch failed'))],
+    ])(
+      'discards probe on %s (without retrying probe) and throws original 400',
+      async (_label, probeAnswer) => {
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          const url = new URL(String(input));
+          if (url.searchParams.get('select') === 'volume,_probe') {
+            return probeAnswer();
+          }
+          return Promise.resolve(jsonResponse(VOLUME_ID_400, 400));
+        });
+
+        const service = await getService();
+        const err = (await service
+          .search(
+            { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
+            createMockContext(),
+          )
+          .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
+
+        // Exactly 2 fetches: initial 400 + 1 non-retried probe.
+        expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+        expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(err.message).toMatch(/^volume\.id is not a valid select field\./);
+        expect(err.data).toMatchObject({ reason: 'upstream_invalid_params' });
+      },
+    );
+
+    it('discards a hung probe at its 5s cap without retrying and throws original 400', async () => {
+      vi.useFakeTimers();
+      vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('select') === 'volume,_probe') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve(jsonResponse(VOLUME_ID_400, 400));
+      });
+
+      const service = await getService();
+      const startedAt = Date.now();
+      let settledAt = 0;
+      const pending = service
+        .search(
+          { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
+          createMockContext(),
+        )
+        .catch((e) => {
+          settledAt = Date.now();
+          return e;
+        });
+      await vi.runAllTimersAsync();
+      const err = (await pending) as {
+        code: unknown;
+        message: string;
+        data: Record<string, unknown>;
+      };
+
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+      expect(settledAt - startedAt).toBe(5_000);
+      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(err.data).toMatchObject({ reason: 'upstream_invalid_params' });
+    });
+
+    it('discards a message-less probe 400 and keeps the original upstream_invalid_params error', async () => {
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(jsonResponse(VOLUME_ID_400, 400))
+        .mockResolvedValueOnce(jsonResponse({ error: 'Invalid query parameters error.' }, 400));
+
+      const service = await getService();
+      await expect(
+        service.search(
+          { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.InvalidParams,
+        data: { reason: 'upstream_invalid_params' },
+      });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it('rethrows immediately when caller AbortSignal aborts during the probe and redacts credentials', async () => {
+      mockConfig.apiKey = 'secret-probe-key';
+      let probeUrlSawSecret = false;
+      const controller = new AbortController();
+      vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+        const url = new URL(String(input));
+        if (url.searchParams.get('select') === 'volume,_probe') {
+          probeUrlSawSecret = url.searchParams.get('api_key') === 'secret-probe-key';
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            );
+            queueMicrotask(() =>
+              controller.abort(new DOMException('Caller cancelled', 'AbortError')),
+            );
+          });
+        }
+        return Promise.resolve(jsonResponse(VOLUME_ID_400, 400));
+      });
+
+      const service = await getService();
+      const err = (await service
+        .search(
+          { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
+          createMockContext({ signal: controller.signal }),
+        )
+        .catch((e) => e)) as { message?: string; data?: Record<string, unknown> };
+
+      expect(probeUrlSawSecret).toBe(true);
+      expect(err.data?.reason).not.toBe('upstream_invalid_params');
+      expect(err.data?.reason).not.toBe('upstream_invalid_params_other');
+      expect(String(err.message ?? '')).not.toContain('secret-probe-key');
+    });
+
+    it('skips probing for non-dotted select 400s and filter 400s', async () => {
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              error: 'Invalid query parameters error.',
+              message: 'foo.bar is not a valid field. Valid fields are: id.',
+            },
+            400,
+          ),
+        )
+        .mockResolvedValueOnce(
+          jsonResponse(
+            {
+              error: 'Invalid query parameters error.',
+              message: 'bogus is not a valid select field. Valid fields for select are: id.',
+            },
+            400,
+          ),
+        );
+      const service = await getService();
+      await expect(
+        service.search({ entityType: 'works', filters: { 'foo.bar': '1' } }, createMockContext()),
+      ).rejects.toMatchObject({ data: { reason: 'upstream_invalid_params' } });
+      await expect(
+        service.search({ entityType: 'works', select: ['bogus'] }, createMockContext()),
+      ).rejects.toMatchObject({ data: { reason: 'upstream_invalid_params' } });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  /**
+   * `analyze()` reconciles `meta.groups_count` to `data.group_by.length` regardless of upstream
+   * `data.meta.groups_count` (mismatched number, null, or omitted). (gh #161)
+   */
+  describe('analyze groups_count reconciliation (gh #161)', () => {
+    it.each([
+      ['a mismatched smaller number', 3],
+      ['a mismatched larger number', 99],
+      ['null', null],
+      ['omitted', undefined],
+    ])(
+      'sets meta.groups_count to group_by.length when upstream sends %s',
+      async (_label, upstreamCount) => {
+        const groupBy = [
+          { key: 'Q48', key_display_name: 'Asia', count: 23976829 },
+          { key: 'Q46', key_display_name: 'Europe', count: 13603770 },
+          { key: 'Q49', key_display_name: 'North America', count: 10266879 },
+          { key: 'Q18', key_display_name: 'South America', count: 4425723 },
+          { key: 'Q15', key_display_name: 'Africa', count: 2136755 },
+          { key: 'Q55643', key_display_name: 'Oceania', count: 805604 },
+          { key: 'Q51', key_display_name: 'Antarctica', count: 5 },
+        ];
+        routeFetch({
+          '/authors': () =>
+            jsonResponse({
+              meta: {
+                count: 100733075,
+                ...(upstreamCount !== undefined && { groups_count: upstreamCount }),
+              },
+              group_by: groupBy,
+            }),
+        });
+
+        const service = await getService();
+        const result = await service.analyze(
+          { entityType: 'authors', groupBy: 'last_known_institutions.continent', perPage: 3 },
+          createMockContext(),
+        );
+        expect(result.meta.groups_count).toBe(7);
+        expect(result.groups).toHaveLength(7);
+      },
+    );
+
+    it('sets meta.groups_count to 0 when group_by is empty despite nonzero upstream groups_count', async () => {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({
+            meta: { count: 75, groups_count: 2 },
+            group_by: [],
+          }),
+      });
+
+      const service = await getService();
+      const result = await service.analyze(
+        { entityType: 'works', groupBy: 'publication_year' },
+        createMockContext(),
+      );
+      expect(result.meta.groups_count).toBe(0);
     });
   });
 });

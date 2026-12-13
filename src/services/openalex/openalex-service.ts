@@ -461,14 +461,15 @@ const ENTITY_TYPE_BY_ID_LETTER: Record<string, EntityType> = {
 };
 
 /**
- * Native OpenAlex IDs this server can route. Two letters `OPENALEX_ID_VALUE_PATTERN` accepts as
+ * Native OpenAlex IDs this server can route, matched case-insensitively (OpenAlex answers a
+ * lower-case ID as it does the upper-case one). Two letters `OPENALEX_ID_VALUE_PATTERN` accepts as
  * *filter values* are deliberately absent here. `C` (the deprecated Concepts entity) is not in
  * `ENTITY_TYPES`, so there is no endpoint to fetch one from. `K` is in `ENTITY_TYPES`, but
  * OpenAlex identifies keywords by slug and emits no numeric K-prefixed IDs, so routing that shape
  * addressed nothing — a keyword URL is the keyword identifier. Both fall through to autocomplete
  * rather than being routed to a path that would 404.
  */
-const ROUTABLE_OPENALEX_ID = /^([AFGIPSTW])\d+$/;
+const ROUTABLE_OPENALEX_ID = /^([AFGIPSTW])\d+$/i;
 
 /**
  * A native ID whose letter names the entity type that holds it — every routable letter plus `C`,
@@ -635,8 +636,12 @@ export function inferIdentifier(
 /** A routable native OpenAlex ID as the identifier it is, or undefined for any other value. */
 function nativeIdentifier(id: string): ResolvedIdentifier | undefined {
   const letter = ROUTABLE_OPENALEX_ID.exec(id)?.[1];
-  const entityType = letter ? ENTITY_TYPE_BY_ID_LETTER[letter] : undefined;
-  return entityType ? { entityTypes: [entityType], id, scheme: 'openalex' } : undefined;
+  if (!letter) return;
+  const upper = letter.toUpperCase();
+  const entityType = ENTITY_TYPE_BY_ID_LETTER[upper];
+  return entityType
+    ? { entityTypes: [entityType], id: `${upper}${id.slice(1)}`, scheme: 'openalex' }
+    : undefined;
 }
 
 /**
@@ -1296,6 +1301,8 @@ export function buildSearchFilter(
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
 const REQUEST_TIMEOUT_MS = 10_000;
+/** Timeout ceiling for the single unbilled probe checking whether a dotted select head was retired. */
+const SELECT_HEAD_PROBE_TIMEOUT_MS = 5_000;
 
 /**
  * How long an identifier lookup and the fallback it runs after a miss may take together, counted
@@ -1961,19 +1968,7 @@ class OpenAlexService {
     this.mailto = config.mailto;
   }
 
-  /**
-   * Execute an HTTP request against the OpenAlex API with retry on transient failures. With
-   * `deadlineMs`, every attempt and backoff settles within that many milliseconds, after which
-   * the request fails as `upstream_timeout`, the reason every tool's contract declares, in place
-   * of the retry ladder's own `retry_deadline_exceeded`.
-   */
-  private request(
-    path: string,
-    params: Record<string, string>,
-    ctx: Context,
-    deadlineMs?: number,
-  ): Promise<unknown> {
-    const operation = `OpenAlex ${path}`;
+  private buildRequestUrl(path: string, params: Record<string, string>): URL {
     const url = new URL(`${this.baseUrl}${path}`);
     // OpenAlex usage-based pricing (Feb 2026): the account credential authenticates as
     // `api_key=`. `mailto=` is now only a courtesy identifier (no budget/rate effect), sent
@@ -1984,54 +1979,177 @@ class OpenAlexService {
     for (const [key, value] of Object.entries(params)) {
       if (value) url.searchParams.set(key, value);
     }
+    return url;
+  }
+
+  /**
+   * Execute an HTTP request against the OpenAlex API with retry on transient failures. With
+   * `deadlineMs`, every attempt and backoff settles within that many milliseconds, after which
+   * the request fails as `upstream_timeout`, the reason every tool's contract declares, in place
+   * of the retry ladder's own `retry_deadline_exceeded`.
+   */
+  private async request(
+    path: string,
+    params: Record<string, string>,
+    ctx: Context,
+    deadlineMs?: number,
+  ): Promise<unknown> {
+    const startedAt = Date.now();
+    const operation = `OpenAlex ${path}`;
+    const url = this.buildRequestUrl(path, params);
 
     ctx.log.debug('OpenAlex request', { path, params: Object.keys(params) });
 
-    return withRetry(
-      async ({ signal }) => {
-        try {
-          const response = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, ctx, {
-            headers: { Accept: 'application/json' },
-            signal,
-          });
-          // Only 2xx responses reach here — `fetchWithTimeout` throws on anything else, so a
-          // throttled or budget-exhausted call surfaces through the error contract instead.
-          const budget = parseUpstreamBudget(response.headers);
-          // Recorded and logged whether or not the body parses: OpenAlex bills a 200 whether
-          // or not its payload survives (it truncates under load), and `parseResponse` throws
-          // on a truncated body. Counting only parsed bodies would drop the cost of every
-          // attempt that gets retried, so the call's total and its log records would
-          // under-report its real spend.
-          if (budget) recordBudget(budget, ctx);
-          let parsed: unknown;
+    try {
+      return await withRetry(
+        async ({ signal }) => {
           try {
-            parsed = this.parseResponse(await response.text(), path);
-            return parsed;
-          } finally {
-            logResponseMetrics(parsed, budget, path, params, ctx);
+            const response = await fetchWithTimeout(url, REQUEST_TIMEOUT_MS, ctx, {
+              headers: { Accept: 'application/json' },
+              signal,
+            });
+            // Only 2xx responses reach here — `fetchWithTimeout` throws on anything else, so a
+            // throttled or budget-exhausted call surfaces through the error contract instead.
+            const budget = parseUpstreamBudget(response.headers);
+            // Recorded and logged whether or not the body parses: OpenAlex bills a 200 whether
+            // or not its payload survives (it truncates under load), and `parseResponse` throws
+            // on a truncated body. Counting only parsed bodies would drop the cost of every
+            // attempt that gets retried, so the call's total and its log records would
+            // under-report its real spend.
+            if (budget) recordBudget(budget, ctx);
+            let parsed: unknown;
+            try {
+              parsed = this.parseResponse(await response.text(), path);
+              return parsed;
+            } finally {
+              logResponseMetrics(parsed, budget, path, params, ctx);
+            }
+          } catch (error) {
+            this.throwNormalizedRequestError(error, path, params);
           }
-        } catch (error) {
-          this.throwNormalizedRequestError(error, path, params);
-        }
-      },
-      {
-        operation,
-        context: ctx,
-        baseDelayMs: BASE_BACKOFF_MS,
-        maxRetries: MAX_ATTEMPTS - 1,
-        signal: ctx.signal,
-        ...(deadlineMs !== undefined && { deadlineMs }),
-      },
-    ).catch((error: unknown) => {
-      if (!(error instanceof McpError && error.data?.reason === RETRY_DEADLINE_EXCEEDED)) {
-        throw error;
-      }
-      throw timeout(
-        `OpenAlex did not answer ${path} before this call's deadline.`,
-        { ...error.data, path, reason: 'upstream_timeout' },
-        { cause: error },
+        },
+        {
+          operation,
+          context: ctx,
+          baseDelayMs: BASE_BACKOFF_MS,
+          maxRetries: MAX_ATTEMPTS - 1,
+          signal: ctx.signal,
+          ...(deadlineMs !== undefined && { deadlineMs }),
+        },
       );
+    } catch (error: unknown) {
+      if (error instanceof McpError && error.data?.reason === RETRY_DEADLINE_EXCEEDED) {
+        throw timeout(
+          `OpenAlex did not answer ${path} before this call's deadline.`,
+          { ...error.data, path, reason: 'upstream_timeout' },
+          { cause: error },
+        );
+      }
+      const retired = await this.probeRetiredDottedSelect(
+        error,
+        path,
+        params,
+        ctx,
+        deadlineMs === undefined ? undefined : deadlineMs - (Date.now() - startedAt),
+      );
+      if (retired) throw retired;
+      throw error;
+    }
+  }
+
+  /**
+   * When OpenAlex rejects a dotted `select` field (`<head>.<rest> is not a valid select field`),
+   * probe `<head>` once upstream to see whether `<head>` is a retired field carrying replacement
+   * guidance (e.g. `volume` → `parent_works`). Pairing `<head>` with `,_probe` keeps even a newly
+   * added valid field on an unbilled HTTP 400. Any outcome other than a custom-message HTTP 400
+   * returns undefined so the caller keeps the original `upstream_invalid_params` error untouched;
+   * a caller cancellation (`ctx.signal.aborted`) rethrows immediately.
+   */
+  private async probeRetiredDottedSelect(
+    error: unknown,
+    path: string,
+    params: Record<string, string>,
+    ctx: Context,
+    remainingMs: number | undefined,
+  ): Promise<McpError | undefined> {
+    if (
+      ctx.signal.aborted ||
+      !(error instanceof McpError) ||
+      error.code !== JsonRpcErrorCode.InvalidParams ||
+      error.data?.reason !== 'upstream_invalid_params' ||
+      error.data?.statusCode !== 400
+    ) {
+      return;
+    }
+    const rawMessage =
+      typeof error.data.upstreamMessage === 'string'
+        ? error.data.upstreamMessage
+        : typeof error.data.upstreamError === 'string'
+          ? error.data.upstreamError
+          : undefined;
+    if (rawMessage === undefined) return;
+    const rejectedField = REJECTED_FIELD_RE.exec(rawMessage)?.[1];
+    if (!rejectedField) return;
+    const dot = rejectedField.indexOf('.');
+    if (dot <= 0) return;
+    if (inferContext(rawMessage, rejectedField, params) !== 'select') return;
+    const { entityType } = parseRequestPath(path);
+    if (!entityType) return;
+
+    const probeTimeoutMs =
+      remainingMs === undefined
+        ? SELECT_HEAD_PROBE_TIMEOUT_MS
+        : Math.min(SELECT_HEAD_PROBE_TIMEOUT_MS, remainingMs);
+    if (probeTimeoutMs <= 0) return;
+
+    const head = rejectedField.slice(0, dot);
+    const probeUrl = this.buildRequestUrl(`/${entityType}`, {
+      select: `${head},_probe`,
+      per_page: '1',
     });
+    ctx.log.debug('Probing rejected dotted select head', { entityType, head });
+
+    try {
+      const response = await fetchWithTimeout(probeUrl, probeTimeoutMs, ctx, {
+        headers: { Accept: 'application/json' },
+        signal: ctx.signal,
+      });
+      await response.body?.cancel().catch(() => undefined);
+      return;
+    } catch (probeError: unknown) {
+      if (ctx.signal.aborted) {
+        if (probeError instanceof McpError) {
+          throw new McpError(
+            probeError.code,
+            redactUrlsInMessage(probeError.message),
+            probeError.data,
+            { cause: probeError },
+          );
+        }
+        throw probeError;
+      }
+      if (!(probeError instanceof McpError) || probeError.data?.statusCode !== 400) return;
+      const upstream = parseOpenAlexErrorBody(probeError.data.responseBody);
+      // Only a non-empty `message` carries OpenAlex's retirement guidance; falling back to
+      // `upstream.error` ("Invalid query parameters error.") would overwrite the original
+      // `upstream_invalid_params` error and its field suggestions with a generic envelope title.
+      const probeMessage = upstream?.message;
+      if (!upstream || !probeMessage?.trim() || REJECTED_FIELD_RE.test(probeMessage)) return;
+      const message = upstream.truncated
+        ? stripTruncatedValidFieldsList(probeMessage)
+        : probeMessage;
+      return invalidParams(
+        message,
+        {
+          ...probeError.data,
+          path,
+          reason: 'upstream_invalid_params_other',
+          ...(upstream.error ? { upstreamError: upstream.error } : {}),
+          upstreamMessage: probeMessage,
+        },
+        { cause: probeError },
+      );
+    }
   }
 
   private throwNormalizedRequestError(
@@ -2558,7 +2676,6 @@ class OpenAlexService {
     const data = (await this.request(path, queryParams, ctx)) as {
       meta: {
         count: number;
-        groups_count?: number | null;
         next_cursor?: string | null;
         merged_ids?: unknown;
       };
@@ -2584,7 +2701,9 @@ class OpenAlexService {
     return {
       meta: {
         count: data.meta.count,
-        groups_count: data.meta.groups_count ?? data.group_by.length,
+        // Upstream `meta.groups_count` always means top-level groups on this page; deriving it from
+        // `data.group_by.length` keeps it aligned even if upstream sends a mismatched or null count.
+        groups_count: data.group_by.length,
         next_cursor: data.meta.next_cursor ?? null,
         ...mergedIdsMeta(data.meta.merged_ids),
       },
