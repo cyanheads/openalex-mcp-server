@@ -15,9 +15,7 @@ const clamps = createCounter(
   '{clamp}',
 );
 type CountTool =
-  | 'openalex_search_entities'
-  | 'openalex_get_citation_graph'
-  | 'openalex_analyze_trends';
+  'openalex_search_entities' | 'openalex_get_citation_graph' | 'openalex_analyze_trends';
 /** A count input as the caller names it, in the notice, the log, and the metric. */
 type CountInput = 'per_page' | 'sample' | 'slice.limit';
 
