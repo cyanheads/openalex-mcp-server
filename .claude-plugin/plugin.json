@@ -61,6 +61,12 @@
       "title": "Select string input",
       "description": "Accept a comma-separated select string on search_entities and get_citation_graph, with a notice. Set false to require an array.",
       "default": "true"
+    },
+    "OPENALEX_BLANK_OPTIONAL_ENUM": {
+      "type": "string",
+      "title": "Blank optional enum input",
+      "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
+      "default": "true"
     }
   },
   "mcpServers": {
@@ -76,6 +82,7 @@
         "OPENALEX_CLAMP_PER_PAGE": "${user_config.OPENALEX_CLAMP_PER_PAGE}",
         "OPENALEX_FILTER_RECORD_REPAIR": "${user_config.OPENALEX_FILTER_RECORD_REPAIR}",
         "OPENALEX_SELECT_STRING_INPUT": "${user_config.OPENALEX_SELECT_STRING_INPUT}",
+        "OPENALEX_BLANK_OPTIONAL_ENUM": "${user_config.OPENALEX_BLANK_OPTIONAL_ENUM}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }

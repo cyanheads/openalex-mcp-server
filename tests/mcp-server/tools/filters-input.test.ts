@@ -17,6 +17,7 @@ const mockConfig = vi.hoisted(() => ({
   clampPerPage: true,
   filterRecordRepair: true,
   selectStringInput: true,
+  blankOptionalEnum: true,
 }));
 vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({ ...mockConfig }),

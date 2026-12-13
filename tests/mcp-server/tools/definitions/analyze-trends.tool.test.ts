@@ -3,6 +3,7 @@
  * @module mcp-server/tools/definitions/analyze-trends.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { invalidParams, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createCoreMockContext,
@@ -675,10 +676,10 @@ describe('analyzeTrendsTool', () => {
       expect(notice).not.toContain('Pagination exhausted');
     });
 
-    // gh #150 counts top-level groups only, as OpenAlex does; the exhausted branch leaves it as is.
+    // gh #150 counts top-level groups only; gh #161 reconciles it to groups.length on this page.
     it('describes groups_count as the top-level groups on the page', () => {
       expect(analyzeTrendsTool.output.shape.meta.shape.groups_count.description).toBe(
-        'Number of top-level groups on this page (max 200), as OpenAlex counts them; the nested groups of a multi-field group_by are not counted.',
+        'Number of top-level groups returned on this page (equals groups.length); the nested groups of a multi-field group_by are not counted.',
       );
     });
   });
@@ -1782,12 +1783,13 @@ describe('analyzeTrendsTool', () => {
       [
         'a page of groups',
         years,
+        2,
         '75 total entities across 2 groups on this page:\n\n2020: 35\n2021: 40',
       ],
-      ['an empty page', [], 'No groups found. (count=75, groups_count=2)'],
+      ['an empty page', [], 0, 'No groups found. (count=75, groups_count=0)'],
     ])(
       'keeps %s without merged IDs byte-identical on both surfaces',
-      async (_label, groups, body) => {
+      async (_label, groups, expectedGroupsCount, body) => {
         mockAnalyze.mockResolvedValue({
           meta: { count: 75, groups_count: 2, next_cursor: null },
           groups,
@@ -1796,7 +1798,7 @@ describe('analyzeTrendsTool', () => {
         expect(result.isError).toBeFalsy();
         const { notice, ...structured } = result.structuredContent as Record<string, unknown>;
         expect(structured).toEqual({
-          meta: { count: 75, groups_count: 2, next_cursor: null },
+          meta: { count: 75, groups_count: expectedGroupsCount, next_cursor: null },
           groups,
           echo: ECHO,
           totalCount: 75,
@@ -3547,7 +3549,11 @@ describe('analyzeTrendsTool', () => {
 
     it('describes the default view and the cursor rule', () => {
       const { corpus, include_pulled, include_parts, cursor } = analyzeTrendsTool.input.shape;
-      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      expect(
+        z.toJSONSchema(analyzeTrendsTool.input, { io: 'input' }).properties?.corpus,
+      ).toMatchObject({
+        enum: ['core', 'expansion', 'all'],
+      });
       for (const field of [corpus, include_pulled, include_parts]) {
         expect(field.description).toMatch(/default view/);
         expect(field.description).toMatch(/cursor/);
@@ -3598,6 +3604,268 @@ describe('analyzeTrendsTool', () => {
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain(`${hint}; send one of them, not both.`);
       expect(mockAnalyze).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * Fixed-bucket `group_by` fields ignore `per_page` and return all buckets on one page;
+   * `meta.groups_count` reconciles to `groups.length` on both surfaces, and `notice` discloses
+   * when `groups.length > appliedPerPage` without firing the count-truncation notice. (gh #161)
+   */
+  describe('fixed-bucket groups_count reconciliation and over-per_page notice (gh #161)', () => {
+    const CONTINENTS = [
+      { key: 'Q48', key_display_name: 'Asia', count: 23976829 },
+      { key: 'Q46', key_display_name: 'Europe', count: 13603770 },
+      { key: 'Q49', key_display_name: 'North America', count: 10266879 },
+      { key: 'Q18', key_display_name: 'South America', count: 4425723 },
+      { key: 'Q15', key_display_name: 'Africa', count: 2136755 },
+      { key: 'Q55643', key_display_name: 'Oceania', count: 805604 },
+      { key: 'Q51', key_display_name: 'Antarctica', count: 5 },
+    ];
+    const VERSIONS = [
+      { key: 'publishedVersion', key_display_name: 'publishedVersion', count: 187366599 },
+      { key: 'submittedVersion', key_display_name: 'submittedVersion', count: 72116562 },
+      { key: 'acceptedVersion', key_display_name: 'acceptedVersion', count: 4872154 },
+    ];
+    const BOOLEANS = [
+      { key: 'false', key_display_name: 'false', count: 182364174 },
+      { key: 'true', key_display_name: 'true', count: 117421042 },
+    ];
+
+    it.each([
+      [
+        'authors continent at per_page: 3',
+        'authors',
+        'last_known_institutions.continent',
+        3,
+        100733075,
+        CONTINENTS,
+      ],
+      ['works version at per_page: 2', 'works', 'version', 2, 299785216, VERSIONS],
+      ['works is_oa at per_page: 1', 'works', 'is_oa', 1, 299785216, BOOLEANS],
+    ] as const)(
+      'reconciles groups_count and discloses over-per_page rows for %s without truncation notice',
+      async (_label, entityType, groupBy, perPage, count, groups) => {
+        // Deliberately pass a mismatched meta.groups_count (perPage) to prove reconciliation too.
+        mockAnalyze.mockResolvedValue({
+          meta: { count, groups_count: perPage, next_cursor: null },
+          groups: [...groups],
+        });
+
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: entityType,
+          group_by: groupBy,
+          per_page: perPage,
+        });
+
+        expect(result.isError).toBeFalsy();
+        const structured = result.structuredContent as {
+          meta: { count: number; groups_count: number | null; next_cursor: string | null };
+          groups: unknown[];
+          notice?: string;
+        };
+        expect(structured.meta.groups_count).toBe(groups.length);
+        expect(structured.notice).toContain(`per_page (${perPage})`);
+        expect(structured.notice).toContain(`all ${groups.length} groups`);
+        expect(structured.notice).toContain('none omitted');
+        expect(structured.notice).not.toContain('Showing the top');
+
+        const text = textOf(result);
+        expect(text).toContain(
+          `${count} total entities across ${groups.length} groups on this page:`,
+        );
+        expect(text).toContain(structured.notice ?? '');
+        expect(text).not.toContain('Showing the top');
+      },
+    );
+
+    it('composes over-per_page notice cleanly with rank_by unranked-field notice and filter repairs', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 100733075, groups_count: 3, next_cursor: null },
+        groups: CONTINENTS,
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'authors',
+        group_by: 'last_known_institutions.continent',
+        filters: { works_count: 10, has_orcid: true } as never,
+        rank_by: { field: 'works_count', stat: 'sum' },
+        per_page: 3,
+      });
+
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        meta: { groups_count: number | null };
+        notice?: string;
+      };
+      expect(structured.meta.groups_count).toBe(7);
+      expect(structured.notice).toContain('has_orcid');
+      expect(structured.notice).toContain('OpenAlex returned no sum_works_count for this group_by');
+      expect(structured.notice).toContain('per_page (3)');
+      expect(structured.notice).toContain('all 7 groups');
+      expect(structured.notice).not.toContain('Showing the top');
+      expect(textOf(result)).toContain(structured.notice ?? '');
+    });
+
+    it('does not emit over-per_page notice when groups.length === per_page or < per_page', async () => {
+      // Equal boundary: normal truncation notice still fires, over-per_page notice does not.
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 299785216, groups_count: 2, next_cursor: null },
+        groups: VERSIONS.slice(0, 2),
+      });
+      const equal = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'open_access.oa_status',
+        per_page: 2,
+      });
+      const equalNotice = (equal.structuredContent as { notice?: string }).notice ?? '';
+      expect(equalNotice).toContain('Showing the top 2 groups by count.');
+      expect(equalNotice).not.toContain('ignored per_page');
+
+      // Less-than boundary: neither truncation nor over-per_page notice fires.
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 100733075, groups_count: 7, next_cursor: null },
+        groups: CONTINENTS,
+      });
+      const under = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'authors',
+        group_by: 'last_known_institutions.continent',
+        per_page: 10,
+      });
+      expect((under.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('reconciles empty-page groups_count to 0 on both surfaces even when service returned nonzero', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 75, groups_count: 2, next_cursor: null },
+        groups: [],
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'publication_year',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(
+        (result.structuredContent as { meta: { groups_count: number | null } }).meta.groups_count,
+      ).toBe(0);
+      expect(textOf(result)).toContain('No groups found. (count=75, groups_count=0)');
+    });
+  });
+
+  describe('blank optional enums (gh #162)', () => {
+    it('reads order: "" and corpus: "" as unset, matching omitted inputs with no notice', async () => {
+      const response: AnalyzeResult = {
+        meta: { count: 10, groups_count: 1, next_cursor: null },
+        groups: [{ key: 'article', key_display_name: 'article', count: 10 }],
+      };
+      mockAnalyze.mockResolvedValue(response);
+
+      const omitted = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'type',
+      });
+      const omittedParams = (mockAnalyze.mock.calls as unknown[][])[0]?.[0];
+
+      mockAnalyze.mockClear();
+      const blank = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'type',
+        order: '' as never,
+        corpus: '' as never,
+      });
+
+      expect(blank.isError).toBeFalsy();
+      expect((mockAnalyze.mock.calls as unknown[][])[0]?.[0]).toEqual(omittedParams);
+      expect(blank.structuredContent).toEqual(omitted.structuredContent);
+      expect(textOf(blank)).toBe(textOf(omitted));
+      expect((blank.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('does not fail rank_by_with_order when rank_by is paired with order: ""', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 10, groups_count: 1, next_cursor: null },
+        groups: [
+          {
+            key: 'article',
+            key_display_name: 'article',
+            count: 10,
+            metric: { name: 'sum_cited_by_count', value: 100 },
+          },
+        ],
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'type',
+        rank_by: { field: 'cited_by_count', stat: 'sum' },
+        order: '' as never,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockAnalyze).toHaveBeenCalledWith(
+        expect.objectContaining({
+          order: undefined,
+          rankBy: { field: 'cited_by_count', stat: 'sum' },
+        }),
+        expect.anything(),
+      );
+      expect(textOf(result)).toContain('ranked by sum_cited_by_count');
+    });
+
+    it('does not fail works_only_input on authors when corpus is ""', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 5, groups_count: 1, next_cursor: null },
+        groups: [{ key: 'Q49', key_display_name: 'North America', count: 5 }],
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'authors',
+        group_by: 'last_known_institutions.continent',
+        corpus: '' as never,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockAnalyze).toHaveBeenCalledWith(
+        expect.objectContaining({ entityType: 'authors', corpus: undefined }),
+        expect.anything(),
+      );
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it.each([
+      ['entity_type', { entity_type: '', group_by: 'type' }],
+      [
+        'rank_by.stat',
+        { entity_type: 'works', group_by: 'type', rank_by: { field: 'cited_by_count', stat: '' } },
+      ],
+    ] as const)('still rejects "" on required enum %s', async (_label, args) => {
+      const result = await runToolContract(analyzeTrendsTool, args as never);
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining('Invalid option'),
+          data: { reason: 'invalid_arguments' },
+        },
+      });
+    });
+
+    it('rejects whitespace-only order: "   " with Invalid option', async () => {
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'type',
+        order: '   ' as never,
+      });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringContaining('Invalid option'),
+          data: { reason: 'invalid_arguments' },
+        },
+      });
     });
   });
 });

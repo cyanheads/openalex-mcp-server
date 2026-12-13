@@ -132,6 +132,7 @@ describe('OpenAlex environment configuration', () => {
         clampPerPage: true,
         filterRecordRepair: true,
         selectStringInput: true,
+        blankOptionalEnum: true,
       });
     },
   );
@@ -160,6 +161,7 @@ describe('OpenAlex environment configuration', () => {
       clampPerPage: true,
       filterRecordRepair: true,
       selectStringInput: true,
+      blankOptionalEnum: true,
     });
   });
 
@@ -202,6 +204,7 @@ describe('OpenAlex environment configuration', () => {
   it.each([
     ['OPENALEX_FILTER_RECORD_REPAIR', 'filterRecordRepair'],
     ['OPENALEX_SELECT_STRING_INPUT', 'selectStringInput'],
+    ['OPENALEX_BLANK_OPTIONAL_ENUM', 'blankOptionalEnum'],
   ] as const)('parses %s strictly, on by default', async (name, key) => {
     for (const [value, expected] of [
       ['', true],

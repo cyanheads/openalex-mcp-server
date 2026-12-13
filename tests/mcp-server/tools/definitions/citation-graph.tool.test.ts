@@ -2381,7 +2381,9 @@ describe('getCitationGraphTool', () => {
 
     it('describes the view inputs, the cursor rule, and the count notice', () => {
       const { corpus, include_pulled, include_parts, cursor } = getCitationGraphTool.input.shape;
-      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      expect(
+        z.toJSONSchema(getCitationGraphTool.input, { io: 'input' }).properties?.corpus,
+      ).toMatchObject({ enum: ['core', 'expansion', 'all'] });
       for (const field of [corpus, include_pulled, include_parts]) {
         expect(field.description).toMatch(/default view/);
         expect(field.description).toMatch(/cursor/);
@@ -3099,6 +3101,134 @@ describe('getCitationGraphTool', () => {
         expect(text).toContain(
           '- [0] id: https://openalex.org/W4255861714, display_name: Notice W4255861714, link_type: retraction',
         );
+      });
+    });
+
+    /**
+     * Dotted `select` under a retired field on the graph page surfaces OpenAlex's retirement
+     * guidance on both surfaces after the seed lookup succeeds. (gh #160)
+     */
+    describe('dotted select retired-field head probe (gh #160)', () => {
+      const VOLUME_ID_400 = {
+        error: 'Invalid query parameters error.',
+        message: `volume.id is not a valid select field. Valid fields for select are: ${'id, doi, title, display_name, '.repeat(30)}created_date.`,
+      };
+      const VOLUME_RETIRED_400 = {
+        error: 'Invalid query parameters error.',
+        message:
+          "volume was retired on 14 November 2026: a work's book is now one of its parent_works. Use select=parent_works (each entry has the same id and display_name, plus link_type).",
+      };
+
+      afterEach(() => {
+        vi.unstubAllGlobals();
+      });
+
+      it('surfaces volume retirement guidance for select: ["volume.id"] on both surfaces', async () => {
+        const urls: URL[] = [];
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((input: unknown) => {
+            const url = new URL(String(input));
+            urls.push(url);
+            if (url.pathname === '/works/W2741809807') {
+              return Promise.resolve(
+                new Response(
+                  JSON.stringify({ id: 'https://openalex.org/W2741809807', display_name: 'Seed' }),
+                  { status: 200 },
+                ),
+              );
+            }
+            if (url.pathname === '/works' && url.searchParams.get('select') === 'volume,_probe') {
+              return Promise.resolve(
+                new Response(JSON.stringify(VOLUME_RETIRED_400), { status: 400 }),
+              );
+            }
+            return Promise.resolve(new Response(JSON.stringify(VOLUME_ID_400), { status: 400 }));
+          }),
+        );
+        const actual = await vi.importActual<
+          typeof import('@/services/openalex/openalex-service.js')
+        >('@/services/openalex/openalex-service.js');
+        actual.initOpenAlexService();
+        const service = actual.getOpenAlexService();
+        mockSearch.mockImplementation((...args: unknown[]) =>
+          service.search(...(args as [SearchParams, Context])),
+        );
+
+        const result = await runToolContract(getCitationGraphTool, {
+          seed_id: 'W2741809807',
+          direction: 'citations',
+          select: ['volume.id'],
+          per_page: 1,
+        });
+
+        expect(result.isError).toBe(true);
+        // 3 requests: seed lookup + graph page 400 + unbilled head probe
+        expect(urls).toHaveLength(3);
+        expect(urls[2]?.pathname).toBe('/works');
+        expect(urls[2]?.searchParams.get('select')).toBe('volume,_probe');
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: VOLUME_RETIRED_400.message,
+            data: {
+              reason: 'upstream_invalid_params_other',
+              upstreamError: VOLUME_RETIRED_400.error,
+              upstreamMessage: VOLUME_RETIRED_400.message,
+            },
+          },
+        });
+        expect(textOf(result)).toContain('parent_works');
+        expect(textOf(result)).toContain('upstream_invalid_params_other');
+        expect(textOf(result)).not.toContain('Did you mean:');
+      });
+    });
+
+    describe('blank optional enums (gh #162)', () => {
+      it('reads corpus: "" as unset, matching an omitted corpus with no notice', async () => {
+        const seedRes: SearchResult = {
+          meta: { count: 1, per_page: 1, next_cursor: null },
+          results: [{ id: 'https://openalex.org/W2741809807', display_name: 'Seed Work' }],
+        };
+        const graphRes: SearchResult = {
+          meta: { count: 1, per_page: 25, next_cursor: null },
+          results: [{ id: 'https://openalex.org/W1', display_name: 'Citing Work' }],
+        };
+        mockSearch.mockResolvedValueOnce(seedRes).mockResolvedValueOnce(graphRes);
+        const omitted = await runToolContract(getCitationGraphTool, {
+          seed_id: 'W2741809807',
+          direction: 'citations',
+        });
+        const omittedGraphParams = (mockSearch.mock.calls as unknown[][])[1]?.[0];
+
+        mockSearch.mockClear();
+        mockSearch.mockResolvedValueOnce(seedRes).mockResolvedValueOnce(graphRes);
+        const blank = await runToolContract(getCitationGraphTool, {
+          seed_id: 'W2741809807',
+          direction: 'citations',
+          corpus: '' as never,
+        });
+
+        expect(blank.isError).toBeFalsy();
+        expect((mockSearch.mock.calls as unknown[][])[1]?.[0]).toEqual(omittedGraphParams);
+        expect(blank.structuredContent).toEqual(omitted.structuredContent);
+        expect(textOf(blank)).toBe(textOf(omitted));
+        expect((blank.structuredContent as { notice?: string }).notice).toBeUndefined();
+      });
+
+      it('still rejects "" on required direction', async () => {
+        const result = await runToolContract(getCitationGraphTool, {
+          seed_id: 'W2741809807',
+          direction: '' as never,
+        });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: expect.stringContaining('Invalid option'),
+            data: { reason: 'invalid_arguments' },
+          },
+        });
       });
     });
   });

@@ -8,6 +8,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { mergedIdsOutputSchema, renderMergedIds } from '@/mcp-server/tools/merged-ids.js';
+import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { clampPageSize, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
 import { joinNotices } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
@@ -315,12 +316,9 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       .describe(
         'Filter record object, using the same value syntax as openalex_search_entities; native string input is unavailable here. Narrows the population before aggregation. On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, geo.city, raw_affiliation_strings) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. For full-text within filters, use abstract.search, title.search, or default.search — there is no bare \'search\' filter key. Example: group works by year filtered to a specific topic.',
       ),
-    corpus: z
-      .enum(CORPUS_VALUES)
-      .optional()
-      .describe(
-        'Which works corpus to aggregate. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" counts only expansion works; "all" counts core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works only: another entity_type fails as works_only_input. A key-order `cursor` does not carry it: send the same value on every page.',
-      ),
+    corpus: optionalEnum(CORPUS_VALUES).describe(
+      'Which works corpus to aggregate. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" counts only expansion works; "all" counts core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works only: another entity_type fails as works_only_input. A key-order `cursor` does not carry it: send the same value on every page.',
+    ),
     include_pulled: z
       .boolean()
       .optional()
@@ -342,14 +340,11 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     per_page: pageSizeSchema(200)
       .default(200)
       .describe(
-        'Maximum groups per page, at every level: a multi-field group_by returns up to per_page top-level groups and up to per_page under each, so two fields can return per_page² groups and three per_page³ — size it to the cross-tab you need, since a large three-field page can time out upstream. Default 200 (the upstream cap); positive integers above 200 clamp to 200 with a notice unless OPENALEX_CLAMP_PER_PAGE=false restores rejection. A real top-N knob in count order without a cursor (the default) and under rank_by, which serves no further page either — reduce to return only the highest-ranked groups.',
+        'Maximum groups per page, at every level: a multi-field group_by returns up to per_page top-level groups and up to per_page under each, so two fields can return per_page² groups and three per_page³ — size it to the cross-tab you need, since a large three-field page can time out upstream. Default 200 (the upstream cap); positive integers above 200 clamp to 200 with a notice unless OPENALEX_CLAMP_PER_PAGE=false restores rejection. A real top-N knob in count order without a cursor (the default) and under rank_by, which serves no further page either — reduce to return only the highest-ranked groups. Fixed-bucket fields (continent fields, works version and best_open_version, and booleans) ignore per_page and return all buckets on one page, which notice discloses.',
       ),
-    order: z
-      .enum(['count', 'key'])
-      .optional()
-      .describe(
-        `Sort order for groups. Without a cursor, omit or pass "count" (default) to return the top-N groups by count descending — no further pages. Pass "key" to enumerate distinct values in key-ascending order with cursor pagination. With several group_by fields, either order applies at every level, and "key" orders every level by key on one page with no cursor and no continuation. Boolean fields keep count order even with "key" and do not support cursor pagination. A supplied cursor selects key order even if order is omitted or "count". Omit order with rank_by, which orders groups by its statistic; the two together fail before any request. ${KEY_ORDER_GUIDANCE}`,
-      ),
+    order: optionalEnum(['count', 'key']).describe(
+      `Sort order for groups. Without a cursor, omit or pass "count" (default) to return the top-N groups by count descending — no further pages. Pass "key" to enumerate distinct values in key-ascending order with cursor pagination. With several group_by fields, either order applies at every level, and "key" orders every level by key on one page with no cursor and no continuation. Boolean fields keep count order even with "key" and do not support cursor pagination. A supplied cursor selects key order even if order is omitted or "count". Omit order with rank_by, which orders groups by its statistic; the two together fail before any request. ${KEY_ORDER_GUIDANCE}`,
+    ),
     rank_by: z
       .object({
         field: z
@@ -383,7 +378,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
           .number()
           .nullable()
           .describe(
-            'Number of top-level groups on this page (max 200), as OpenAlex counts them; the nested groups of a multi-field group_by are not counted.',
+            'Number of top-level groups returned on this page (equals groups.length); the nested groups of a multi-field group_by are not counted.',
           ),
         next_cursor: z
           .string()
@@ -431,7 +426,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (count order, with the count-order truncation signal), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
+        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (count order, with the count-order truncation signal), when OpenAlex ignored per_page and returned all groups on a fixed-bucket field (naming both counts, with none omitted), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
       ),
     budget: z
       .object({
@@ -465,7 +460,12 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
 
   async handler(parsedInput, ctx) {
     const { filters: normalized, ...rest } = parsedInput;
-    const input = { ...rest, filters: normalized?.value };
+    const input = {
+      ...rest,
+      order: unwrapOptionalEnum(rest.order, 'openalex_analyze_trends', 'order', ctx),
+      corpus: unwrapOptionalEnum(rest.corpus, 'openalex_analyze_trends', 'corpus', ctx),
+      filters: normalized?.value,
+    };
     // A ranking orders the groups itself and comes back as one page, so neither an order nor a
     // cursor has anything left to select.
     if (input.rank_by && input.order !== undefined) {
@@ -592,6 +592,12 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
         order satisfies never;
     }
 
+    if (result.groups.length > pageSize.applied) {
+      notices.push(
+        `OpenAlex ignored per_page (${pageSize.applied}) for this group_by and returned all ${result.groups.length} groups, with none omitted.`,
+      );
+    }
+
     // OpenAlex aggregates authorships.countries from the first-100 window its list records carry,
     // so the counts undercount large collaborations with nothing upstream saying so; every other
     // authorships.* group_by counts all authorships. An empty page is included: a work whose first
@@ -610,7 +616,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     return {
       meta: {
         count: result.meta.count,
-        groups_count: result.meta.groups_count,
+        groups_count: result.groups.length,
         next_cursor: result.meta.next_cursor,
         ...(result.meta.merged_ids && { merged_ids: result.meta.merged_ids }),
       },

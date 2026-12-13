@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { idMerge, mergedIdNotice } from '@/mcp-server/tools/merged-ids.js';
+import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { codeSpan, joinNotices } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
@@ -329,12 +330,9 @@ export const resolveNameTool = tool('openalex_resolve_name', {
   ],
   inputAliases: { name: 'query', filter: 'filters', entity: 'entity_type' },
   input: z.object({
-    entity_type: z
-      .enum(AUTOCOMPLETE_ENTITY_TYPES)
-      .optional()
-      .describe(
-        'Entity type to search. Awards are not among them: OpenAlex has no award autocomplete, so search awards with openalex_search_entities. Omit for cross-entity search (useful when entity type is unknown). With an identifier `query` it narrows only an identifier that can address more than one type: a ROR to institutions, funders, or publishers (omit it to get every one of the three that exists), and a Funder Registry DOI (10.13039/…) to works instead of the funder. Every other identifier resolves as the type it belongs to, whatever this names — except under keywords, where a bare OpenAlex ID shape ("P53") is searched as a keyword name, since keyword IDs are slugs.',
-      ),
+    entity_type: optionalEnum(AUTOCOMPLETE_ENTITY_TYPES).describe(
+      'Entity type to search. Awards are not among them: OpenAlex has no award autocomplete, so search awards with openalex_search_entities. Omit for cross-entity search (useful when entity type is unknown). With an identifier `query` it narrows only an identifier that can address more than one type: a ROR to institutions, funders, or publishers (omit it to get every one of the three that exists), and a Funder Registry DOI (10.13039/…) to works instead of the funder. Every other identifier resolves as the type it belongs to, whatever this names — except under keywords, where a bare OpenAlex ID shape ("P53") is searched as a keyword name, since keyword IDs are slugs.',
+    ),
     query: z
       .string()
       .min(1)
@@ -432,7 +430,13 @@ export const resolveNameTool = tool('openalex_resolve_name', {
 
   async handler(parsedInput, ctx) {
     const { filters: normalized, ...rest } = parsedInput;
-    const input = { ...rest, filters: normalized?.value };
+    const entity_type = unwrapOptionalEnum(
+      rest.entity_type,
+      'openalex_resolve_name',
+      'entity_type',
+      ctx,
+    );
+    const input = { ...rest, entity_type, filters: normalized?.value };
     const filterRepairs = discloseFilterRepairs(normalized, 'openalex_resolve_name', ctx);
     /** `notice` is last-wins, so each path sets it once, the filters normalization first. */
     const setNotice = (notice?: string) => {

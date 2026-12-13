@@ -10,6 +10,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { idMerge, mergedIdNotice, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
+import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { clampCount, countSchema, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
 import {
   buildRecordPage,
@@ -466,23 +467,17 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .describe(
         'Text search query. Supports boolean operators (AND, OR, NOT), quoted phrases ("exact match"), wildcards (machin*), fuzzy matching (machin~1), and proximity ("climate change"~5). On works, wildcards need search_mode "exact" — the default stemmed keyword search refuses `*` and `?`. A `*` needs at least three characters before it (micro*, not A*) in every mode and on every entity type. Omit for filter-only queries — an empty string is rejected, since a blank search is a mistake rather than a request for the whole catalog.',
       ),
-    search_mode: z
-      .enum(['keyword', 'exact', 'semantic'])
-      .default('keyword')
-      .describe(
-        `Search strategy. "keyword": stemmed full-text (default). "exact": no stemming, matches individual words (use quoted phrases for multi-word exact match), and the mode that takes wildcards on works; on every other entity type OpenAlex runs it as the keyword search. "semantic": AI embedding similarity over a query-dependent candidate set whose size \`meta.count\` reports, at ~1 req/sec, up to ${SEMANTIC_PER_PAGE_CAP} per page, and paginated with \`page\` rather than \`cursor\`.`,
-      ),
+    search_mode: optionalEnum(['keyword', 'exact', 'semantic'], 'keyword').describe(
+      `Search strategy. "keyword": stemmed full-text (default). "exact": no stemming, matches individual words (use quoted phrases for multi-word exact match), and the mode that takes wildcards on works; on every other entity type OpenAlex runs it as the keyword search. "semantic": AI embedding similarity over a query-dependent candidate set whose size \`meta.count\` reports, at ~1 req/sec, up to ${SEMANTIC_PER_PAGE_CAP} per page, and paginated with \`page\` rather than \`cursor\`.`,
+    ),
     filters: filtersInput({ nativeString: true })
       .optional()
       .describe(
         'Filter criteria as field:value pairs. AND across fields (multiple keys). OR within field: pipe-separate ("us|gb"). NOT: prefix "!" ("!us"). Range: "2020-2024". Comparison: ">100", "<50". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. AND within same field: "+"-separate ("us+gb"); inside a `.search` value, a DOI, a date (a timestamp\'s "+00:00" offset), a URL field such as landing_page_url, an exactly matched name (display_name, awards.funder_display_name — "C++", "Erasmus+"), a biblio field (issue "1+2"), or awards.funder_award_id, "+" is a literal character. A value cannot mix "|" with an AND operator — a "+", or a space between values on an ID, code, or `language` key (a space inside a language name is part of the name, and a country field never reads a space as AND) — OpenAlex splits it on "|" first and drops every alternative that ANDs more than one value, so such a value is rejected; put the AND in a second key instead ("institutions.country_code": "US" beside "authorships.institutions.country_code": "DE|FR" on works). On a field matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, biblio fields), a space is part of the value: "New York", "!New York", and "New York|Boston" match as written, but quotes around one "|" alternative make that alternative match nothing. A comma is part of such a value too ("University of California, Berkeley" on raw_affiliation_strings): a value holding one is sent as one quoted phrase, its "+" a literal character. A value sent as a quoted phrase cannot contain a double quote of its own. A multi-word value there cannot be ANDed with another ("New York+Boston" matches nothing); to require two funders or institutions, AND their IDs (awards.funder_id, authorships.institutions.id). Country fields (keys ending in country_code, country_codes, or countries) take ISO 3166-1 alpha-2 codes ("DE"): an alpha-3 code ("DEU"), numeric code ("276"), or English name ("Germany", "South Korea") is converted, "UK" becomes "GB", and a value that cannot be a country code is rejected. A space there is part of a name, never a separator: "South Korea|Japan" ORs two countries, and "DE US" is rejected. `language` takes ISO 639-1 codes ("en"): an ISO 639-2 code ("eng") or English name ("English") is converted. Two keys that resolve to the same upstream field (an alias and its canonical name, e.g. `year` and `publication_year`) are both applied and AND\'d, so they narrow rather than override each other. On works, a `.search` filter that has a `.search.exact` form (abstract, default, display_name, fulltext, title, title_abstract_keywords, title_and_abstract) refuses `*` and `?`: put the wildcard in the `.search.exact` key (title.search.exact). keyword.search, raw_affiliation_strings.search, and raw_author_name.search take wildcards as written. A `*` needs three characters before it in any `.search` value. Use OpenAlex IDs (not names) for entity filters — resolve names first. Common keys: `openalex` (filter by entity ID, e.g. {"openalex": "W123|W456"}), `cites` (works citing a given work), `publication_year` (range "2020-2024"), `authorships.author.id`, `type`, `is_oa`. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected.',
       ),
-    corpus: z
-      .enum(CORPUS_VALUES)
-      .optional()
-      .describe(
-        'Which works corpus a works list draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" lists only expansion works; "all" lists core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it, since a single work answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
-      ),
+    corpus: optionalEnum(CORPUS_VALUES).describe(
+      'Which works corpus a works list draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" lists only expansion works; "all" lists core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it, since a single work answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
+    ),
     include_pulled: z
       .boolean()
       .optional()
@@ -658,7 +653,15 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
 
   async handler(parsedInput, ctx) {
     const { filters: normalized, ...rest } = parsedInput;
-    const input = { ...rest, filters: normalized?.value };
+    const search_mode = unwrapOptionalEnum(
+      rest.search_mode,
+      'openalex_search_entities',
+      'search_mode',
+      ctx,
+      'keyword',
+    );
+    const corpus = unwrapOptionalEnum(rest.corpus, 'openalex_search_entities', 'corpus', ctx);
+    const input = { ...rest, search_mode, corpus, filters: normalized?.value };
     if (normalized?.fromNativeString) {
       ctx.log.info('Converted native filter string', { tool: 'openalex_search_entities' });
       filterStringConversions.add(1, { [ATTR_MCP_TOOL_NAME]: 'openalex_search_entities' });

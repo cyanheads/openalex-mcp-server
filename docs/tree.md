@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 04:19:03
+Generated on: 2026-12-13 17:52:45
 
 ```text
 openalex-mcp-server/
@@ -169,6 +169,7 @@ openalex-mcp-server/
 │   │       ├── escape-markdown.ts
 │   │       ├── filters-input.ts
 │   │       ├── merged-ids.ts
+│   │       ├── optional-enum.ts
 │   │       ├── page-size.ts
 │   │       ├── record-page.ts
 │   │       ├── render-budget.ts
@@ -212,6 +213,7 @@ openalex-mcp-server/
 │   │       ├── escape-markdown.test.ts
 │   │       ├── filters-input.test.ts
 │   │       ├── merged-ids.test.ts
+│   │       ├── optional-enum.test.ts
 │   │       ├── record-page.test.ts
 │   │       ├── render-budget.test.ts
 │   │       ├── render-entity-record.test.ts
@@ -252,6 +254,7 @@ openalex-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

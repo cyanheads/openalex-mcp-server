@@ -50,6 +50,13 @@
           "default": "true"
         },
         {
+          "name": "OPENALEX_BLANK_OPTIONAL_ENUM",
+          "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "OPENALEX_API_KEY",
           "description": "OpenAlex account API key, sent as api_key= - optional (free from https://openalex.org/settings/api). Without it, anonymous rate limits apply.",
           "format": "string",
@@ -111,6 +118,13 @@
         {
           "name": "OPENALEX_SELECT_STRING_INPUT",
           "description": "Accept a comma-separated select string on search_entities and get_citation_graph, with a notice. Set false to require an array.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "OPENALEX_BLANK_OPTIONAL_ENUM",
+          "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
           "format": "string",
           "isRequired": false,
           "default": "true"

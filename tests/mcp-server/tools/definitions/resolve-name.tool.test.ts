@@ -19,13 +19,15 @@ const mockAutocomplete = vi.fn<() => Promise<AutocompleteResult>>();
 const mockResolveIdentifier = vi.fn<() => Promise<AutocompleteResult>>();
 
 /** A keyless server, for the cases that run the real service against a routed `fetch`. */
+const mockConfig = vi.hoisted(() => ({
+  apiKey: '',
+  baseUrl: 'https://api.openalex.org',
+  mailto: '',
+  filterRecordRepair: true,
+  blankOptionalEnum: true,
+}));
 vi.mock('@/config/server-config.js', () => ({
-  getServerConfig: () => ({
-    apiKey: '',
-    baseUrl: 'https://api.openalex.org',
-    mailto: '',
-    filterRecordRepair: true,
-  }),
+  getServerConfig: () => ({ ...mockConfig }),
 }));
 
 const jsonResponse = (body: unknown, status = 200) =>
@@ -854,25 +856,49 @@ describe('resolveNameTool', () => {
       expect(contentText(result)).toContain(record.id);
     });
 
-    it.each(['p53', 'w2741809807'])(
-      'keeps the bare lowercase token %s a name query (gh #99)',
-      async (query) => {
-        const { requests } = await routeToRealService((url) =>
-          url.pathname === '/autocomplete'
-            ? jsonResponse({ results: sampleResults.results })
-            : undefined,
-        );
+    it('routes a bare lowercase work ID to by-ID lookup (gh #159)', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/works/w2741809807'
+          ? jsonResponse({
+              id: 'https://openalex.org/W2741809807',
+              display_name: 'The state of OA',
+            })
+          : undefined,
+      );
 
-        const result = await runToolContract(resolveNameTool, { query });
+      const result = await runToolContract(resolveNameTool, { query: 'w2741809807' });
 
-        expect(result.isError).toBeFalsy();
-        expect(requests()).toEqual([`/autocomplete?q=${query}`]);
-        expect((result.structuredContent as AutocompleteResult).results).toEqual(
-          sampleResults.results,
-        );
-        expect(contentText(result)).toContain('**Harvard University** (institution)');
-      },
-    );
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/works/w2741809807']);
+      expect((result.structuredContent as AutocompleteResult).results).toMatchObject([
+        {
+          id: 'https://openalex.org/W2741809807',
+          display_name: 'The state of OA',
+          entity_type: 'work',
+        },
+      ]);
+    });
+
+    it('falls back to autocomplete when bare lowercase p53 misses as a publisher ID (gh #159)', async () => {
+      const { requests } = await routeToRealService((url) => {
+        if (url.pathname === '/publishers/p53') {
+          return jsonResponse({ error: 'Not Found', message: 'Publisher P53 not found' }, 404);
+        }
+        if (url.pathname === '/autocomplete') {
+          return jsonResponse({ results: sampleResults.results });
+        }
+        return;
+      });
+
+      const result = await runToolContract(resolveNameTool, { query: 'p53' });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/publishers/p53', '/autocomplete?q=p53']);
+      expect((result.structuredContent as AutocompleteResult).results).toEqual(
+        sampleResults.results,
+      );
+      expect(contentText(result)).toContain('**Harvard University** (institution)');
+    });
 
     it('documents the OpenAlex URL forms query accepts (gh #99)', () => {
       const description = resolveNameTool.input.shape.query.description ?? '';
@@ -2579,6 +2605,304 @@ describe('resolveNameTool', () => {
         `No work in OpenAlex for arXiv ID "2608.25542" by its DOI, and the landing-page lookup that finds a work without that DOI ${ending}`,
       );
       expect(contentText(result)).toContain(ending);
+    });
+  });
+
+  /**
+   * Lowercase bare OpenAlex IDs route to by-ID lookup across all 8 routable prefixes, preserving
+   * merged-ID notices, zero-request award short-circuit (`G…`), `keywords` bypass, and 404 name
+   * fallback. (gh #159)
+   */
+  describe('lowercase bare OpenAlex IDs (gh #159)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('resolves lowercase merged work ID w4298487478 in 1 request with merged-ID notice on both surfaces', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/works/w4298487478'
+          ? jsonResponse({
+              id: 'https://openalex.org/W83951533',
+              display_name: 'Survived Work Title',
+              publication_year: 2015,
+            })
+          : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, { query: 'w4298487478' });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/works/w4298487478']);
+      const structured = result.structuredContent as AutocompleteResult & { notice?: string };
+      expect(structured.results).toMatchObject([
+        {
+          id: 'https://openalex.org/W83951533',
+          display_name: 'Survived Work Title',
+          entity_type: 'work',
+        },
+      ]);
+      expect(structured.notice).toBe(
+        'W4298487478 was merged into W83951533; the record below is W83951533.',
+      );
+      expect(contentText(result)).toContain('**Survived Work Title** (work)');
+      expect(contentText(result)).toContain(
+        'W4298487478 was merged into W83951533; the record below is W83951533.',
+      );
+    });
+
+    it.each([
+      [
+        'a5023888391',
+        '/authors/a5023888391',
+        'https://openalex.org/A5023888391',
+        'Jason R Priem',
+        'author',
+      ],
+      ['s137773608', '/sources/s137773608', 'https://openalex.org/S137773608', 'Nature', 'source'],
+      [
+        'i241749',
+        '/institutions/i241749',
+        'https://openalex.org/I241749',
+        'University of Cambridge',
+        'institution',
+      ],
+      [
+        't10159',
+        '/topics/t10159',
+        'https://openalex.org/T10159',
+        'Ionosphere and magnetosphere dynamics',
+        'topic',
+      ],
+      [
+        'p4310320990',
+        '/publishers/p4310320990',
+        'https://openalex.org/P4310320990',
+        'Elsevier BV',
+        'publisher',
+      ],
+      [
+        'f4320306076',
+        '/funders/f4320306076',
+        'https://openalex.org/F4320306076',
+        'National Science Foundation',
+        'funder',
+      ],
+    ])('resolves lowercase bare %s in 1 request via %s', async (query, path, id, name, entity) => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === path ? jsonResponse({ id, display_name: name }) : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, { query });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual([path]);
+      const structured = result.structuredContent as AutocompleteResult & { notice?: string };
+      expect(structured.results).toMatchObject([{ id, display_name: name, entity_type: entity }]);
+      expect(structured.notice).toBeUndefined();
+      expect(contentText(result)).toContain(`**${name}** (${entity})`);
+      expect(contentText(result)).toContain(id);
+    });
+
+    it('returns zero-request canonical G… award notice for lowercase g417894356 when entity_type omitted', async () => {
+      const { requests } = await routeToRealService(() => {
+        throw new Error('should not send any upstream request');
+      });
+
+      const result = await runToolContract(resolveNameTool, { query: 'g417894356' });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual([]);
+      const structured = result.structuredContent as AutocompleteResult & { notice?: string };
+      expect(structured.results).toEqual([]);
+      expect(structured.notice).toContain('{"entity_type":"awards","id":"G417894356"}');
+      expect(contentText(result)).toContain('{"entity_type":"awards","id":"G417894356"}');
+    });
+
+    it('runs 1 autocomplete request for lowercase g3 when entity_type is sources', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/autocomplete/sources'
+          ? jsonResponse({
+              results: [
+                {
+                  id: 'https://openalex.org/S109822313',
+                  short_id: 'sources/S109822313',
+                  display_name: 'G3 Genes Genomes Genetics',
+                  hint: 'Genetics Society of America',
+                  cited_by_count: 134121,
+                  works_count: 5009,
+                  entity_type: 'source',
+                  external_id: '2160-1836',
+                },
+              ],
+            })
+          : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, {
+        query: 'g3',
+        entity_type: 'sources',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/autocomplete/sources?q=g3']);
+      expect((result.structuredContent as AutocompleteResult).results[0]?.display_name).toBe(
+        'G3 Genes Genomes Genetics',
+      );
+      expect(contentText(result)).toContain('**G3 Genes Genomes Genetics** (source)');
+    });
+
+    it('runs 1 autocomplete request for p53 under entity_type keywords', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/autocomplete/keywords'
+          ? jsonResponse({
+              results: [
+                {
+                  id: 'https://openalex.org/keywords/p53',
+                  short_id: 'keywords/p53',
+                  display_name: 'p53',
+                  hint: 'A tumor-suppressor protein.',
+                  cited_by_count: 4005807,
+                  works_count: 107453,
+                  entity_type: 'keyword',
+                  external_id: null,
+                },
+              ],
+            })
+          : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, {
+        query: 'p53',
+        entity_type: 'keywords',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/autocomplete/keywords?q=p53']);
+      expect((result.structuredContent as AutocompleteResult).results[0]?.id).toBe(
+        'https://openalex.org/keywords/p53',
+      );
+      expect(contentText(result)).toContain('**p53** (keyword)');
+    });
+
+    it.each([
+      ['p53', '/publishers/p53'],
+      ['a1', '/authors/a1'],
+      ['w1', '/works/w1'],
+      ['w999999999999', '/works/w999999999999'],
+    ])(
+      'falls back to autocomplete on 404 for bare %s (2 requests) with dual-outcome notice',
+      async (query, lookupPath) => {
+        const { requests } = await routeToRealService((url) => {
+          if (url.pathname === lookupPath) {
+            return jsonResponse({ error: 'Not Found', message: 'not found' }, 404);
+          }
+          if (url.pathname === '/autocomplete') {
+            return jsonResponse({ results: [] });
+          }
+          return;
+        });
+
+        const result = await runToolContract(resolveNameTool, { query });
+
+        expect(result.isError).toBeFalsy();
+        expect(requests()).toEqual([lookupPath, `/autocomplete?q=${query}`]);
+        const structured = result.structuredContent as AutocompleteResult & { notice?: string };
+        expect(structured.results).toEqual([]);
+        expect(structured.notice).toContain(`No `);
+        expect(structured.notice).toContain(`"${query}"`);
+        expect(contentText(result)).toContain(structured.notice ?? '');
+      },
+    );
+  });
+
+  describe('blank optional enums (gh #162)', () => {
+    afterEach(() => {
+      mockConfig.blankOptionalEnum = true;
+    });
+
+    it('reads entity_type: "" and alias entity: "" as cross-entity unset with no extra notice', async () => {
+      const response: AutocompleteResult = {
+        results: [
+          {
+            id: 'https://openalex.org/I63966007',
+            external_id: 'https://ror.org/042nb2s44',
+            display_name: 'Massachusetts Institute of Technology',
+            entity_type: 'institution',
+            cited_by_count: 1000,
+            works_count: 100,
+            hint: 'Cambridge, USA',
+          },
+        ],
+      };
+      mockAutocomplete.mockResolvedValue(response);
+
+      const omitted = await runToolContract(resolveNameTool, { query: 'MIT' });
+      const omittedParams = (mockAutocomplete.mock.calls as unknown[][])[0]?.[0];
+
+      for (const args of [
+        { query: 'MIT', entity_type: '' },
+        { query: 'MIT', entity: '' },
+      ]) {
+        mockAutocomplete.mockClear();
+        const blank = await runToolContract(resolveNameTool, args as never);
+        expect(blank.isError).toBeFalsy();
+        expect((mockAutocomplete.mock.calls as unknown[][])[0]?.[0]).toEqual(omittedParams);
+        expect(blank.structuredContent).toEqual(omitted.structuredContent);
+        expect(contentText(blank)).toBe(contentText(omitted));
+        expect((blank.structuredContent as { notice?: string }).notice).toBeUndefined();
+      }
+    });
+
+    it('answers an award ID with entity_type: "" via the zero-request award notice', async () => {
+      mockAutocomplete.mockClear();
+      mockResolveIdentifier.mockClear();
+      const result = await runToolContract(resolveNameTool, {
+        query: 'g417894356',
+        entity_type: '' as never,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockAutocomplete).not.toHaveBeenCalled();
+      expect(mockResolveIdentifier).not.toHaveBeenCalled();
+      const structured = result.structuredContent as AutocompleteResult & { notice?: string };
+      expect(structured.results).toEqual([]);
+      expect(structured.notice).toContain('OpenAlex award ID');
+      expect(contentText(result)).toContain('OpenAlex award ID');
+    });
+
+    it('still fails filters_without_entity_type when entity_type is "" and filters are supplied', async () => {
+      const result = await runToolContract(resolveNameTool, {
+        query: 'MIT',
+        entity_type: '' as never,
+        filters: { country_code: 'US' },
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'filters_without_entity_type' },
+        },
+      });
+      expect(contentText(result)).toContain('filters_without_entity_type');
+    });
+
+    it('rejects entity_type: "" and entity: "" when OPENALEX_BLANK_OPTIONAL_ENUM=false', async () => {
+      mockConfig.blankOptionalEnum = false;
+      for (const args of [
+        { query: 'MIT', entity_type: '' },
+        { query: 'MIT', entity: '' },
+      ]) {
+        const result = await runToolContract(resolveNameTool, args as never);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: expect.stringContaining('Invalid option'),
+            data: { reason: 'invalid_arguments' },
+          },
+        });
+      }
     });
   });
 });

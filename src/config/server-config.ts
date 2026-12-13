@@ -45,6 +45,12 @@ const ServerConfigSchema = z.object({
     .describe(
       'Accept a comma-separated select string on openalex_search_entities and openalex_get_citation_graph, with a notice; false requires an array',
     ),
+  blankOptionalEnum: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Read an empty string ("") sent by form clients for an optional enum input as unset; false rejects it as an invalid option',
+    ),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
@@ -60,6 +66,7 @@ export function getServerConfig(): ServerConfig {
     clampPerPage: 'OPENALEX_CLAMP_PER_PAGE',
     filterRecordRepair: 'OPENALEX_FILTER_RECORD_REPAIR',
     selectStringInput: 'OPENALEX_SELECT_STRING_INPUT',
+    blankOptionalEnum: 'OPENALEX_BLANK_OPTIONAL_ENUM',
   });
   return _config;
 }

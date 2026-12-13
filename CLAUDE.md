@@ -2,9 +2,9 @@
 
 **Server:** openalex-mcp-server
 **Version:** 0.11.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -47,6 +47,7 @@ No hand-written resources — entity lookups need `select` for payload control, 
 | `OPENALEX_CLAMP_PER_PAGE` | No | Default: `true`; clamp positive integer `per_page` (100 search/citation, 50 semantic, 200 analysis), `slice.limit` (5,000), and `sample` (10,000) to their caps, with a notice, log, and `openalex.count_input.clamps` counter. `false` rejects each over its cap. Strict boolean parsing. |
 | `OPENALEX_FILTER_RECORD_REPAIR` | No | Default: `true`; accept boolean and number values, nested objects, and quoted keys in the `filters` record of every filter-taking tool, normalized to string values under dotted keys and disclosed in `notice`; `false` requires string values. Strict boolean parsing. |
 | `OPENALEX_SELECT_STRING_INPUT` | No | Default: `true`; accept a comma-separated `select` string on `openalex_search_entities` and `openalex_get_citation_graph`, disclosed in `notice`; `false` requires an array. Strict boolean parsing. |
+| `OPENALEX_BLANK_OPTIONAL_ENUM` | No | Default: `true`; read exact `""` sent by form clients for optional enum tool inputs (`order`, `corpus`, `search_mode`, `entity_type`) as unset, logged and counted in `openalex.optional_enum.blanks` with no response `notice`; `false` rejects `""` as an invalid option. Strict boolean parsing. |
 
 **Session mode:** `createApp({ sessionMode: 'stateless' })` in `src/index.ts` — no tool gates on `ctx.requestInput`, so every call completes in one round trip. An explicit `MCP_SESSION_MODE` still overrides it; `.env.example` and the `Dockerfile` set the same value. No service holds a watcher, socket, or ref'd timer, so there is no `teardown` hook.
 
@@ -245,6 +246,7 @@ src/
       page-size.ts                      # Count-input validation (per_page, sample, slice.limit) and disclosed clamping
       filters-input.ts                  # The shared filters input: canonical record schema, native strings on search, record normalization and its notice
       select-input.ts                   # The select input seam: field arrays or comma-joined strings, and the split/widening notices
+      optional-enum.ts                  # Optional enum inputs: exact "" read as unset behind OPENALEX_BLANK_OPTIONAL_ENUM, canonical JSON Schema projection, log and counter
       works-view-input.ts               # The works view inputs (corpus, include_pulled, include_parts): their echo renderings and the service's WorksView
       merged-ids.ts                     # meta.merged_ids output schema and rendering, and the merged-ID comparison for singleton lookups
     tools/definitions/

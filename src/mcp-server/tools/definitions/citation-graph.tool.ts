@@ -9,6 +9,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { idMerge, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
+import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { clampPageSize, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
 import {
   buildRecordPage,
@@ -417,12 +418,9 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       .describe(
         'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
       ),
-    corpus: z
-      .enum(CORPUS_VALUES)
-      .optional()
-      .describe(
-        'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count` or `referenced_works_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
-      ),
+    corpus: optionalEnum(CORPUS_VALUES).describe(
+      'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count` or `referenced_works_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
+    ),
     include_pulled: z
       .boolean()
       .optional()
@@ -550,7 +548,8 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
 
   async handler(parsedInput, ctx) {
     const { filters: normalized, ...rest } = parsedInput;
-    const input = { ...rest, filters: normalized?.value };
+    const corpus = unwrapOptionalEnum(rest.corpus, 'openalex_get_citation_graph', 'corpus', ctx);
+    const input = { ...rest, corpus, filters: normalized?.value };
     const filterRepairs = discloseFilterRepairs(normalized, 'openalex_get_citation_graph', ctx);
     /**
      * Reject a `filters` key that `direction` owns — merging it would silently overwrite one.

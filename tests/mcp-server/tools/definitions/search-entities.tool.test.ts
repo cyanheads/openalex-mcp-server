@@ -43,13 +43,19 @@ const mockConfig = vi.hoisted(() => ({
   filterStringInput: true,
   clampPerPage: true,
   filterRecordRepair: true,
+  blankOptionalEnum: true,
 }));
 const conversionMetrics = vi.hoisted(() => ({ add: vi.fn() }));
 const clampMetrics = vi.hoisted(() => ({ add: vi.fn() }));
+const blankEnumMetrics = vi.hoisted(() => ({ add: vi.fn() }));
 vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
   createCounter: (name: string) =>
-    name === 'openalex.count_input.clamps' ? clampMetrics : conversionMetrics,
+    name === 'openalex.count_input.clamps'
+      ? clampMetrics
+      : name === 'openalex.optional_enum.blanks'
+        ? blankEnumMetrics
+        : conversionMetrics,
 }));
 
 /**
@@ -269,6 +275,7 @@ describe('searchEntitiesTool', () => {
     mockConfig.filterStringInput = true;
     mockConfig.clampPerPage = true;
     mockConfig.filterRecordRepair = true;
+    mockConfig.blankOptionalEnum = true;
   });
 
   const sampleResult: SearchResult = {
@@ -5656,7 +5663,9 @@ describe('searchEntitiesTool', () => {
 
     it('describes the default view, the cursor rule, and the id rule', () => {
       const { corpus, include_pulled, include_parts, cursor, id } = searchEntitiesTool.input.shape;
-      expect(corpus.unwrap().options).toEqual(['core', 'expansion', 'all']);
+      expect(
+        z.toJSONSchema(searchEntitiesTool.input, { io: 'input' }).properties?.corpus,
+      ).toMatchObject({ enum: ['core', 'expansion', 'all'] });
       for (const field of [corpus, include_pulled, include_parts]) {
         expect(field.description).toMatch(/default view/);
         expect(field.description).toMatch(/cursor/);
@@ -5954,6 +5963,213 @@ describe('searchEntitiesTool', () => {
       expect(entry?.when).toContain('data.candidates');
       expect(entry?.when).toContain('data.fallbackFailedReason');
       expect(entry?.thrownBy).toBe('service');
+    });
+  });
+
+  /**
+   * Dotted `select` under a retired field surfaces OpenAlex's retirement notice across lookup,
+   * list, comma-joined select strings, and `slice.field`. (gh #160)
+   */
+  describe('dotted select retired-field head probe (gh #160)', () => {
+    const VOLUME_ID_400 = {
+      error: 'Invalid query parameters error.',
+      message: `volume.id is not a valid select field. Valid fields for select are: ${'id, doi, title, display_name, '.repeat(30)}created_date.`,
+    };
+    const VOLUME_RETIRED_400 = {
+      error: 'Invalid query parameters error.',
+      message:
+        "volume was retired on 14 November 2026: a work's book is now one of its parent_works. Use select=parent_works (each entry has the same id and display_name, plus link_type).",
+    };
+
+    beforeEach(() => {
+      Object.assign(mockConfig, { selectStringInput: true });
+    });
+
+    afterEach(() => {
+      Object.assign(mockConfig, { selectStringInput: undefined });
+      vi.unstubAllGlobals();
+    });
+
+    async function wireRealService(answer: (url: URL) => Response) {
+      const urls: URL[] = [];
+      const fetchMock = vi.fn((input: unknown) => {
+        const url = new URL(String(input));
+        urls.push(url);
+        return Promise.resolve(answer(url));
+      });
+      vi.stubGlobal('fetch', fetchMock);
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...args: unknown[]) =>
+        service.search(...(args as [SearchParams, Context])),
+      );
+      return { urls };
+    }
+
+    it.each([
+      ['lookup array select', { entity_type: 'works', id: 'W2741809807', select: ['volume.id'] }],
+      [
+        'lookup comma-joined select',
+        { entity_type: 'works', id: 'W2741809807', select: 'doi,volume.id' },
+      ],
+      ['list select', { entity_type: 'works', query: 'attention', select: ['volume.id'] }],
+      ['slice.field', { entity_type: 'works', id: 'W2741809807', slice: { field: 'volume.id' } }],
+    ] as const)(
+      'surfaces volume retirement guidance for %s on both surfaces',
+      async (_label, args) => {
+        const { urls } = await wireRealService((url) =>
+          url.searchParams.get('select') === 'volume,_probe'
+            ? new Response(JSON.stringify(VOLUME_RETIRED_400), { status: 400 })
+            : new Response(JSON.stringify(VOLUME_ID_400), { status: 400 }),
+        );
+
+        const result = await runToolContract(searchEntitiesTool, args as never);
+
+        expect(result.isError).toBe(true);
+        expect(urls).toHaveLength(2);
+        expect(urls[1]?.searchParams.get('select')).toBe('volume,_probe');
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: VOLUME_RETIRED_400.message,
+            data: {
+              reason: 'upstream_invalid_params_other',
+              upstreamError: VOLUME_RETIRED_400.error,
+              upstreamMessage: VOLUME_RETIRED_400.message,
+            },
+          },
+        });
+        expect(textOf(result)).toContain('parent_works');
+        expect(textOf(result)).toContain('upstream_invalid_params_other');
+        expect(textOf(result)).not.toContain('Did you mean:');
+      },
+    );
+
+    it('keeps upstream_invalid_params for non-retired dotted foo.bar and reports no widening', async () => {
+      const { reportSelect } = await import('@/services/openalex/openalex-service.js');
+      expect(reportSelect('works', ['volume.id', 'foo.bar'])).toEqual({
+        splits: [],
+        widenings: [],
+      });
+
+      const FOO_BAR_400 = {
+        error: 'Invalid query parameters error.',
+        message: `foo.bar is not a valid select field. Valid fields for select are: ${'id, doi, title, '.repeat(35)}created_date.`,
+      };
+      const FOO_400 = {
+        error: 'Invalid query parameters error.',
+        message: 'foo is not a valid select field. Valid fields for select are: id, doi, title.',
+      };
+      await wireRealService((url) =>
+        url.searchParams.get('select') === 'foo,_probe'
+          ? new Response(JSON.stringify(FOO_400), { status: 400 })
+          : new Response(JSON.stringify(FOO_BAR_400), { status: 400 }),
+      );
+
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        id: 'W2741809807',
+        select: ['foo.bar'],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.InvalidParams,
+          message: expect.stringMatching(/^foo\.bar is not a valid select field\./),
+          data: { reason: 'upstream_invalid_params' },
+        },
+      });
+      expect(textOf(result)).toContain('foo.bar is not a valid select field.');
+      expect(textOf(result)).toContain('upstream_invalid_params');
+    });
+  });
+
+  describe('blank optional enums (gh #162)', () => {
+    it('reads search_mode: "" and corpus: "" as unset/default, matching omitted inputs with no notice', async () => {
+      mockSearch.mockResolvedValue(sampleResult);
+
+      const omitted = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        query: 'crispr',
+      });
+      const omittedParams = (mockSearch.mock.calls as unknown[][])[0]?.[0];
+
+      mockSearch.mockClear();
+      blankEnumMetrics.add.mockClear();
+      const blank = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        query: 'crispr',
+        search_mode: '' as never,
+        corpus: '' as never,
+      });
+
+      expect(blank.isError).toBeFalsy();
+      expect((mockSearch.mock.calls as unknown[][])[0]?.[0]).toEqual(omittedParams);
+      expect(blank.structuredContent).toEqual(omitted.structuredContent);
+      expect(textOf(blank)).toBe(textOf(omitted));
+      expect((blank.structuredContent as { notice?: string }).notice).toBeUndefined();
+      expect(blankEnumMetrics.add).toHaveBeenCalledTimes(2);
+      expect(blankEnumMetrics.add).toHaveBeenCalledWith(1, {
+        'mcp.tool.name': 'openalex_search_entities',
+        'openalex.optional_enum.field': 'search_mode',
+      });
+      expect(blankEnumMetrics.add).toHaveBeenCalledWith(1, {
+        'mcp.tool.name': 'openalex_search_entities',
+        'openalex.optional_enum.field': 'corpus',
+      });
+    });
+
+    it('does not fail works_only_input on authors when corpus is ""', async () => {
+      mockSearch.mockResolvedValue(sampleResult);
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'authors',
+        query: 'Einstein',
+        corpus: '' as never,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledWith(
+        expect.objectContaining({ entityType: 'authors', corpus: undefined }),
+        expect.anything(),
+      );
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+    });
+
+    it('emits no id-precedence ignored-params notice for id + corpus: "" + search_mode: ""', async () => {
+      mockSearch.mockResolvedValue({
+        meta: { count: 1, per_page: 1, next_cursor: null },
+        results: [{ id: 'https://openalex.org/W2741809807', display_name: 'Work' }],
+      });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        id: 'W2741809807',
+        corpus: '' as never,
+        search_mode: '' as never,
+      });
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as { notice?: string }).notice).toBeUndefined();
+      expect(textOf(result)).not.toContain('takes precedence');
+    });
+
+    it('rejects search_mode: "" and corpus: "" when OPENALEX_BLANK_OPTIONAL_ENUM=false', async () => {
+      mockConfig.blankOptionalEnum = false;
+      for (const args of [
+        { entity_type: 'works', search_mode: '' },
+        { entity_type: 'works', corpus: '' },
+      ]) {
+        const result = await runToolContract(searchEntitiesTool, args as never);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.InvalidParams,
+            message: expect.stringContaining('Invalid option'),
+            data: { reason: 'invalid_arguments' },
+          },
+        });
+      }
     });
   });
 });
