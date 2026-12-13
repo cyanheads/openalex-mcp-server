@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.4](changelog/0.11.x/0.11.4.md) — 2026-12-13
+
+Route lowercase bare OpenAlex IDs in resolve_name, surface retirement guidance on dotted selects, reconcile and disclose fixed-bucket group_by counts, and read blank optional enums as unset behind OPENALEX_BLANK_OPTIONAL_ENUM.
+
 ## [0.11.3](changelog/0.11.x/0.11.3.md) — 2026-12-05
 
 Nests up to three group_by fields in openalex_analyze_trends and ranks groups by a sum, mean, min, or max; adds corpus, include_pulled, and include_parts to works queries; reports merged-away IDs; and carries retraction and pull status in default works records. Adds opt-in usage reports.
