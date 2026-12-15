@@ -37,8 +37,25 @@ function invalidFieldBody(context: string, fields: readonly string[]): string {
 /** Lists each entity type's stubbed 400 reports, before the generator drops refused filters. */
 const UPSTREAM_LISTS: Record<string, { filter: string[]; select: string[] }> = {
   works: {
-    filter: ['is_pulled', 'type_crossref', 'volume.id', 'semantic.search', 'topics_count'],
-    select: ['id', 'parent_works', 'volume'],
+    filter: [
+      'apc_list.provenance',
+      'apc_paid.provenance',
+      'concepts_count',
+      'datasets',
+      'fulltext_origin',
+      'has_embeddings',
+      'institution_assertions.country_code',
+      'institution_assertions.id',
+      'institution_assertions.lineage',
+      'institution_assertions.ror',
+      'institution_assertions.type',
+      'is_pulled',
+      'type_crossref',
+      'volume.id',
+      'semantic.search',
+      'topics_count',
+    ],
+    select: ['id', 'datasets', 'parent_works', 'volume'],
   },
   authors: { filter: ['is_claimed', 'scopus'], select: ['id'] },
   sources: { filter: ['is_in_jstage', 'is_in_jstage_since_year', 'issn'], select: ['id'] },
@@ -104,7 +121,7 @@ describe('fetchCatalog', () => {
     expect(catalog.works).toEqual({
       filter: ['is_pulled'],
       // select lists are never pruned: `volume` leaves only when upstream stops listing it
-      select: ['id', 'parent_works', 'volume'],
+      select: ['id', 'datasets', 'parent_works', 'volume'],
     });
     expect(catalog.authors.filter).toEqual(['is_claimed']);
     expect(catalog.sources.filter).toEqual(['issn']);

@@ -50,6 +50,11 @@ const NON_GROUPABLE_DATE_FIELDS: ReadonlySet<string> = new Set([
  * Seven names OpenAlex still lists but refuses as filters left the catalog with it (works
  * `type_crossref` and `volume.id`, authors `scopus`, sources `is_in_jstage`, institutions'
  * concept keys), each refused as a group_by target too, so none needs an entry here.
+ *
+ * The 2026-12-15 regeneration added five filter fields, each grouped once: works `isbn` and
+ * `ids.isbn` answered HTTP 400 ("Cannot group by isbn."), and works `has_ai_disclosure`, sources
+ * `ids.nlm`, and awards `has_proposal` grouped. Eleven works names OpenAlex still lists but refuses
+ * as filters left the catalog with it, so none needs an entry here.
  */
 const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
   works: new Set([
@@ -87,6 +92,9 @@ const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
     'ids.arxiv',
     'lineage',
     'reviewed_by_count',
+    // the 2026-12-15 regeneration
+    'ids.isbn',
+    'isbn',
   ]),
   authors: new Set([
     'concept.id',
@@ -141,7 +149,6 @@ const GROUP_BY_UPSTREAM_FAILURES: Partial<Record<EntityType, ReadonlySet<string>
   works: new Set([
     'best_oa_location.raw_type',
     'cites',
-    'has_embeddings',
     'locations.raw_type',
     'primary_location.raw_type',
   ]),

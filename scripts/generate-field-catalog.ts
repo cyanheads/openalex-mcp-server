@@ -51,14 +51,38 @@ export type Catalog = Record<EntityType, Record<CatalogContext, string[]>>;
  * Names OpenAlex lists among an entity type's valid filter fields but answers with an HTTP 400
  * as a filter, so cataloguing them would advertise keys no call can use. Works
  * `semantic.search` "is not a filter. For semantic search use the search.semantic parameter";
- * every other entry "can't be used as a filter": works `topics_count`, `type_crossref` (works no
- * longer carry Crossref's type label), and `volume.id` (volume was retired on 14 November 2026
- * in favor of `parent_works.id`), authors `scopus` (authors carry no Scopus IDs), sources
- * `is_in_jstage` and `is_in_jstage_since_year` (OpenAlex doesn't record which sources are in
- * J-STAGE), and institutions' three concept keys (institutions no longer carry concepts).
+ * every other entry "can't be used as a filter": works `topics_count` and `concepts_count` (works
+ * store neither count), `type_crossref` (works no longer carry Crossref's type label), `volume.id`
+ * (volume was retired on 14 November 2026 in favor of `parent_works.id`), and the keys whose field
+ * is empty on every work — `apc_list.provenance`, `apc_paid.provenance`, `datasets`,
+ * `fulltext_origin`, `has_embeddings`, and the five `institution_assertions` keys; authors `scopus`
+ * (authors carry no Scopus IDs), sources `is_in_jstage` and `is_in_jstage_since_year` (OpenAlex
+ * doesn't record which sources are in J-STAGE), and institutions' three concept keys (institutions
+ * no longer carry concepts).
+ *
+ * `--check` cannot find the next one: OpenAlex keeps these names in its valid-field list, and only
+ * a request that filters by the key is refused. Every filter key on all nine entity types was last
+ * tried on 2026-12-15, except the created and updated date keys, which answer HTTP 403 without a
+ * paid plan.
  */
 const UNUSABLE_FILTER_FIELDS: Partial<Record<EntityType, ReadonlySet<string>>> = {
-  works: new Set(['semantic.search', 'topics_count', 'type_crossref', 'volume.id']),
+  works: new Set([
+    'apc_list.provenance',
+    'apc_paid.provenance',
+    'concepts_count',
+    'datasets',
+    'fulltext_origin',
+    'has_embeddings',
+    'institution_assertions.country_code',
+    'institution_assertions.id',
+    'institution_assertions.lineage',
+    'institution_assertions.ror',
+    'institution_assertions.type',
+    'semantic.search',
+    'topics_count',
+    'type_crossref',
+    'volume.id',
+  ]),
   authors: new Set(['scopus']),
   sources: new Set(['is_in_jstage', 'is_in_jstage_since_year']),
   institutions: new Set(['concept.id', 'concepts.id', 'x_concepts.id']),

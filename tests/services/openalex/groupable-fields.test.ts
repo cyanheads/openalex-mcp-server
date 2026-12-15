@@ -17,6 +17,9 @@ describe('isGroupableField', () => {
     ['authors', 'last_known_institutions.country_code'],
     ['institutions', 'geo.city'],
     ['awards', 'funder.id'],
+    ['works', 'has_ai_disclosure'],
+    ['sources', 'ids.nlm'],
+    ['awards', 'has_proposal'],
   ] as const)('keeps %s %s', (entityType, field) => {
     expect(isGroupableField(entityType, field)).toBe(true);
   });
@@ -34,6 +37,8 @@ describe('isGroupableField', () => {
     ['a lineage OpenAlex stores on part-of works only', 'works', 'lineage'],
     ['an external ID added 2026-12-05', 'works', 'ids.arxiv'],
     ['a count added 2026-12-05', 'works', 'reviewed_by_count'],
+    ['an ISBN', 'works', 'isbn'],
+    ['an ISBN under its ids path', 'works', 'ids.isbn'],
     ['an awards field upstream 500s on', 'awards', 'funder.ror'],
   ] as const)('drops %s (%s %s)', (_label, entityType, field) => {
     expect(isGroupableField(entityType, field)).toBe(false);

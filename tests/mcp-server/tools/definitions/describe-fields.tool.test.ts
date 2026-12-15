@@ -251,7 +251,6 @@ describe('describeFieldsTool', () => {
         // HTTP 500 on every probe
         'best_oa_location.raw_type',
         'cites',
-        'has_embeddings',
         'locations.raw_type',
         'primary_location.raw_type',
       ],
@@ -298,7 +297,6 @@ describe('describeFieldsTool', () => {
         'cited_by_count',
         'authors_count',
         'referenced_works_count',
-        'concepts_count',
         'locations_count',
         'apc_list.value',
         'cited_by_percentile_year.min',
@@ -341,18 +339,20 @@ describe('describeFieldsTool', () => {
      * grouped live once (`CATALOG_2026_11_10_GROUPED`). The 2026-12-05 regeneration added the
      * fields in `CATALOG_2026_12_05_GROUPED` and dropped the filter keys OpenAlex refuses, six of
      * which the view listed: works `type_crossref` and `volume.id`, authors `scopus`, and
-     * institutions' three concept keys. (gh #152)
+     * institutions' three concept keys. (gh #152) The 2026-12-15 regeneration added one groupable
+     * field each to works, sources, and awards, and dropped the ten works fields the view listed
+     * that OpenAlex refuses as filters. (gh #163)
      */
     const GROUP_BY_TOTALS: Record<string, number> = {
-      works: 176,
+      works: 167,
       authors: 38,
-      sources: 36,
+      sources: 37,
       institutions: 31,
       topics: 9,
       keywords: 6,
       publishers: 19,
       funders: 20,
-      awards: 52,
+      awards: 53,
     };
 
     /** Fields the 2026-11-10 regeneration added; each answered `group_by` with HTTP 200. */
@@ -466,6 +466,62 @@ describe('describeFieldsTool', () => {
     });
 
     /**
+     * The 2026-12-15 regeneration, each filter field grouped live once: `isbn` and `ids.isbn`
+     * answered HTTP 400 ("Cannot group by isbn."), the other three HTTP 200. (gh #163)
+     */
+    it.each([
+      [
+        'works',
+        {
+          filter: ['has_ai_disclosure', 'isbn', 'ids.isbn'],
+          group_by: ['has_ai_disclosure'],
+          select: ['has_ai_disclosure', 'ai_disclosure'],
+        },
+        ['isbn', 'ids.isbn'],
+      ],
+      ['sources', { filter: ['ids.nlm'], group_by: ['ids.nlm'], select: [] }, []],
+      [
+        'awards',
+        { filter: ['has_proposal'], group_by: ['has_proposal'], select: ['proposals'] },
+        [],
+      ],
+    ] as const)(
+      'lists the fields the 2026-12-15 regeneration added to %s, on both surfaces (gh #163)',
+      async (entityType, listed, ungroupable) => {
+        for (const context of ['filter', 'group_by', 'select'] as const) {
+          const result = await runToolContract(describeFieldsTool, {
+            entity_type: entityType,
+            context,
+          });
+          expect(result.isError).toBeFalsy();
+          const { fields } = result.structuredContent as { fields: string[] };
+          const lines = result.content.flatMap((b) =>
+            b.type === 'text' ? b.text.split('\n') : [],
+          );
+          for (const field of listed[context]) {
+            expect(fields, `${field} missing from ${entityType} ${context}`).toContain(field);
+            expect(lines).toContain(`- ${field}`);
+          }
+          if (context !== 'group_by') continue;
+          for (const field of ungroupable) {
+            expect(fields, `${field} is refused but offered`).not.toContain(field);
+            expect(lines).not.toContain(`- ${field}`);
+          }
+        }
+      },
+    );
+
+    it('keeps the select fields whose filter keys OpenAlex refuses (gh #163)', async () => {
+      const result = await describeFieldsTool.handler(
+        describeFieldsTool.input.parse({ entity_type: 'works', context: 'select' }),
+        createMockContext(),
+      );
+      expect(result.fields).toEqual(
+        expect.arrayContaining(['datasets', 'fulltext_origin', 'institution_assertions']),
+      );
+    });
+
+    /**
      * Names OpenAlex lists among its valid filter fields but answers with an HTTP 400 as a filter
      * ("is not a filter", "can't be used as a filter"); `scripts/generate-field-catalog.ts` leaves
      * them out, so neither view offers them.
@@ -482,6 +538,18 @@ describe('describeFieldsTool', () => {
       ['institutions', 'concept.id'],
       ['institutions', 'concepts.id'],
       ['institutions', 'x_concepts.id'],
+      // the 2026-12-15 sweep (gh #163)
+      ['works', 'apc_list.provenance'],
+      ['works', 'apc_paid.provenance'],
+      ['works', 'concepts_count'],
+      ['works', 'datasets'],
+      ['works', 'fulltext_origin'],
+      ['works', 'has_embeddings'],
+      ['works', 'institution_assertions.country_code'],
+      ['works', 'institution_assertions.id'],
+      ['works', 'institution_assertions.lineage'],
+      ['works', 'institution_assertions.ror'],
+      ['works', 'institution_assertions.type'],
     ])(
       'lists no %s filter or group_by field %s, which OpenAlex refuses as a filter',
       async (entityType, field) => {
@@ -651,7 +719,7 @@ describe('describeFieldsTool', () => {
         .map((b) => ('text' in b ? b.text : ''))
         .join('\n');
 
-      expect(text).toContain('**works** / **group_by** — 176 valid fields');
+      expect(text).toContain('**works** / **group_by** — 167 valid fields');
       expect(text).not.toMatch(/^- fwci$/m);
       expect(text).toMatch(/^- publication_year$/m);
     });
