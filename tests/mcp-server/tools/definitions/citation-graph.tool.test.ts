@@ -1330,7 +1330,7 @@ describe('getCitationGraphTool', () => {
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {
       const RANGE_RECOVERY =
-        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates only an exact value or a closed range a..b.';
+        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates an exact value or a closed range a..b on every numeric field.';
 
       it('sends "<=2022" on publication_year as the hyphen range "-2022"', async () => {
         const { result, sentFilter } = await run({ publication_year: '<=2022' });

@@ -243,7 +243,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'A numeric `filters` value (works_count, cited_by_count, publication_year, and the other count, year, and score fields) holds a range OpenAlex cannot read: a negative bound, a reversed range (high bound first), a "!" before a comparison or an open range on most numeric fields, a bound that is not a plain decimal, or two comparisons ANDed in one value.',
       recovery:
-        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates only an exact value or a closed range a..b.',
+        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates an exact value or a closed range a..b on every numeric field.',
       thrownBy: 'service',
     },
     {

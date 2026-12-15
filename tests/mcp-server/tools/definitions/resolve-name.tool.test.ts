@@ -1987,7 +1987,7 @@ describe('resolveNameTool', () => {
     /** The rewrite table lives in the service suite; these prove autocomplete reaches it. */
     describe('numeric ranges (gh #133)', () => {
       const RANGE_RECOVERY =
-        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates only an exact value or a closed range a..b.';
+        'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates an exact value or a closed range a..b on every numeric field.';
 
       it('sends ">= 50" on cited_by_count as the hyphen range "50-"', async () => {
         const { result, sentFilter } = await run({ cited_by_count: '>= 50' });
