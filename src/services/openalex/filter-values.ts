@@ -508,8 +508,8 @@ function boundProblem(bound: string): string | undefined {
  * operator and bounds trimmed. Any other alternative goes out byte-for-byte, except three native
  * forms OpenAlex cannot answer truthfully, which fail with the rewritten ones it cannot read: a
  * negated comparison or open range (`!>50`, `!2020-`), refused upstream as "must be a number"
- * except on `NEGATABLE_RANGE_KEYS`, where it goes out;
- * and a reversed range (`2024-2020`), answered with no records — or, negated, with every record.
+ * except on `NEGATABLE_RANGE_KEYS`, where it goes out; and a reversed range (`2024-2020`),
+ * answered with no records — or, negated, with every record.
  * A bound is a plain non-negative decimal: `-` is OpenAlex's range separator, so no form carries
  * a negative bound, and the exponent and AND forms (`>=1e3`, `>=2020+<=2022`) have no range form.
  */
@@ -560,7 +560,8 @@ function numericAlternative(key: string, value: string, alternative: string): st
  * identifier URL, each with the identifier it holds: any other spelling gets HTTP 200 and matches
  * nothing. The keys that read every spelling are left out, so their values go out as given:
  * `pmcid` and `ids.pmcid` on works, `ids.doi` on funders, and `funder.doi`, `funder.ror`,
- * `institution_awarded.ror`, and `lead_investigator.orcid` on awards.
+ * `institution_awarded.ror`, and `lead_investigator.orcid` on awards. So is `awards.doi` on works,
+ * which no work holds a value under.
  */
 const IDENTIFIER_FILTER_KEYS: ReadonlyMap<string, IdentifierUrl['scheme']> = new Map([
   ['author.orcid', 'orcid'],
