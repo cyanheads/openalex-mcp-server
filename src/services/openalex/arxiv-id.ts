@@ -4,7 +4,7 @@
  * @module services/openalex/arxiv-id
  */
 
-import { pageId, readIdentifierUrl } from './identifier-url.js';
+import { readIdentifierUrl } from './identifier-url.js';
 import type { ArxivResolution } from './types.js';
 
 /** An arXiv ID as `parseArxivId()` reads it. */
@@ -49,6 +49,9 @@ const ARXIV_DOI = /^10\.48550\/arxiv\./i;
 /** The `doi:` prefix, in any case. */
 const DOI_PREFIX = /^doi:/i;
 
+/** A page path's query string or fragment, which names nothing about the paper. */
+const QUERY_OR_FRAGMENT = /[?#]/;
+
 /**
  * Read `value` as an arXiv ID — bare (`1706.03762`, `hep-th/9901001`), `arXiv:`-prefixed, an
  * arxiv.org abstract or PDF URL (`/abs/<id>`, `/pdf/<id>`, optional `.pdf`, a trailing `/`, query
@@ -71,8 +74,11 @@ export function parseArxivId(value: string): ArxivId | undefined {
   const url = ARXIV_URL.exec(trimmed);
   if (!url) return readId(trimmed);
 
-  const page = pageId(trimmed.slice(url[0].length));
-  return readId(/\.pdf$/i.test(page) ? page.slice(0, -'.pdf'.length) : page);
+  const path = trimmed.slice(url[0].length);
+  const end = path.search(QUERY_OR_FRAGMENT);
+  const page = end === -1 ? path : path.slice(0, end);
+  const unslashed = page.endsWith('/') ? page.slice(0, -1) : page;
+  return readId(/\.pdf$/i.test(unslashed) ? unslashed.slice(0, -'.pdf'.length) : unslashed);
 }
 
 function readId(value: string): ArxivId | undefined {

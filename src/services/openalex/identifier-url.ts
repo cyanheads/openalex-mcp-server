@@ -47,9 +47,6 @@ const REGISTRY_PAGE = {
   ror: /^(0[0-9a-hj-km-np-tv-z]{6}\d{2})\/?(?:[?#]|$)/i,
 };
 
-/** The start of a page's query string or fragment, which names nothing about the identifier. */
-const QUERY_OR_FRAGMENT = /[?#]/;
-
 /**
  * Read `value`, already trimmed, as an identifier URL, or return undefined for anything else.
  *
@@ -74,11 +71,4 @@ export function readIdentifierUrl(value: string): IdentifierUrl | undefined {
   if (!article) return;
   const id = `PMC${article}`;
   return { scheme: 'pmcid', id, url: `https://pmc.ncbi.nlm.nih.gov/articles/${id}` };
-}
-
-/** The ID a page path ends in: the path without its query string, fragment, or one trailing `/`. */
-export function pageId(path: string): string {
-  const end = path.search(QUERY_OR_FRAGMENT);
-  const page = end === -1 ? path : path.slice(0, end);
-  return page.endsWith('/') ? page.slice(0, -1) : page;
 }
