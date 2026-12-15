@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 17:52:45
+Generated on: 2026-12-15 06:35:49
 
 ```text
 openalex-mcp-server/
@@ -185,6 +185,7 @@ openalex-mcp-server/
 │   │       ├── filter-values.ts
 │   │       ├── groupable-fields.ts
 │   │       ├── html-entities.json
+│   │       ├── identifier-url.ts
 │   │       ├── iso-codes.json
 │   │       ├── openalex-service.ts
 │   │       ├── provider-text.ts
@@ -226,6 +227,7 @@ openalex-mcp-server/
 │   │       ├── budget.test.ts
 │   │       ├── field-ranker.test.ts
 │   │       ├── groupable-fields.test.ts
+│   │       ├── identifier-url.test.ts
 │   │       ├── openalex-service.test.ts
 │   │       ├── provider-text.test.ts
 │   │       ├── security.test.ts

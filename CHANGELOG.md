@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.5](changelog/0.11.x/0.11.5.md) — 2026-12-14
+
+Reads identifier URLs in any spelling, quotes more multi-word and comma filter values, keeps count order on fixed-bucket group_by fields, classifies HTTP 403 plan gates as upstream_plan_required, and syncs the field catalog. A blank scope on the literature review prompt reads as unset.
+
 ## [0.11.4](changelog/0.11.x/0.11.4.md) — 2026-12-13
 
 Route lowercase bare OpenAlex IDs in resolve_name, surface retirement guidance on dotted selects, reconcile and disclose fixed-bucket group_by counts, and read blank optional enums as unset behind OPENALEX_BLANK_OPTIONAL_ENUM.
