@@ -4,6 +4,7 @@
  */
 
 import { prompt, z } from '@cyanheads/mcp-ts-core';
+import { optionalEnum, unwrapOptionalPromptEnum } from '@/mcp-server/tools/optional-enum.js';
 
 export const literatureReviewPrompt = prompt('openalex_literature_review', {
   description:
@@ -16,15 +17,13 @@ export const literatureReviewPrompt = prompt('openalex_literature_review', {
       .describe(
         'Research topic or question to review (e.g., "CRISPR off-target effects in human cell lines").',
       ),
-    scope: z
-      .enum(['narrow', 'broad'])
-      .optional()
-      .describe(
-        '"narrow": focused on specific question. "broad": survey of the field. Defaults to "narrow" if omitted.',
-      ),
+    scope: optionalEnum(['narrow', 'broad']).describe(
+      '"narrow": focused on specific question. "broad": survey of the field. Defaults to "narrow" if omitted.',
+    ),
   }),
   generate: (args) => {
-    const scope = args.scope ?? 'narrow';
+    const scope =
+      unwrapOptionalPromptEnum(args.scope, 'openalex_literature_review', 'scope') ?? 'narrow';
     return [
       {
         role: 'user',

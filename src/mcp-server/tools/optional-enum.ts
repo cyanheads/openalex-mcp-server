@@ -1,14 +1,20 @@
 /**
- * @fileoverview Shared seam for optional enum tool inputs (`order`, `corpus`, `search_mode`,
- * `entity_type`): accepts exact `""` from form-based MCP clients as unset while
- * OPENALEX_BLANK_OPTIONAL_ENUM allows it, keeping the advertised JSON Schema identical to the
- * canonical `z.enum(...)` in both `io: 'input'` and `io: 'output'` modes, and logging/counting
- * each blank value unwrapped in the handler.
+ * @fileoverview Shared seam for optional enum inputs — tool inputs (`order`, `corpus`,
+ * `search_mode`, `entity_type`) and the `scope` prompt argument: accepts exact `""` from
+ * form-based MCP clients as unset while OPENALEX_BLANK_OPTIONAL_ENUM allows it, keeping the
+ * advertised JSON Schema identical to the canonical `z.enum(...)` in both `io: 'input'` and
+ * `io: 'output'` modes, and logging/counting each blank value where the handler or prompt
+ * unwraps it.
  * @module mcp-server/tools/optional-enum
  */
 
 import { type Context, z } from '@cyanheads/mcp-ts-core';
-import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
+import {
+  ATTR_MCP_TOOL_NAME,
+  createCounter,
+  logger,
+  requestContextService,
+} from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 
 type OptionalEnumTool =
@@ -19,11 +25,33 @@ type OptionalEnumTool =
 
 type OptionalEnumField = 'order' | 'corpus' | 'search_mode' | 'entity_type';
 
+type OptionalEnumPrompt = 'openalex_literature_review';
+
+type OptionalEnumArgument = 'scope';
+
+/** The framework's own key for a prompt name, which `@cyanheads/mcp-ts-core/utils` leaves out. */
+const ATTR_MCP_PROMPT_NAME = 'mcp.prompt.name';
+
 const blankOptionalEnums = createCounter(
   'openalex.optional_enum.blanks',
   'Blank optional enum inputs read as unset',
   '{blank}',
 );
+
+/** Record one blank: an `info` line through `logInfo` and one count, under the same names. */
+function recordBlank(
+  source: { tool: OptionalEnumTool } | { prompt: OptionalEnumPrompt },
+  field: OptionalEnumField | OptionalEnumArgument,
+  logInfo: (message: string, data: Record<string, string>) => void,
+): void {
+  logInfo(`Read blank optional enum ${field} as unset`, { ...source, field });
+  blankOptionalEnums.add(1, {
+    ...('tool' in source
+      ? { [ATTR_MCP_TOOL_NAME]: source.tool }
+      : { [ATTR_MCP_PROMPT_NAME]: source.prompt }),
+    'openalex.optional_enum.field': field,
+  });
+}
 
 /**
  * Schema for an optional enum input that accepts exact `""` as unset while
@@ -91,10 +119,23 @@ export function unwrapOptionalEnum<T extends string>(
   defaultValue?: T,
 ): T | undefined {
   if (value !== '') return value;
-  ctx.log.info(`Read blank optional enum ${field} as unset`, { tool, field });
-  blankOptionalEnums.add(1, {
-    [ATTR_MCP_TOOL_NAME]: tool,
-    'openalex.optional_enum.field': field,
-  });
+  recordBlank({ tool }, field, (message, data) => ctx.log.info(message, data));
   return defaultValue;
+}
+
+/**
+ * Unwrap a parsed optional enum argument in a prompt's `generate()`: exact `""` is recorded as
+ * `unwrapOptionalEnum` records a tool's, naming the prompt, and returns `undefined`. `generate()`
+ * gets no `ctx`, so the line goes to the process `logger` alone, under a `requestId` of its own.
+ */
+export function unwrapOptionalPromptEnum<T extends string>(
+  value: T | '' | undefined,
+  prompt: OptionalEnumPrompt,
+  argument: OptionalEnumArgument,
+): T | undefined {
+  if (value !== '') return value;
+  recordBlank({ prompt }, argument, (message, data) =>
+    logger.info(message, requestContextService.createRequestContext({ additionalContext: data })),
+  );
+  return;
 }

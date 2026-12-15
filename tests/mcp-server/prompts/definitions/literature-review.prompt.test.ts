@@ -7,11 +7,11 @@
 import { describe, expect, it } from 'vitest';
 import { literatureReviewPrompt } from '@/mcp-server/prompts/definitions/literature-review.prompt.js';
 
-/** The generated workflow as one string, for whichever scope the caller asked for. */
-async function generatedText(scope?: 'narrow' | 'broad'): Promise<string> {
+/** The generated workflow as one string, for whichever scope the caller sent. */
+async function generatedText(scope?: string): Promise<string> {
   const args = literatureReviewPrompt.args!.parse({
     topic: 'groundwater recharge',
-    ...(scope ? { scope } : {}),
+    ...(scope === undefined ? {} : { scope }),
   });
   const messages = await literatureReviewPrompt.generate(args);
   return messages
@@ -30,6 +30,31 @@ function step(text: string, heading: string): string {
 
 describe('literatureReviewPrompt', () => {
   const scopes = [undefined, 'narrow', 'broad'] as const;
+
+  /**
+   * A form client submits `""` for an argument left empty. The log record, counter, switch, and
+   * advertised schema are pinned in tests/mcp-server/tools/optional-enum.test.ts. (gh #165)
+   */
+  describe('scope values (gh #165)', () => {
+    it('generates the narrow workflow for scope "", as with scope omitted', async () => {
+      const blank = await generatedText('');
+      expect(blank).toContain('Scope: narrow');
+      expect(blank).toBe(await generatedText());
+    });
+
+    it('generates the broad workflow for scope "broad"', async () => {
+      const broad = await generatedText('broad');
+      expect(broad).toContain('Scope: broad');
+      expect(broad).toContain('Use semantic search for conceptually related work');
+    });
+
+    it.each([' ', '\t', 'bogus'])('rejects scope %j, naming the two values', (scope) => {
+      const parsed = literatureReviewPrompt.args!.safeParse({ topic: 'x', scope });
+      expect(parsed.error?.issues).toMatchObject([
+        { path: ['scope'], message: 'Invalid option: expected one of "narrow"|"broad"' },
+      ]);
+    });
+  });
 
   /**
    * `sort: "cited_by_count"` orders citations ascending upstream, so the landmark step used to

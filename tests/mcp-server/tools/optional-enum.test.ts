@@ -13,7 +13,8 @@ import {
   type MockContextLogger,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { logger } from '@cyanheads/mcp-ts-core/utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTOCOMPLETE_ENTITY_TYPES, CORPUS_VALUES } from '@/services/openalex/types.js';
 
 const mockConfig = vi.hoisted(() => ({
@@ -62,6 +63,9 @@ const { getCitationGraphTool } = await import(
 );
 const { describeFieldsTool } = await import(
   '@/mcp-server/tools/definitions/describe-fields.tool.js'
+);
+const { literatureReviewPrompt } = await import(
+  '@/mcp-server/prompts/definitions/literature-review.prompt.js'
 );
 
 const probeOutput = z.object({
@@ -115,6 +119,10 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockConfig.blankOptionalEnum = true;
   lastLogCalls = [];
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe('optionalEnum seam (gh #162)', () => {
@@ -352,6 +360,70 @@ describe('optionalEnum seam (gh #162)', () => {
       });
     },
   );
+});
+
+/**
+ * `prompts/get` hands `generate()` the parsed arguments and no `ctx`, so a blank prompt argument
+ * is recorded through the process `logger` — the same message and counter a tool input gets,
+ * naming the prompt in place of a tool. (gh #165)
+ */
+describe('optional enum prompt arguments (gh #165)', () => {
+  const promptArgs = literatureReviewPrompt.args!;
+
+  const generate = async (args: Record<string, unknown>) =>
+    literatureReviewPrompt.generate(promptArgs.parse({ topic: 'x', ...args }));
+
+  it('logs and counts one blank scope, naming the prompt and no tool', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => {});
+
+    await generate({ scope: '' });
+
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledWith('Read blank optional enum scope as unset', {
+      requestId: expect.any(String),
+      timestamp: expect.any(String),
+      extra: { prompt: 'openalex_literature_review', field: 'scope' },
+    });
+    expect(blankEnumMetrics.add).toHaveBeenCalledTimes(1);
+    expect(blankEnumMetrics.add).toHaveBeenCalledWith(1, {
+      'mcp.prompt.name': 'openalex_literature_review',
+      'openalex.optional_enum.field': 'scope',
+    });
+  });
+
+  it.each([
+    ['omitted', {}],
+    ['narrow', { scope: 'narrow' }],
+    ['broad', { scope: 'broad' }],
+  ] as const)('neither logs nor counts scope %s', async (_label, args) => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => {});
+
+    await generate(args);
+
+    expect(info).not.toHaveBeenCalled();
+    expect(blankEnumMetrics.add).not.toHaveBeenCalled();
+  });
+
+  it('rejects scope "" when OPENALEX_BLANK_OPTIONAL_ENUM=false', () => {
+    mockConfig.blankOptionalEnum = false;
+    const parsed = promptArgs.safeParse({ topic: 'x', scope: '' });
+    expect(parsed.error?.issues).toMatchObject([
+      { path: ['scope'], message: 'Invalid option: expected one of "narrow"|"broad"' },
+    ]);
+  });
+
+  it('advertises scope as the plain optional enum in both io modes', () => {
+    for (const io of ['input', 'output'] as const) {
+      const { properties, required } = z.toJSONSchema(promptArgs, { io });
+      expect(properties?.scope).toStrictEqual({
+        type: 'string',
+        enum: ['narrow', 'broad'],
+        description:
+          '"narrow": focused on specific question. "broad": survey of the field. Defaults to "narrow" if omitted.',
+      });
+      expect(required).toEqual(['topic']);
+    }
+  });
 });
 
 describe('unwrapOptionalEnum direct behavior', () => {
