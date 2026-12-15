@@ -676,6 +676,25 @@ describe('analyzeTrendsTool', () => {
       expect(notice).not.toContain('Pagination exhausted');
     });
 
+    it('keeps the broadening advice on a first page opened with cursor "*"', async () => {
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 0, groups_count: 0, next_cursor: null },
+        groups: [],
+      });
+
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'publication_year',
+        cursor: '*',
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      for (const surface of [notice, renderedText(result.content)]) {
+        expect(surface).toContain('No groups returned for');
+        expect(surface).not.toContain('Pagination exhausted');
+      }
+    });
+
     // gh #150 counts top-level groups only; gh #161 reconciles it to groups.length on this page.
     it('describes groups_count as the top-level groups on the page', () => {
       expect(analyzeTrendsTool.output.shape.meta.shape.groups_count.description).toBe(
@@ -1039,13 +1058,58 @@ describe('analyzeTrendsTool', () => {
         const text = textOf(result);
         expect(text).toContain(expected);
         expect(text.split('\n')[0]).toBe(
-          `150871 total entities across ${size} groups on this page, in key order (no group has a ${name} value):`,
+          `150871 total entities across ${size} groups on this page, not ranked (no group has a ${name} value):`,
         );
         for (const surface of [noticeOf(result) ?? '', text]) {
           expect(surface).not.toContain(`ranked by ${name}, descending`);
           expect(surface).not.toContain('Showing the top');
           expect(surface).not.toContain('Lowest shown');
         }
+      },
+    );
+
+    it('describes the order of an unranked page, a true/false field included', () => {
+      expect(analyzeTrendsTool.input.shape.rank_by.description).toContain(
+        'such a page comes back in key order (true, then false, on a boolean field)',
+      );
+      expect(analyzeTrendsTool.enrichment?.notice.description).toContain(
+        'the page is in key order, or true then false on a boolean field)',
+      );
+    });
+
+    /**
+     * OpenAlex returns an unranked true/false field as true then false, which is not key order.
+     * (live, 2026-12-14: works `is_oa` by `apc_paid.value_usd` mean and sum)
+     */
+    it.each([
+      [
+        'mean',
+        null,
+        'OpenAlex returned no mean_apc_paid_value_usd value for any group on this page, so the groups are not ranked by it. No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.',
+      ],
+      [
+        'sum',
+        0,
+        'Every group on this page has sum_apc_paid_value_usd = 0, so they tie and are not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total.',
+      ],
+    ] as const)(
+      'claims no order for a true/false field whose groups share one %s',
+      async (stat, value, expected) => {
+        const name = `${stat}_apc_paid_value_usd`;
+        mockAnalyze.mockResolvedValue({
+          meta: { count: 299696802, groups_count: 2, next_cursor: null },
+          groups: [group('true', 117473792, value, name), group('false', 182223010, value, name)],
+        });
+
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          group_by: 'is_oa',
+          rank_by: { field: 'apc_paid.value_usd', stat },
+        });
+
+        expect(noticeOf(result)).toBe(expected);
+        expect(textOf(result)).toContain(expected);
+        expect(textOf(result)).not.toContain('key order');
       },
     );
 
@@ -1059,7 +1123,7 @@ describe('analyzeTrendsTool', () => {
           ],
         }).split('\n')[0],
       ).toBe(
-        '150871 total entities across 2 groups on this page, in key order (every group has sum_summary_stats_h_index 0):',
+        '150871 total entities across 2 groups on this page, not ranked (every group has sum_summary_stats_h_index 0):',
       );
     });
 
@@ -1073,7 +1137,7 @@ describe('analyzeTrendsTool', () => {
         ],
       });
       expect(output.split('\n')[0]).toBe(
-        '2808 total entities across 1 top-level groups on this page, in key order (no group has a mean_apc_paid_value_usd value):',
+        '2808 total entities across 1 top-level groups on this page, not ranked (no group has a mean_apc_paid_value_usd value):',
       );
     });
 
@@ -1457,7 +1521,7 @@ describe('analyzeTrendsTool', () => {
           { key: 'Q46', key_display_name: 'Europe', count: 13397996 },
         ]);
         const notice =
-          'OpenAlex returned no sum_works_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric. Showing the top 3 groups by count. Smallest shown has count = 13397996; any omitted group has count ≤ 13397996. Narrow with `filters`, raise `per_page` (max 200), or enumerate all with `order: "key"`.';
+          'OpenAlex returned no sum_works_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric.';
         expect(structured.notice).toBe(notice);
         const text = textOf(result);
         expect(text).toContain(notice);
@@ -2148,6 +2212,7 @@ describe('analyzeTrendsTool', () => {
       ['authorships.countries', {}],
       ['authorships.countries', { include_unknown: true }],
       ['authorships.countries:include_unknown', {}],
+      ['authorships.countries:known', {}],
     ])(
       'discloses the cap and the full-count field on both surfaces for works grouped by %s %o, from one service call',
       async (groupBy, extra) => {
@@ -2332,13 +2397,220 @@ describe('analyzeTrendsTool', () => {
         expect(result.structuredContent).toMatchObject({
           groups,
           echo: expect.stringContaining('order=count'),
-          notice: expect.stringContaining('top 2 groups by count'),
         });
+        // Both groups a boolean field has are on the page, so none is omitted. (gh #164)
+        expect(result.structuredContent).not.toHaveProperty('notice');
         expect(textOf(result)).toContain('true: 2\nfalse: 1');
         expect(textOf(result)).not.toContain('key-ascending');
         expect(textOf(result)).not.toContain('wrap');
+        expect(textOf(result)).not.toContain('Showing the top');
       },
     );
+
+    /**
+     * OpenAlex returns every bucket of a continent field, works `version`, or works
+     * `best_open_version` on one count-descending page, ignoring `per_page`, `sort`, and any
+     * `cursor`. The service suite tables the fields; these read what the caller is told in each
+     * state such a page comes back in. Fixtures are live responses (2026-12-14). (gh #164)
+     */
+    describe('fixed-bucket and boolean fields (gh #164)', () => {
+      const bucket = (key: string, count: number, label = key) => ({
+        key,
+        key_display_name: label,
+        count,
+      });
+      const VERSIONS = [
+        bucket('publishedVersion', 187442024),
+        bucket('submittedVersion', 72183716),
+        bucket('acceptedVersion', 4866545),
+      ];
+      const VERSIONS_AND_UNKNOWN = [VERSIONS[0], bucket('unknown', 72317188), ...VERSIONS.slice(1)];
+      const CONTINENTS = [
+        bucket('Q48', 23986328, 'Asia'),
+        bucket('Q46', 13609502, 'Europe'),
+        bucket('Q49', 10266493, 'North America'),
+        bucket('Q18', 4426038, 'South America'),
+        bucket('Q15', 2137658, 'Africa'),
+        bucket('Q55643', 805719, 'Oceania'),
+        bucket('Q51', 5, 'Antarctica'),
+      ];
+      const OA = [bucket('false', 182223010), bucket('true', 117473792)];
+      const MAG_ONLY = [
+        bucket('false', 204940671),
+        bucket('true', 72354492),
+        bucket('unknown', 22401639),
+      ];
+      const NOT_APPLIED =
+        '`cursor` was not applied: OpenAlex returns every group of this group_by on one page, in count order, so there is no further page.';
+      const ignoredPerPage = (perPage: number, all: number) =>
+        `OpenAlex ignored per_page (${perPage}) for this group_by and returned all ${all} groups, with none omitted.`;
+
+      /** One call over `groups`: the request sent, and what each surface says. */
+      async function analyze(args: Record<string, unknown>, groups: unknown[], count = 299696802) {
+        reply(groups, count);
+        const result = await runToolContract(analyzeTrendsTool, {
+          entity_type: 'works',
+          ...args,
+        } as never);
+        expect(result.isError).toBeFalsy();
+        const structured = result.structuredContent as AnalyzeResult & {
+          echo: string;
+          notice?: string;
+        };
+        const text = textOf(result);
+        expect(quotedNotice(text).quoted).toBe(structured.notice ?? '');
+        return {
+          sent: new URL(String(fetchMock.mock.lastCall?.[0])).searchParams,
+          keys: structured.groups.map((g) => g.key),
+          echo: structured.echo,
+          notice: structured.notice,
+          text,
+        };
+      }
+
+      it.each([
+        ['authors', 'last_known_institutions.continent', 3, CONTINENTS],
+        ['works', 'version', 2, VERSIONS],
+        ['works', 'version:include_unknown', 2, VERSIONS_AND_UNKNOWN],
+      ] as const)(
+        'keeps %s %s in count order under order "key", with no key-order claim',
+        async (entity_type, group_by, per_page, groups) => {
+          const { sent, keys, echo, notice, text } = await analyze(
+            { entity_type, group_by, per_page, order: 'key' },
+            [...groups],
+          );
+          expect(sent.has('cursor')).toBe(false);
+          expect(keys).toEqual(groups.map((g) => g?.key));
+          expect(echo).toContain('order=count');
+          expect(echo).not.toContain('order=key');
+          expect(notice).toBe(ignoredPerPage(per_page, groups.length));
+          expect(text).not.toMatch(/key-ascending|wrap/);
+        },
+      );
+
+      it.each([
+        ['a cursor alone', {}, NOT_APPLIED],
+        ['a cursor under order "key"', { order: 'key' }, NOT_APPLIED],
+        [
+          'a cursor and a per_page below the bucket count',
+          { per_page: 1 },
+          `${NOT_APPLIED} ${ignoredPerPage(1, 3)}`,
+        ],
+        ['a cursor and a per_page the buckets fill', { per_page: 3 }, NOT_APPLIED],
+      ])('says a cursor was not applied for %s', async (_label, args, expected) => {
+        const { sent, echo, notice, text } = await analyze(
+          { group_by: 'version', cursor: 'abc', ...args },
+          VERSIONS,
+        );
+        expect(sent.has('cursor')).toBe(false);
+        expect(echo).not.toContain('order=key');
+        expect(notice).toBe(expected);
+        expect(text).not.toMatch(/key-ascending|wrap|exhausted/);
+      });
+
+      it('reads no groups beside an unsent cursor as no match, not a finished walk', async () => {
+        const { notice } = await analyze(
+          { group_by: 'institutions.continent', cursor: 'abc' },
+          [],
+          21,
+        );
+        expect(notice).toBe(
+          `No groups returned for entity_type=works | group_by="institutions.continent". Try removing filters or grouping by a different field. ${NOT_APPLIED}`,
+        );
+      });
+
+      it.each([
+        ['works version at per_page 3', { group_by: 'version', per_page: 3 }, VERSIONS],
+        ['works is_oa at per_page 2', { group_by: 'is_oa', per_page: 2 }, OA],
+        [
+          'works mag_only with its unknown group at per_page 3',
+          { group_by: 'mag_only:include_unknown', per_page: 3 },
+          MAG_ONLY,
+        ],
+      ])('claims no omitted group on a page %s fills', async (_label, args, groups) => {
+        const { notice, text } = await analyze(args, groups);
+        expect(notice).toBeUndefined();
+        expect(text).not.toMatch(/Showing the top|omitted/);
+      });
+
+      it('names only the missing statistic on a ranked version page it fills', async () => {
+        const { sent, notice } = await analyze(
+          {
+            group_by: 'version',
+            per_page: 3,
+            rank_by: { field: 'cited_by_count', stat: 'sum' },
+          },
+          VERSIONS,
+        );
+        expect(sent.get('sort')).toBe('cited_by_count.sum:desc');
+        expect(notice).toBe(
+          'OpenAlex returned no sum_cited_by_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric.',
+        );
+      });
+
+      it('claims no lower-ranked group on a ranked is_oa page it fills', async () => {
+        const { notice, text } = await analyze(
+          { group_by: 'is_oa', per_page: 2, rank_by: { field: 'cited_by_count', stat: 'sum' } },
+          [
+            { ...OA[0], sum_cited_by_count: 1991193357.0 },
+            { ...OA[1], sum_cited_by_count: 1361692177.0 },
+          ],
+        );
+        expect(notice).toBeUndefined();
+        expect(text).toContain('ranked by sum_cited_by_count, descending');
+      });
+
+      it('says no group has the statistic, not that one may follow, on a ranked is_oa page of nulls', async () => {
+        const { notice } = await analyze(
+          {
+            group_by: 'is_oa',
+            per_page: 2,
+            rank_by: { field: 'apc_paid.value_usd', stat: 'mean' },
+          },
+          OA.map((g) => ({ ...g, mean_apc_paid_value_usd: null })),
+        );
+        expect(notice).toContain('No group has one:');
+        expect(notice).not.toContain('may follow');
+      });
+
+      it.each([
+        [
+          'type at per_page 3',
+          { group_by: 'type', per_page: 3 },
+          'Showing the top 3 groups by count. Smallest shown has count = 4866545; any omitted group has count ≤ 4866545. Narrow with `filters`, raise `per_page` (max 200), or enumerate all with `order: "key"`.',
+        ],
+        [
+          'type ranked by a statistic no group carries',
+          { group_by: 'type', per_page: 3, rank_by: { field: 'cited_by_count', stat: 'sum' } },
+          'they come back in count order, with no metric. Showing the top 3 groups by count.',
+        ],
+        [
+          'primary_location.version under order "key"',
+          { group_by: 'primary_location.version', per_page: 3, order: 'key' },
+          'Showing 3 groups in key-ascending order.',
+        ],
+      ])('keeps the notice a field that pages gets: %s', async (_label, args, expected) => {
+        const { sent, notice } = await analyze(args, VERSIONS);
+        expect(notice).toContain(expected);
+        expect(sent.get('cursor')).toBe('order' in args ? '*' : null);
+      });
+
+      it('describes the fields that keep count order and drop a cursor', () => {
+        const { order, cursor } = analyzeTrendsTool.input.shape;
+        expect(order.description).toContain(
+          'Fixed-bucket fields (continent fields, works version and best_open_version, and booleans) keep count order even with "key"',
+        );
+        expect(cursor.description).toContain(
+          'A cursor on a continent field or works version or best_open_version is not sent, and `notice` says so',
+        );
+        expect(cursor.description).toContain(
+          'A multi-field group_by takes no cursor, nor does a boolean field; OpenAlex refuses one.',
+        );
+        const notice = analyzeTrendsTool.enrichment?.notice.description ?? '';
+        expect(notice).toContain('when a `cursor` was not applied');
+        expect(notice).not.toContain('with the count-order truncation signal');
+      });
+    });
 
     it.each([
       ['works', 'has_abstract', { 'primary_topic.id': 'T10398' }],

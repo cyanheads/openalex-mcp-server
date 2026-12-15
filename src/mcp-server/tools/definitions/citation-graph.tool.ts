@@ -234,10 +234,10 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'upstream_plan_required',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'A filter is one OpenAlex serves only on a paid plan — created_date, updated_date, or a from_/to_ form of either (HTTP 429 "Plan upgrade required").',
+      when: 'A filter or sort is one OpenAlex serves only on a paid plan — a filter on created_date, updated_date, or a from_/to_ form of either, or a sort by created_date or updated_date (HTTP 403 "Plan upgrade required").',
       retryable: false,
       recovery:
-        'Drop the plan-gated filter and rerun; retrying it unchanged will not succeed. To bound works by date, filter on publication_date, from_publication_date, or to_publication_date, which need no paid plan.',
+        'Drop every filter on created_date, updated_date, or a from_/to_ form of either, and any sort by created_date or updated_date, then rerun; retrying unchanged will not succeed. publication_date needs no paid plan: filter on publication_date, from_publication_date, or to_publication_date to bound a date range, and sort by publication_date to order by date.',
       thrownBy: 'service',
     },
     {
@@ -277,7 +277,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'comma_in_filter_value',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, authorships.institutions.geo.city, authorships.institutions.geo.region, raw_affiliation_strings, biblio fields) are exempt: a comma there is sent quoted, as part of the phrase.',
+      when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, authorships.institutions.geo.city, authorships.institutions.geo.region, raw_affiliation_strings, biblio fields, raw_type fields such as locations.raw_type) are exempt: a comma there is sent quoted, as part of the phrase.',
       recovery:
         'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search.',
       thrownBy: 'service',
@@ -285,7 +285,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'invalid_range_in_filter_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A numeric filter (publication_year, cited_by_count, fwci, and the other count, year, and score fields) holds a range OpenAlex cannot read: a negative bound, a reversed range (high bound first), a "!" before a comparison or an open range, a bound that is not a plain decimal, or two comparisons ANDed in one value. Checked before the seed lookup.',
+      when: 'A numeric filter (publication_year, cited_by_count, fwci, and the other count, year, and score fields) holds a range OpenAlex cannot read: a negative bound, a reversed range (high bound first), a "!" before a comparison or an open range on most numeric fields, a bound that is not a plain decimal, or two comparisons ANDed in one value. Checked before the seed lookup.',
       recovery:
         'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates only an exact value or a closed range a..b.',
       thrownBy: 'service',
@@ -416,7 +416,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     filters: filtersInput({ nativeString: false })
       .optional()
       .describe(
-        'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
+        'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings, locations.raw_type) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
       ),
     corpus: optionalEnum(CORPUS_VALUES).describe(
       'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count` or `referenced_works_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
@@ -437,7 +437,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       .string()
       .optional()
       .describe(
-        'Sort field. Prefix with "-" for descending. Comma-separate for a multi-key sort, applied left to right, with the "-" prefix set per key ("-publication_year,cited_by_count" sorts by year descending, then citations ascending). Common: "cited_by_count", "-publication_date". Default is OpenAlex relevance.',
+        'Sort field. Prefix with "-" for descending. Comma-separate for a multi-key sort, applied left to right, with the "-" prefix set per key ("-publication_year,cited_by_count" sorts by year descending, then citations ascending). Common: "cited_by_count", "-publication_date". Omitted, OpenAlex orders the works by citation percentile (`cited_by_percentile_year.max`), then `cited_by_count`, both descending; with a `*.search` filter, by relevance to it. Pass "-cited_by_count" for a strict most-cited order.',
       ),
     select: selectInput
       .optional()
@@ -495,7 +495,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
           ),
       )
       .describe(
-        'Works on the citation graph in this direction. Text values are plain text — HTML entities decoded, HTML/JATS/MathML markup removed — except identifier and URL fields such as `id`, `doi`, `ids`, and `*_url`, returned exactly as OpenAlex stores them; an abstract arrives reconstructed as `abstract`, and a selected `author_list` as one `{id, display_name, orcid}` entry per author. Possibly capped author arrays are in `windows`.',
+        'Works on the citation graph in this direction. Text values are plain text — HTML entities decoded, HTML/JATS/MathML markup removed — except identifier and URL fields such as `id`, `doi`, `ids`, and `*_url`, returned exactly as OpenAlex stores them; an abstract arrives reconstructed as `abstract` (null when OpenAlex has none), and a selected `author_list` as one `{id, display_name, orcid}` entry per author. Possibly capped author arrays are in `windows`.',
       ),
     windows: windowsOutputSchema,
   }),
@@ -549,7 +549,13 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
   async handler(parsedInput, ctx) {
     const { filters: normalized, ...rest } = parsedInput;
     const corpus = unwrapOptionalEnum(rest.corpus, 'openalex_get_citation_graph', 'corpus', ctx);
-    const input = { ...rest, corpus, filters: normalized?.value };
+    const input = {
+      ...rest,
+      corpus,
+      filters: normalized?.value,
+      // A blank or whitespace-only sort names no key and is never sent, so it is no sort.
+      sort: rest.sort?.trim() ? rest.sort : undefined,
+    };
     const filterRepairs = discloseFilterRepairs(normalized, 'openalex_get_citation_graph', ctx);
     /**
      * Reject a `filters` key that `direction` owns — merging it would silently overwrite one.
@@ -628,13 +634,13 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
 
     const echo = buildCitationEcho(input);
     ctx.enrich({ echo, totalCount: result.meta.count });
-    // An empty page on a `cursor` continuation means the walk already returned every edge it
-    // had, so the verify-the-seed advice would send the caller after a seed that is fine. A
-    // notice is authored Markdown, so the caller text the echo repeats is escaped in it.
+    // An empty page on a `cursor` continuation (`*` opens a walk) means the walk already returned
+    // every edge it had, so the verify-the-seed advice would send the caller after a seed that is
+    // fine. A notice is authored Markdown, so the caller text the echo repeats is escaped in it.
     const emptyNotice =
       result.results.length > 0
         ? undefined
-        : input.cursor === undefined
+        : input.cursor === undefined || input.cursor === '*'
           ? `No edges for ${escapeMarkdown(echo)}. Verify the seed_id with openalex_resolve_name, broaden filters, or try a different direction.`
           : `Pagination exhausted for ${escapeMarkdown(echo)} — the previous page held the last edge, so this one came back empty. Stop paging rather than broadening filters or changing direction.`;
 

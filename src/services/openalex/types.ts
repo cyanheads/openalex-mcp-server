@@ -157,8 +157,8 @@ export interface SearchParams extends WorksView {
   filters?: Record<string, string> | undefined;
   id?: string | undefined;
   /**
-   * 1-based page number, semantic search only. OpenAlex rejects `cursor` on a semantic query
-   * and pages it with `page`/`per_page` instead, so the two are never sent together.
+   * 1-based page number, for semantic search and samples only. OpenAlex pages both with
+   * `page`/`per_page` and continues neither by `cursor`, so the two are never sent together.
    */
   page?: number | undefined;
   perPage?: number | undefined;
@@ -225,9 +225,11 @@ export interface AnalyzeParams extends WorksView {
    * Sort order for groups. Omit (or `"count"`) for count-descending — the top-N groups by
    * count, matching OpenAlex's native default. Pass `"key"` to enumerate all distinct values
    * of one field in key-ascending order with cursor pagination, or to sort every level of a
-   * multi-field group_by by key on one page. Boolean fields keep count order and do not support
-   * cursor pagination. A supplied cursor selects key order when upstream accepts it. OpenAlex
-   * can wrap to earlier groups; stop on a repeated first key or a short/empty page.
+   * multi-field group_by by key on one page. Boolean fields, continent fields, and works
+   * `version` and `best_open_version` keep count order and have no cursor pagination: a cursor
+   * on a boolean field is refused upstream, and one on the others is not sent. On any other
+   * field a supplied cursor selects key order. OpenAlex can wrap to earlier groups; stop on a
+   * repeated first key or a short/empty page.
    */
   order?: 'count' | 'key' | undefined;
   perPage?: number | undefined;

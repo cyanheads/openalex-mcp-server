@@ -501,6 +501,44 @@ describe('Security — identifier normalization never rewrites the caller value'
   ])('does not rewrite the OpenAlex look-alike %s (gh #99)', async (id) => {
     expect(await pathForId(id)).toBe(`/works/${id}`);
   });
+
+  /**
+   * The same two anchors on the DOI, ORCID, ROR, and legacy PubMed hosts: each value goes upstream
+   * as the caller wrote it, never as a `doi:`, `orcid:`, `ror:`, or `pmid:` lookup.
+   */
+  it.each([
+    'https://doi.org.example/10.1038/nature12373',
+    'http://dx.doi.org.evil.test/10.1038/nature12373',
+    'doi.org.evil.test/10.1038/nature12373',
+    'https://notdoi.org/10.1038/nature12373',
+    'https://doi.org@evil.test/10.1038/nature12373',
+    'https://doi.org:8443/10.1038/nature12373',
+    'https://evil.test/doi.org/10.1038/nature12373',
+    'https://evil.test/r/https://doi.org/10.1038/nature12373',
+    'https://orcid.org@example.com/0000-0002-1825-0097',
+    'https://orcid.org.evil.test/0000-0002-1825-0097',
+    'https://notorcid.org/0000-0002-1825-0097',
+    'https://notror.org/021nxhr62',
+    'https://ror.org.evil.test/021nxhr62',
+    'https://dx.ror.org/021nxhr62',
+    'javascript://ror.org/021nxhr62',
+    'https://ncbi.nlm.nih.gov.evil.test/pubmed/21491125',
+    'https://evil.test/ncbi.nlm.nih.gov/pubmed/21491125',
+  ])('does not rewrite the identifier look-alike %s (gh #172)', async (id) => {
+    expect(await pathForId(id)).toBe(`/works/${id}`);
+  });
+
+  it('keeps a relative segment in an identifier URL from leaving the by-ID path (gh #172)', async () => {
+    await expect(pathForId('http://ror.org/../institutions')).rejects.toMatchObject({
+      data: { reason: 'id_dot_segment', id: 'http://ror.org/../institutions' },
+    });
+    expect(globalThis.fetch).not.toHaveBeenCalled();
+    // A query string is cut only after an ID, so this `..` never ends the path: it stays inside one
+    // percent-encoded segment.
+    expect(await pathForId('https://orcid.org/..?x=1')).toBe(
+      '/works/orcid:https://orcid.org/..%3Fx=1',
+    );
+  });
 });
 
 /**
@@ -1289,6 +1327,36 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       1_250,
       'sent',
     ],
+    // Identifier URLs, each `|`/`+`/space segment read and rewritten on its own (gh #172).
+    [
+      'a long digit run in a DOI OR list',
+      (n) => ['doi', `http://doi.org/10.1000/${'1'.repeat(n)}|10.1/a`],
+      5_000,
+      'sent',
+    ],
+    ['OR-joined ROR URLs', (n) => ['ror', build('http://ror.org/021nxhr62|', n)], 1_250, 'sent'],
+    [
+      'AND-joined negated ORCID URLs',
+      (n) => ['orcid', build('!http://orcid.org/0000-0002-1825-0097+', n)],
+      1_250,
+      'sent',
+    ],
+    ['one-character identifier segments', (n) => ['pmid', build('1|', n)], 1_250, 'sent'],
+    ['a "|" run on an identifier key', (n) => ['ror', '|'.repeat(n)], 1_250, 'sent'],
+    ['a negation run before a ROR URL', (n) => ['ror', `${'!'.repeat(n)}ror.org/x`], 1_250, 'sent'],
+    [
+      'a quoted OR list of ROR URLs',
+      (n) => ['ror', `"${build('http://ror.org/021nxhr62|', n)}"`],
+      1_250,
+      'sent',
+    ],
+    [
+      'identifier segments with line breaks',
+      (n) => ['ror', `${build('ror.org/§1+', n)}\ny`],
+      1_250,
+      'sent',
+    ],
+    ['blank and CRLF runs on an identifier key', (n) => ['ror', build('  \r\n', n)], 1_250, 'sent'],
     ['interleaved line breaks', (n) => ['type', `${build('§1 x+', n)}\ny`], 1_250, 'sent'],
     ['blank and CRLF runs', (n) => ['type', build('  \r\n', n)], 1_250, 'sent'],
     ['OR-joined alpha-3 countries', (n) => ['country_code', build('DEU|', n)], 1_250, 'sent'],
@@ -1408,6 +1476,12 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
     [
       'a quoted phrase holding "|" and "+"',
       (n) => ['geo.city', `"${build('a|b+', n)}"`],
+      1_250,
+      'sent',
+    ],
+    [
+      'a quoted "|" value on a key matched by word',
+      (n) => ['lead_investigator.affiliation.name', ` "${build('a b|', n)}" `],
       1_250,
       'sent',
     ],
@@ -1564,16 +1638,23 @@ describe('Filter grammar scanners use linear CPU time', () => {
 });
 
 /**
- * A plan-gated filter's HTTP 429 names the refused clause — `The "<filter>:<value>" filter is
- * part of daily sync…` — and that clause is the caller's own filter key and value, so the read
- * that takes the filter name off it runs on caller-sized text. Timed the same way as the scanners
- * above (`expectLinearCpuTime`); only the digit run passes 80k characters. (gh #114)
+ * A plan-gated refusal names the refused clause — `The "<filter>:<value>" filter is part of daily
+ * sync…`, or `Sorting by "<field>:desc" is…` — and that clause is the caller's own filter or sort,
+ * so the read that takes the field name off it runs on caller-sized text. Timed the same way as
+ * the scanners above (`expectLinearCpuTime`); only the digit run passes 80k characters. (gh #114,
+ * gh #168)
  */
-describe('Security — a plan-gated filter is named in linear time (gh #114)', () => {
+describe('Security — a plan-gated filter or sort is named in linear time (gh #114, gh #168)', () => {
   /** [label, upstream message of a given size, smallest size] — six doublings (64×). */
   const MESSAGE_SHAPES: [string, (size: number) => string, number][] = [
-    ['a digit run that never reaches its colon', (n) => `The "${'1'.repeat(n)}" filter`, 5_000],
+    ['a digit run that never reaches its end', (n) => `The "${'1'.repeat(n)} filter`, 5_000],
+    [
+      'a sort name that never reaches its end',
+      (n) => `Sorting by "${'a-'.repeat(n / 2)} is`,
+      1_250,
+    ],
     ['a long matched name', (n) => `The "${'a'.repeat(n)}:2026-10-01" filter`, 1_250],
+    ['a long matched sort name', (n) => `Sorting by "${'a'.repeat(n)}:desc" is`, 1_250],
     [
       'a long value after the name',
       (n) => `The "from_created_date:${build('2026-10-01|', n)}"`,
@@ -1581,16 +1662,17 @@ describe('Security — a plan-gated filter is named in linear time (gh #114)', (
     ],
     ['dot runs ending in a quote', (n) => `The "${'.'.repeat(n)}"`, 1_250],
     ['repeated openers', (n) => build('The "', n), 1_250],
+    ['repeated sort openers', (n) => build('Sorting by "', n), 1_250],
     ['interleaved line breaks', (n) => `The "${build('§1 x', n)}\ny`, 1_250],
     ['blank and CRLF runs', (n) => `The "${build('  \r\n', n)}"`, 1_250],
   ];
 
   it.each(MESSAGE_SHAPES)(
-    'planGatedFilterMessage: %s',
+    'planGatedMessage: %s',
     { timeout: 60_000 },
     async (_label, make, from) => {
-      const { planGatedFilterMessage } = await import('@/services/openalex/openalex-service.js');
-      expectLinearCpuTime(from, (size) => cpuMsPerCall(planGatedFilterMessage, make(size)));
+      const { planGatedMessage } = await import('@/services/openalex/openalex-service.js');
+      expectLinearCpuTime(from, (size) => cpuMsPerCall(planGatedMessage, make(size)));
     },
   );
 });
@@ -2003,6 +2085,80 @@ describe('Security — provider text reaching both surfaces (gh #76)', () => {
     expect(rendered).toContain('- Listy Source (https://openalex.org/types/article): 1');
     expect(rendered).toContain('[ref]: http://x.test: 1');
     expect(rendered).toContain('> quoted: 1');
+  });
+});
+
+/**
+ * The identifier-URL reader runs on every `id`, `seed_id`, and `resolve_name` query and on each
+ * segment of an identifier filter value — caller-sized text — so each shape is timed with
+ * `expectLinearCpuTime`: one per host alternative whose run never ends, the runs each pattern
+ * could rescan, and the two line-break shapes. Only the digit runs pass 80k characters. Beside each
+ * is whether it reads as an identifier, checked at the smallest size, so a shape cannot fall out
+ * of the path it is named for. (gh #172)
+ */
+describe('Security — identifier URLs are read in linear time (gh #172)', () => {
+  const SHAPES: [string, (size: number) => string, number, 'read' | 'unread'][] = [
+    ['a long DOI digit run', (n) => `http://dx.doi.org/10.1000/${'1'.repeat(n)}`, 5_000, 'read'],
+    [
+      'a PubMed digit run that never ends',
+      (n) => `https://pubmed.ncbi.nlm.nih.gov/${'1'.repeat(n)}x`,
+      5_000,
+      'unread',
+    ],
+    [
+      'a legacy PubMed digit run that never ends',
+      (n) => `https://www.ncbi.nlm.nih.gov/pubmed/${'1'.repeat(n)}x`,
+      5_000,
+      'unread',
+    ],
+    [
+      'a PMC digit run that never ends',
+      (n) => `https://pmc.ncbi.nlm.nih.gov/articles/PMC${'1'.repeat(n)}x`,
+      5_000,
+      'unread',
+    ],
+    [
+      'a legacy PMC digit run that never ends',
+      (n) => `ncbi.nlm.nih.gov/pmc/articles/${'1'.repeat(n)}x`,
+      5_000,
+      'unread',
+    ],
+    ['repeated schemes', (n) => build('https://', n), 1_250, 'unread'],
+    ['repeated www. labels', (n) => build('www.', n), 1_250, 'unread'],
+    ['repeated dx. labels', (n) => build('dx.', n), 1_250, 'unread'],
+    ['repeated DOI hosts', (n) => build('doi.org/', n), 1_250, 'read'],
+    ['repeated DOI hosts with no path', (n) => build('doi.org.', n), 1_250, 'unread'],
+    ['slash runs after a ROR host', (n) => `https://ror.org${'/'.repeat(n)}`, 1_250, 'read'],
+    [
+      'query runs after an ORCID',
+      (n) => `orcid.org/0000-0002-1825-0097/?${build('a=b&', n)}`,
+      1_250,
+      'read',
+    ],
+    [
+      'query and fragment openers after a ROR',
+      (n) => `ror.org/021nxhr62${build('?#/', n)}`,
+      1_250,
+      'read',
+    ],
+    ['a long ROR with no query string', (n) => `ror.org/${'a'.repeat(n)}`, 1_250, 'read'],
+    ['a ROR digit run that never ends', (n) => `ror.org/0${'2'.repeat(n)}`, 5_000, 'read'],
+    ['an ORCID digit run that never ends', (n) => `orcid.org/${'0'.repeat(n)}`, 5_000, 'read'],
+    [
+      'slash runs after a PubMed article',
+      (n) => `https://pubmed.ncbi.nlm.nih.gov/1${'/'.repeat(n)}`,
+      1_250,
+      'unread',
+    ],
+    ['one long line ending in a break', (n) => `ror.org/${build('§1 x', n)}\ny`, 1_250, 'read'],
+    ['blank and CRLF runs', (n) => build('  \r\n', n), 1_250, 'unread'],
+    ['blank and CRLF runs after a host', (n) => `ror.org/${build('  \r\n', n)}`, 1_250, 'read'],
+  ];
+
+  it.each(SHAPES)('readIdentifierUrl: %s', { timeout: 0 }, async (_label, make, from, outcome) => {
+    const { readIdentifierUrl } = await import('@/services/openalex/identifier-url.js');
+    expect(readIdentifierUrl(make(from)) ? 'read' : 'unread').toBe(outcome);
+    expectLinearCpuTime(from, (size) => cpuMsPerCall(readIdentifierUrl, make(size)));
   });
 });
 

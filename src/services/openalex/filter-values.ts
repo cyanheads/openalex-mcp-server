@@ -1,22 +1,26 @@
 /**
  * @fileoverview A filter value in the form OpenAlex reads: country and `language` values
- * converted to the codes OpenAlex stores; a value with spaces or a comma on a key OpenAlex matches
- * as whole text — a name, city, region, raw affiliation string, award number, or `biblio` field —
- * double-quoted, so its spaces and commas stay part of it; and the AND operator — a `+`, or on a
- * key where words mean AND, a space between them — sent as the AND it spells. Values that are
- * text rather than filter syntax keep their `+` literal: free-text search phrases, DOIs, dates,
- * URLs, exactly matched names, `biblio` fields, award numbers, and any value the caller wrapped
- * in quotes. A value that puts an AND operator beside a `|` (OR) fails, since OpenAlex splits on
- * `|` first and drops every alternative that ANDs more than one value. A value sent double-quoted
- * holds no `"` of its own, which would end the quoted phrase early and let the text after it
- * parse as further filter clauses. On a numeric key, a `|` alternative written `>=N`, `<=N`, or
- * `a..b` goes out as the hyphen range OpenAlex reads (`N-`, `-N`, `a-b`), and a range it cannot
- * read — a negative bound, a reversed range, a negated comparison or open range — fails.
+ * converted to the codes OpenAlex stores; an ORCID, ROR, DOI, or PubMed URL in the one spelling
+ * its key matches; a value with spaces or a comma on a key OpenAlex matches as whole text — a
+ * name, city, region, raw affiliation string, raw work type, award number or scheme, award
+ * investigator's country, or `biblio` field — double-quoted, so its spaces and commas stay part of
+ * it, as is a value with a comma on an award investigator's name or institution; and the AND
+ * operator — a `+`, or on a key where words mean AND, a space between them — sent as the AND it
+ * spells. Values that are text rather than filter syntax keep their `+` literal: free-text search
+ * phrases, DOIs, dates, URLs, exactly matched names, `biblio` fields, award numbers, and any value
+ * the caller wrapped in quotes. A value that puts an AND operator beside a `|` (OR) fails, since
+ * OpenAlex splits on `|` first and drops every alternative that ANDs more than one value. A value
+ * sent double-quoted holds no `"` of its own, which would end the quoted phrase early and let the
+ * text after it parse as further filter clauses. On a numeric key, a `|` alternative written
+ * `>=N`, `<=N`, or `a..b` goes out as the hyphen range OpenAlex reads (`N-`, `-N`, `a-b`), and a
+ * range it cannot read — a negative bound, a reversed range, a negated comparison or open range on
+ * a key that takes none — fails. A leading `!` is sent against the text it negates.
  * @module services/openalex/filter-values
  */
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
+import { type IdentifierUrl, readIdentifierUrl } from './identifier-url.js';
 import isoCodes from './iso-codes.json' with { type: 'json' };
 
 /**
@@ -115,8 +119,8 @@ function assertPairedQuotes(key: string, value: string): void {
  * outer pair (a leading `!` aside). OpenAlex ends a quoted phrase at the next `"` with no escape
  * for one inside, so an interior quote closes the phrase early and the text after it reads as
  * further filter clauses. Checking the value as sent, after any wrapping, is what catches a
- * caller's quote pair the wrap encloses (`! "New York"` goes out as `"! "New York""`). Runs before
- * any request.
+ * caller's quote pair the wrap encloses (`"New York"|Boston` goes out as `""New York"|Boston"`).
+ * Runs before any request.
  */
 function assertNoInteriorQuote(key: string, sent: string): void {
   const trimmed = sent.trim();
@@ -194,18 +198,62 @@ const PHRASE_KEY_LEAVES = new Set([
   'block_key',
 ]);
 
+/**
+ * More (hyphen-normalized) keys OpenAlex matches as whole text, named in full: an award's funding
+ * scheme (`Standard Grant`), its lead investigator's country in the funder's own spelling
+ * (`United States`, `UNITED STATES`, `USA`), and the type a source gave a work (`Journal Article`).
+ */
+const PHRASE_KEYS = new Set([
+  'funder_scheme',
+  'lead_investigator.affiliation.country',
+  'best_oa_location.raw_type',
+  'locations.raw_type',
+  'primary_location.raw_type',
+]);
+
 function isPhraseKey(field: string): boolean {
   return (
     field.startsWith('biblio.') ||
     field.startsWith('parsed_longest_name.') ||
+    PHRASE_KEYS.has(field) ||
     PHRASE_KEY_LEAVES.has(field.slice(field.lastIndexOf('.') + 1))
   );
+}
+
+/**
+ * The (hyphen-normalized) name keys OpenAlex matches by word rather than as whole text: an award's
+ * lead investigator's names and institution. An unquoted space already asks for every word
+ * (`University of California Berkeley`), so only a comma needs the value quoted, which then
+ * matches as a phrase: `"University of California, Berkeley"`.
+ */
+const WORD_MATCHED_NAME_KEYS = new Set([
+  'lead_investigator.affiliation.name',
+  'lead_investigator.family_name',
+  'lead_investigator.given_name',
+]);
+
+/** Whether a quoted value of this (hyphen-normalized) key is text, its spaces and `+` no AND. */
+function takesQuotedText(field: string): boolean {
+  return isPhraseKey(field) || WORD_MATCHED_NAME_KEYS.has(field);
 }
 
 /** Whether `value` is already wrapped in double quotes, a leading `!` aside: `!"New York"`. */
 function isQuoted(value: string): boolean {
   const body = value.startsWith('!') ? value.slice(1) : value;
   return body.length >= 2 && body.startsWith('"') && body.endsWith('"');
+}
+
+/**
+ * A filter value with no whitespace between its leading `!` and the text it negates. OpenAlex reads
+ * a `!` as negation only against the next character: `type:! article` returns the articles, and
+ * `geo.city:"! Boston"` every institution. Any other value is returned as given.
+ */
+function closedNegation(value: string): string {
+  const body = value.trimStart();
+  if (!body.startsWith('!')) return value;
+  const negated = body.slice(1);
+  const text = negated.trimStart();
+  return text === negated ? value : `!${text}`;
 }
 
 /**
@@ -229,20 +277,20 @@ function quotedPhrase(field: string, value: string): string | undefined {
 
 /**
  * A value holding a comma as its clause sends it, or `undefined` where the key takes no phrase
- * and the comma could only read as OpenAlex's clause separator. A free-text search value or a
- * phrase key's value goes out whole and double-quoted, as written — `|` still ORs inside the
- * quotes, a leading `!` still negates the whole value, and a `+` is the literal character, which
- * no clause could AND with a phrase anyway. A phrase key's value is trimmed first, as
- * `quotedPhrase()` trims, and one the caller quoted (a leading `!` aside) is sent as written.
- * Either way the value as sent cannot hold a `"` inside its outer pair, which would end the quoted
- * phrase early (`quote_in_filter_value`).
+ * and the comma could only read as OpenAlex's clause separator. A free-text search value, a phrase
+ * key's, or a word-matched name key's goes out whole and double-quoted, as written — `|` still ORs
+ * inside the quotes, a leading `!` still negates the whole value, and a `+` is the literal
+ * character, which no clause could AND with a phrase anyway. Except on a search key, the value is
+ * trimmed first, as `quotedPhrase()` trims, and one the caller quoted (a leading `!` aside) is
+ * sent as written. Either way the value as sent cannot hold a `"` inside its outer pair, which
+ * would end the quoted phrase early (`quote_in_filter_value`).
  */
 export function quotedCommaValue(key: string, value: string): string | undefined {
   let sent: string;
   if (isFreeTextSearchKey(key)) {
     sent = value.startsWith('"') && value.endsWith('"') ? value : `"${value}"`;
-  } else if (isPhraseKey(key.replaceAll('-', '_'))) {
-    const phrase = value.trim();
+  } else if (takesQuotedText(key.replaceAll('-', '_'))) {
+    const phrase = closedNegation(value).trim();
     sent = isQuoted(phrase) ? phrase : `"${phrase}"`;
   } else {
     return;
@@ -294,13 +342,13 @@ function languageSegment(segment: string): string {
  * Whether `value` puts a `|` beside a `+` that means AND, which no filter value can carry:
  * OpenAlex splits a value on `|` first, and an alternative that ANDs more than one value matches
  * nothing, so `DE|FR+US` answers with the German works alone. A `+` is no AND where
- * `keepsPlusLiteral()`, nor inside a phrase key's value the caller wrapped in quotes, which
- * OpenAlex reads as text split on `|`. Read from the caller's value before any conversion, so
+ * `keepsPlusLiteral()`, nor inside a value the caller wrapped in quotes where `takesQuotedText()`,
+ * which OpenAlex reads as text split on `|`. Read from the caller's value before any conversion, so
  * `Narnia|FR+US` fails for its operators, not its unknown country.
  */
 function mixesOrWithPlus(field: string, value: string): boolean {
   if (!value.includes('|') || !value.includes('+') || keepsPlusLiteral(field)) return false;
-  return !(isPhraseKey(field) && isQuoted(value.trim()));
+  return !(takesQuotedText(field) && isQuoted(value.trim()));
 }
 
 /**
@@ -311,10 +359,12 @@ function mixesOrWithPlus(field: string, value: string): boolean {
  * that is no name has failed as `invalid_country_code` (`DE US|FR`), and only a segment sent as
  * given keeps its space — a `language` segment that names no language (`en fr|de`) or a country
  * path form. Never on a phrase key, whose multi-word value is sent wholly double-quoted (its spaces
- * literal), nor where `keepsPlusLiteral()`.
+ * literal), nor on a word-matched name key whose value the caller quoted, nor where
+ * `keepsPlusLiteral()`.
  */
 function mixesOrWithSpace(field: string, value: string): boolean {
   if (!value.includes('|') || keepsPlusLiteral(field) || isPhraseKey(field)) return false;
+  if (WORD_MATCHED_NAME_KEYS.has(field) && isQuoted(value.trim())) return false;
   return value.split('|').some((alternative) => alternative.trim().includes(' '));
 }
 
@@ -341,11 +391,11 @@ export const NUMERIC_FILTER_KEYS: ReadonlySet<string> = new Set([
   'apc_usd',
   'authors_count',
   'awards_count',
+  'child_works_count',
   'citation_normalized_percentile.value',
   'cited_by_count',
   'cited_by_percentile_year.max',
   'cited_by_percentile_year.min',
-  'concepts_count',
   'countries_distinct_count',
   'end_year',
   'first_publication_year',
@@ -362,6 +412,7 @@ export const NUMERIC_FILTER_KEYS: ReadonlySet<string> = new Set([
   'primary_location.source.summary_stats.h_index',
   'publication_year',
   'referenced_works_count',
+  'reviewed_by_count',
   'start_year',
   'sub_awards_count',
   'summary_stats.2yr_mean_citedness',
@@ -371,6 +422,20 @@ export const NUMERIC_FILTER_KEYS: ReadonlySet<string> = new Set([
   'works_count',
   'works_count_with_children',
   'works_count_with_children_and_predecessors',
+]);
+
+/**
+ * The numeric keys on which OpenAlex answers a negated comparison or open range (`!>50`, `!5-`),
+ * each with exactly the records outside it; the others refuse one as "must be a number".
+ * `awards_count` is left out: OpenAlex answers it on authors and refuses it on institutions and
+ * funders, and a key here is not read by entity type.
+ */
+const NEGATABLE_RANGE_KEYS: ReadonlySet<string> = new Set([
+  'child_works_count',
+  'primary_location.source.summary_stats.2yr_mean_citedness',
+  'primary_location.source.summary_stats.h_index',
+  'reviewed_by_count',
+  'sub_awards_count',
 ]);
 
 /** A range bound OpenAlex reads: digits, optionally a `.` and more digits. */
@@ -404,7 +469,7 @@ const NEGATIVE_BOUND =
 const REVERSED_RANGE =
   'puts its high bound first; OpenAlex answers a reversed range with no records, or negated with every record.';
 const NEGATED_OPEN_RANGE =
-  'negates a comparison or an open range, which OpenAlex refuses; "!" negates only an exact value or a closed range.';
+  'negates a comparison or an open range, which this field does not take; use "!" with an exact value or a closed range.';
 const UNREADABLE_RANGE =
   'is not a range OpenAlex reads: each bound is a plain decimal number such as 50 or 1.5.';
 const ANDED_RANGE =
@@ -442,7 +507,8 @@ function boundProblem(bound: string): string | undefined {
  * `a..b` → `a-b`, `a..` → `a-`, `..b` → `-b`, `!a..b` → `!a-b` — with the whitespace around its
  * operator and bounds trimmed. Any other alternative goes out byte-for-byte, except three native
  * forms OpenAlex cannot answer truthfully, which fail with the rewritten ones it cannot read: a
- * negated comparison or open range (`!>50`, `!2020-`), refused upstream as "must be a number";
+ * negated comparison or open range (`!>50`, `!2020-`), refused upstream as "must be a number"
+ * except on `NEGATABLE_RANGE_KEYS`, where it goes out;
  * and a reversed range (`2024-2020`), answered with no records — or, negated, with every record.
  * A bound is a plain non-negative decimal: `-` is OpenAlex's range separator, so no form carries
  * a negative bound, and the exponent and AND forms (`>=1e3`, `>=2020+<=2022`) have no range form.
@@ -452,16 +518,18 @@ function numericAlternative(key: string, value: string, alternative: string): st
   let body = alternative.trim();
   const negated = body.startsWith('!');
   if (negated) body = body.slice(1).trim();
+  const refusesOpen = negated && !NEGATABLE_RANGE_KEYS.has(key.replaceAll('-', '_'));
 
   if (!(alternative.includes('>=') || alternative.includes('<=') || alternative.includes('..'))) {
-    if (negated && (body.startsWith('>') || body.startsWith('<'))) throw fail(NEGATED_OPEN_RANGE);
+    if (refusesOpen && (body.startsWith('>') || body.startsWith('<')))
+      throw fail(NEGATED_OPEN_RANGE);
     const dash = body.indexOf('-');
     if (dash === -1) return alternative;
     const low = body.slice(0, dash);
     const high = body.slice(dash + 1);
     const lowIsBound = PLAIN_DECIMAL.test(low);
     const highIsBound = PLAIN_DECIMAL.test(high);
-    if (negated && ((low === '' && highIsBound) || (high === '' && lowIsBound))) {
+    if (refusesOpen && ((low === '' && highIsBound) || (high === '' && lowIsBound))) {
       throw fail(NEGATED_OPEN_RANGE);
     }
     if (lowIsBound && highIsBound && isAbove(low, high)) throw fail(REVERSED_RANGE);
@@ -469,11 +537,11 @@ function numericAlternative(key: string, value: string, alternative: string): st
   }
 
   if (body.startsWith('>=') || body.startsWith('<=')) {
-    if (negated) throw fail(NEGATED_OPEN_RANGE);
+    if (refusesOpen) throw fail(NEGATED_OPEN_RANGE);
     const bound = body.slice(2).trim();
     const problem = boundProblem(bound);
     if (problem) throw fail(problem);
-    return body.startsWith('>=') ? `${bound}-` : `-${bound}`;
+    return `${negated ? '!' : ''}${body.startsWith('>=') ? `${bound}-` : `-${bound}`}`;
   }
   const dots = body.indexOf('..');
   if (dots === -1) throw fail(unreadableRange(body));
@@ -482,18 +550,70 @@ function numericAlternative(key: string, value: string, alternative: string): st
   if (low === '' && high === '') throw fail(UNREADABLE_RANGE);
   const problem = (low && boundProblem(low)) || (high && boundProblem(high));
   if (problem) throw fail(problem);
-  if (negated && (low === '' || high === '')) throw fail(NEGATED_OPEN_RANGE);
+  if (refusesOpen && (low === '' || high === '')) throw fail(NEGATED_OPEN_RANGE);
   if (low && high && isAbove(low, high)) throw fail(REVERSED_RANGE);
   return `${negated ? '!' : ''}${low}-${high}`;
 }
 
 /**
+ * The (hyphen-normalized) filter keys OpenAlex matches against one stored spelling of an
+ * identifier URL, each with the identifier it holds: any other spelling gets HTTP 200 and matches
+ * nothing. The keys that read every spelling are left out, so their values go out as given:
+ * `pmcid` and `ids.pmcid` on works, `ids.doi` on funders, and `funder.doi`, `funder.ror`,
+ * `institution_awarded.ror`, and `lead_investigator.orcid` on awards.
+ */
+const IDENTIFIER_FILTER_KEYS: ReadonlyMap<string, IdentifierUrl['scheme']> = new Map([
+  ['author.orcid', 'orcid'],
+  ['authorships.author.orcid', 'orcid'],
+  ['authorships.raw_orcid', 'orcid'],
+  ['orcid', 'orcid'],
+  ['affiliations.institution.ror', 'ror'],
+  ['authorships.institutions.ror', 'ror'],
+  ['ids.ror', 'ror'],
+  ['institutions.ror', 'ror'],
+  ['last_known_institutions.ror', 'ror'],
+  ['recipients.ror', 'ror'],
+  ['ror', 'ror'],
+  ['doi', 'doi'],
+  ['doi_starts_with', 'doi'],
+  ['ids.pmid', 'pmid'],
+  ['pmid', 'pmid'],
+]);
+
+/**
+ * One identifier in a filter value: a run free of the `|`, `+`, whitespace, and double quotes
+ * around it. A `+` can be a DOI's own character, so it ends no DOI.
+ */
+const IDENTIFIER_SEGMENT = /[^|+\s"]+/g;
+const DOI_SEGMENT = /[^|\s"]+/g;
+
+/**
+ * An identifier key's value with each URL of the key's own `scheme` in the spelling OpenAlex
+ * matches: its canonical `https://` URL, or on `doi_starts_with` the bare DOI prefix. A leading
+ * `!`, the operators, the caller's quotes, and every other segment (a bare ID, `null`) stay as
+ * given. A lone `doi` is returned whole: OpenAlex reads any spelling there, and only in a `|` list
+ * matches the canonical URL and the bare DOI alone.
+ */
+function identifierValue(field: string, scheme: IdentifierUrl['scheme'], value: string): string {
+  if (field === 'doi' && !value.includes('|')) return value;
+  return value.replace(scheme === 'doi' ? DOI_SEGMENT : IDENTIFIER_SEGMENT, (segment) => {
+    const negation = segment.startsWith('!') ? '!' : '';
+    const link = readIdentifierUrl(segment.slice(negation.length));
+    if (link?.scheme !== scheme) return segment;
+    return `${negation}${field === 'doi_starts_with' ? link.id : link.url}`;
+  });
+}
+
+/**
  * The value with its key's own conversion applied, before any quoting: each `|` alternative of a
- * numeric key's value as `numericAlternative()` writes it, or each `|`/`+` segment of a country or
- * `language` value converted to its code, a leading `!` and the operators kept. Any other key's
+ * numeric key's value as `numericAlternative()` writes it, each identifier URL of an ORCID, ROR,
+ * DOI, or PMID key's value as `identifierValue()` writes it, or each `|`/`+` segment of a country
+ * or `language` value converted to its code, a leading `!` and the operators kept. Any other key's
  * value is returned as given.
  */
 function convertedValue(key: string, field: string, value: string): string {
+  const scheme = IDENTIFIER_FILTER_KEYS.get(field);
+  if (scheme !== undefined) return identifierValue(field, scheme, value);
   if (NUMERIC_FILTER_KEYS.has(field)) {
     return value
       .split('|')
@@ -517,11 +637,14 @@ function convertedValue(key: string, field: string, value: string): string {
 }
 
 /**
- * A filter value as its clause sends it. A value putting `|` beside an AND operator fails as
+ * A filter value as its clause sends it. Whitespace after a leading `!` is dropped, except on a
+ * free-text search key (`closedNegation()`). A value putting `|` beside an AND operator fails as
  * `mixed_and_or_in_filter_value`: a `+` read from the caller's value (`mixesOrWithPlus()`), or a
  * space on a key where words mean AND, read from the value as converted (`mixesOrWithSpace()`).
  * On a numeric key (`NUMERIC_FILTER_KEYS`), each `|` alternative goes out as
  * `numericAlternative()` writes it, or fails as `invalid_range_in_filter_value`.
+ * On an ORCID, ROR, DOI, or PMID key (`IDENTIFIER_FILTER_KEYS`), each identifier URL goes out in
+ * the spelling the key matches, inside the caller's quotes too, as `identifierValue()` writes it.
  * On a country key or `language`, each `|`/`+` segment is trimmed and converted on its own, a
  * leading `!` and the operators kept, so a multi-word name is one value (`South Korea|Japan` →
  * `KR|JP`); upstream accepts a hyphenated key spelling, so `country-code` reads as
@@ -532,8 +655,9 @@ function convertedValue(key: string, field: string, value: string): string {
  * `%2B` as a literal plus. Any value sent double-quoted is checked for a `"` of its own
  * (`assertNoInteriorQuote()`).
  */
-export function upstreamFilterValue(key: string, value: string): string {
+export function upstreamFilterValue(key: string, given: string): string {
   const field = key.replaceAll('-', '_');
+  const value = isFreeTextSearchKey(field) ? given : closedNegation(given);
   if (mixesOrWithPlus(field, value)) throw mixedAndOrError(key);
   const converted = convertedValue(key, field, value);
   if (mixesOrWithSpace(field, converted)) throw mixedAndOrError(key);

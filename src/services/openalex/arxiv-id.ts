@@ -4,6 +4,7 @@
  * @module services/openalex/arxiv-id
  */
 
+import { pageId, readIdentifierUrl } from './identifier-url.js';
 import type { ArxivResolution } from './types.js';
 
 /** An arXiv ID as `parseArxivId()` reads it. */
@@ -42,17 +43,18 @@ const ARXIV_PREFIX = /^arxiv:/i;
  */
 const ARXIV_URL = /^(?:https?:\/\/)?(?:www\.|export\.)?arxiv\.org\/(?:abs|pdf)\//i;
 
-/** The arXiv DOI in any case, bare, `doi:`-prefixed, or as a `https://doi.org/` URL. */
-const ARXIV_DOI = /^(?:https:\/\/doi\.org\/|doi:)?10\.48550\/arxiv\./i;
+/** The arXiv DOI up to its ID, in any case. */
+const ARXIV_DOI = /^10\.48550\/arxiv\./i;
 
-/** A page path's query string or fragment, which names nothing about the paper. */
-const QUERY_OR_FRAGMENT = /[?#]/;
+/** The `doi:` prefix, in any case. */
+const DOI_PREFIX = /^doi:/i;
 
 /**
  * Read `value` as an arXiv ID — bare (`1706.03762`, `hep-th/9901001`), `arXiv:`-prefixed, an
  * arxiv.org abstract or PDF URL (`/abs/<id>`, `/pdf/<id>`, optional `.pdf`, a trailing `/`, query
- * string, or fragment ignored), or the arXiv DOI (`10.48550/arXiv.<id>`, bare or as a
- * `https://doi.org/` URL), each with an optional version — or return undefined for any other value.
+ * string, or fragment ignored), or the arXiv DOI (`10.48550/arXiv.<id>`, bare, `doi:`-prefixed, or
+ * as any DOI URL `readIdentifierUrl()` reads), each with an optional version — or return undefined
+ * for any other value.
  *
  * No other identifier the server accepts takes either ID shape: DOIs open with `10.`, PMIDs and
  * bare RORs carry no dot or slash, ISSNs and ORCIDs are hyphenated digit groups, PMCIDs open with
@@ -60,18 +62,17 @@ const QUERY_OR_FRAGMENT = /[?#]/;
  */
 export function parseArxivId(value: string): ArxivId | undefined {
   const trimmed = value.trim();
-  const doi = ARXIV_DOI.exec(trimmed);
-  if (doi) return readId(trimmed.slice(doi[0].length));
+  const link = readIdentifierUrl(trimmed);
+  const doi = link?.scheme === 'doi' ? link.id : trimmed.replace(DOI_PREFIX, '');
+  const doiStart = ARXIV_DOI.exec(doi);
+  if (doiStart) return readId(doi.slice(doiStart[0].length));
   const prefix = ARXIV_PREFIX.exec(trimmed);
   if (prefix) return readId(trimmed.slice(prefix[0].length));
   const url = ARXIV_URL.exec(trimmed);
   if (!url) return readId(trimmed);
 
-  const path = trimmed.slice(url[0].length);
-  const end = path.search(QUERY_OR_FRAGMENT);
-  const page = end === -1 ? path : path.slice(0, end);
-  const unslashed = page.endsWith('/') ? page.slice(0, -1) : page;
-  return readId(/\.pdf$/i.test(unslashed) ? unslashed.slice(0, -'.pdf'.length) : unslashed);
+  const page = pageId(trimmed.slice(url[0].length));
+  return readId(/\.pdf$/i.test(page) ? page.slice(0, -'.pdf'.length) : page);
 }
 
 function readId(value: string): ArxivId | undefined {

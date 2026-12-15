@@ -2330,13 +2330,15 @@ describe('searchEntitiesTool', () => {
     const contentText = (result: { content?: { type: string; text?: string }[] }) =>
       (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
-    async function run(filters: Record<string, unknown> | string) {
+    async function run(
+      filters: Record<string, unknown> | string,
+      entityType: 'works' | 'awards' = 'works',
+      upstream: object = { meta: { count: 0, per_page: 25 }, results: [] },
+    ) {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
-        return url.hostname === 'api.openalex.org' && url.pathname === '/works'
-          ? Promise.resolve(
-              new Response(JSON.stringify({ meta: { count: 0, per_page: 25 }, results: [] })),
-            )
+        return url.hostname === 'api.openalex.org' && url.pathname === `/${entityType}`
+          ? Promise.resolve(new Response(JSON.stringify(upstream)))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -2349,7 +2351,10 @@ describe('searchEntitiesTool', () => {
         service.search(...(args as [SearchParams, Context])),
       );
 
-      const result = await runToolContract(searchEntitiesTool, { entity_type: 'works', filters });
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: entityType,
+        filters,
+      });
       const sentFilter = () =>
         new URL(String(fetchMock.mock.calls.at(-1)?.[0])).search
           .slice(1)
@@ -2376,6 +2381,20 @@ describe('searchEntitiesTool', () => {
       expect(result.isError).toBeFalsy();
       expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
         `${key}:${value}`,
+      );
+    });
+
+    /**
+     * The value table lives in the service suite; these prove both input forms reach it. (gh #172)
+     */
+    it.each([
+      ['a record', { doi: 'http://doi.org/10.1038/a|10.1038/b' }],
+      ['a native string', 'doi:http://doi.org/10.1038/a|10.1038/b'],
+    ])('rewrites an identifier URL in %s', async (_label, filters) => {
+      const { result, fetchMock } = await run(filters);
+      expect(result.isError).toBeFalsy();
+      expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
+        'doi:https://doi.org/10.1038/a|10.1038/b',
       );
     });
 
@@ -2645,6 +2664,28 @@ describe('searchEntitiesTool', () => {
       expect(sentFilter()).toBe(
         'filter=awards.funder_display_name%3A%22National+Science+Foundation%22',
       );
+    });
+
+    /** Matched by word, so a comma value on it was refused as `comma_in_filter_value`. (gh #169) */
+    it('answers an awards investigator institution holding a comma, on both surfaces (gh #169)', async () => {
+      const { result, sentFilter } = await run(
+        { 'lead_investigator.affiliation.name': 'University of California, Berkeley' },
+        'awards',
+        {
+          meta: { count: 14_554, per_page: 25 },
+          results: [{ id: 'https://openalex.org/G1', display_name: 'Kelp forests' }],
+        },
+      );
+      expect(result.isError).toBeFalsy();
+      expect(sentFilter()).toBe(
+        'filter=lead_investigator.affiliation.name%3A%22University+of+California%2C+Berkeley%22',
+      );
+      expect(result.structuredContent).toMatchObject({
+        meta: { count: 14_554 },
+        results: [{ id: 'https://openalex.org/G1' }],
+      });
+      expect(contentText(result)).toContain('Kelp forests');
+      expect(contentText(result)).toContain('https://openalex.org/G1');
     });
 
     it('sends converted country and language values, echoing the caller spelling', async () => {
@@ -3920,6 +3961,25 @@ describe('searchEntitiesTool', () => {
       expect(notice).not.toContain('Pagination exhausted');
     });
 
+    it('keeps the broadening advice on a first page opened with cursor "*"', async () => {
+      mockSearch.mockResolvedValue({
+        meta: { count: 0, per_page: 25, next_cursor: null },
+        results: [],
+      });
+
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        query: 'xyzzy_no_match',
+        cursor: '*',
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      for (const surface of [notice, renderedText(result.content)]) {
+        expect(surface).toContain('No matches for');
+        expect(surface).not.toContain('Pagination exhausted');
+      }
+    });
+
     it('names the exactly-full final page in the meta.next_cursor description (gh #126)', () => {
       const description = searchEntitiesTool.output.shape.meta.shape.next_cursor.description ?? '';
       expect(description).toMatch(/exactly fills `per_page`/);
@@ -4957,7 +5017,10 @@ describe('searchEntitiesTool', () => {
       abstract_inverted_index: { Dominant: [0], models: [1] },
       authorships: authorships(8, slimAuthorship),
     };
-    const hundredAuthors = workWithAuthorships(7, 100, slimAuthorship);
+    const hundredAuthors: EntityRecord = {
+      ...workWithAuthorships(7, 100, slimAuthorship),
+      abstract_inverted_index: null,
+    };
 
     /** Serve `work` by ID and the list as `[work, hundredAuthors]`, each projected to `select`. */
     async function useRealService() {
@@ -5133,6 +5196,30 @@ describe('searchEntitiesTool', () => {
         'Split comma-joined `select` entries into field names: `doi,abstract` → `doi`, `abstract`.',
       );
       expect(conversionMetrics.add).not.toHaveBeenCalled();
+    });
+
+    it('returns abstract on every record of a page, null where OpenAlex has none (gh #171)', async () => {
+      await useRealService();
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        select: ['abstract'],
+      });
+      expect((result.structuredContent as Structured).results).toEqual([
+        {
+          id: 'https://openalex.org/W2626778328',
+          display_name: 'Attention Is All You Need',
+          abstract: 'Dominant models',
+        },
+        {
+          id: 'https://openalex.org/W3000000007',
+          display_name: 'Collaboration paper 7',
+          abstract: null,
+        },
+      ]);
+      const text = textOf(result);
+      expect(text).toContain('**Abstract:** Dominant models');
+      expect(text).toContain('**Abstract:** —');
+      expect(text).not.toMatch(/inverted/i);
     });
 
     it.each([
@@ -5792,15 +5879,16 @@ describe('searchEntitiesTool', () => {
     const contentText = (result: { content?: { type: string; text?: string }[] }) =>
       (result.content ?? []).map((block) => block.text ?? '').join('\n');
 
-    it('names the dropped version on both surfaces at no cost', async () => {
+    it.each([
+      'https://arxiv.org/abs/1706.03762v5',
+      'http://doi.org/10.48550/arXiv.1706.03762v5',
+      'https://dx.doi.org/10.48550/arXiv.1706.03762v5',
+    ])('names the dropped version of %s on both surfaces at no cost', async (id) => {
       const requests = await useRealService({
         '/works/doi:10.48550/arXiv.1706.03762': work('W2626778328'),
       });
 
-      const result = await runToolContract(searchEntitiesTool, {
-        entity_type: 'works',
-        id: 'https://arxiv.org/abs/1706.03762v5',
-      });
+      const result = await runToolContract(searchEntitiesTool, { entity_type: 'works', id });
 
       expect(result.isError).toBeFalsy();
       expect(requests()).toEqual(['/works/doi:10.48550/arXiv.1706.03762']);
@@ -6031,6 +6119,10 @@ describe('searchEntitiesTool', () => {
         expect(result.isError).toBe(true);
         expect(urls).toHaveLength(2);
         expect(urls[1]?.searchParams.get('select')).toBe('volume,_probe');
+        // The probe repeats the rejected request's path, so a lookup's stays free. (gh #167)
+        const path = 'id' in args ? '/works/W2741809807' : '/works';
+        expect(urls.map((url) => url.pathname)).toEqual([path, path]);
+        expect(urls[1]?.searchParams.get('per_page')).toBe('id' in args ? null : '1');
         expect(result.structuredContent).toMatchObject({
           error: {
             code: JsonRpcErrorCode.InvalidParams,
@@ -6085,6 +6177,156 @@ describe('searchEntitiesTool', () => {
       });
       expect(textOf(result)).toContain('foo.bar is not a valid select field.');
       expect(textOf(result)).toContain('upstream_invalid_params');
+    });
+  });
+
+  /**
+   * A form client submits `""` for a text field left empty. `seed: ""` is no seed and a blank or
+   * whitespace-only `sort` is no sort, everywhere the handler reads them: the sample checks, the
+   * request, the echo, and the `id` notice. A whitespace-only seed is one OpenAlex accepts, so it
+   * stays a seed. The real service runs over a stubbed `fetch`, so the queries are the ones sent.
+   */
+  describe('blank seed and sort (gh #170)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const SAMPLE_QUERY = 'select=id%2Cdisplay_name&per_page=2&sample=5';
+    const POPULATION_QUERY = 'select=id%2Cdisplay_name&per_page=1&cursor=*';
+    const records = [
+      { id: 'https://openalex.org/W1', display_name: 'One' },
+      { id: 'https://openalex.org/W2', display_name: 'Two' },
+    ];
+
+    /** One call through the real service: the query strings sent, sorted, and both surfaces. */
+    async function call(args: Record<string, unknown>) {
+      const queries: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (input: unknown) => {
+          const url = new URL(String(input));
+          queries.push(queryOf(url));
+          return Response.json(
+            url.pathname === '/works'
+              ? { meta: { count: 900, per_page: 2, next_cursor: null }, results: records }
+              : records[0],
+          );
+        }),
+      );
+      const actual = await vi.importActual<
+        typeof import('@/services/openalex/openalex-service.js')
+      >('@/services/openalex/openalex-service.js');
+      actual.initOpenAlexService();
+      const service = actual.getOpenAlexService();
+      mockSearch.mockImplementation((...params: unknown[]) =>
+        service.search(...(params as [SearchParams, Context])),
+      );
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        select: ['id'],
+        ...args,
+      } as never);
+      const structured = result.structuredContent as { echo?: string; notice?: string };
+      return {
+        result,
+        queries: queries.sort(),
+        echo: structured.echo,
+        notice: structured.notice,
+        text: textOf(result),
+      };
+    }
+
+    it.each([
+      ['seed "" and page 1', { page: 1, seed: '' }, `${SAMPLE_QUERY}&page=1`],
+      ['page 1 and no seed', { page: 1 }, `${SAMPLE_QUERY}&page=1`],
+      ['seed "" and no page', { seed: '' }, SAMPLE_QUERY],
+    ])('returns the first page of an unseeded sample for %s', async (_label, args, sampleQuery) => {
+      const { result, queries, echo, notice, text } = await call({
+        sample: 5,
+        per_page: 2,
+        ...args,
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries).toEqual([POPULATION_QUERY, sampleQuery]);
+      expect(echo).toBe('entity_type=works | sample=5');
+      expect(notice).toContain('only its first page is returned. Pass a `seed` to fix the draw');
+      expect(notice).not.toContain('the same `seed`');
+      expect(quotedNotice(text).quoted).toBe(notice);
+      expect(text).toContain('**Query:** `entity_type=works | sample=5`');
+    });
+
+    it('rejects page 2 of a sample whose seed is "" before any request', async () => {
+      const { result, queries, text } = await call({ sample: 5, per_page: 2, page: 2, seed: '' });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'sample_page_without_seed' },
+        },
+      });
+      expect(text).toContain('sample_page_without_seed');
+      expect(queries).toEqual([]);
+    });
+
+    it('returns the plain list for seed "" with no sample', async () => {
+      const { result, queries, echo, notice } = await call({ per_page: 2, seed: '' });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries).toEqual(['select=id%2Cdisplay_name&per_page=2&cursor=*']);
+      expect(echo).toBe('entity_type=works');
+      expect(notice).toBeUndefined();
+    });
+
+    it.each([
+      ['seed ""', { seed: '' }],
+      ['sort ""', { sort: '' }],
+      ['a whitespace-only sort', { sort: ' \t' }],
+    ])('names nothing as ignored on an id lookup with %s', async (_label, args) => {
+      const { result, queries, notice, text } = await call({ id: 'W1', ...args });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries).toEqual(['select=id%2Cdisplay_name']);
+      expect(notice).toBeUndefined();
+      expect(text).not.toContain('takes precedence');
+    });
+
+    it('sends and echoes a whitespace-only seed, which pages a sample', async () => {
+      const { result, queries, echo, notice } = await call({
+        sample: 5,
+        per_page: 2,
+        page: 2,
+        seed: ' ',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries).toEqual([POPULATION_QUERY, `${SAMPLE_QUERY}&seed=+&page=2`]);
+      expect(echo).toBe('entity_type=works | sample=5 | seed=" "');
+      expect(notice).toContain('continue with `page: 3` and the same `seed`');
+    });
+
+    it.each(['', '  ', '\t\n'])('echoes no sort for sort %j, as none is sent', async (sort) => {
+      const { result, queries, echo, text } = await call({ per_page: 2, sort });
+
+      expect(result.isError).toBeFalsy();
+      expect(queries).toEqual(['select=id%2Cdisplay_name&per_page=2&cursor=*']);
+      expect(echo).toBe('entity_type=works');
+      expect(text).not.toContain('sort=');
+    });
+
+    it('echoes a padded sort as written beside the one it sends', async () => {
+      const { queries, echo } = await call({ per_page: 2, sort: ' -cited_by_count ' });
+
+      expect(queries).toEqual([
+        'sort=cited_by_count%3Adesc&select=id%2Cdisplay_name&per_page=2&cursor=*',
+      ]);
+      expect(echo).toBe('entity_type=works | sort=" -cited_by_count "');
+    });
+
+    it('documents a blank seed as no seed, and seed as needed from page 2', () => {
+      const { page, seed } = searchEntitiesTool.input.shape;
+      expect(seed.description).toContain('An empty string is read as no seed');
+      expect(page.description).toContain('`page` 2 and up of a sample requires `seed`');
+      const entry = searchEntitiesTool.errors?.find((e) => e.reason === 'sample_page_without_seed');
+      expect(entry?.when).toContain('`page` 2 or higher');
     });
   });
 

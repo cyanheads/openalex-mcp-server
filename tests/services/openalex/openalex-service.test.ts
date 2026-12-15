@@ -556,6 +556,43 @@ describe('OpenAlexService', () => {
     });
 
     /**
+     * One case per scheme, host, `www.`, and case variant reaches the path its canonical URL does;
+     * the full table of spellings is `identifier-url.test.ts`. (gh #172)
+     */
+    it.each([
+      ['http://doi.org/10.1038/nature12373', '/works/doi:10.1038/nature12373'],
+      ['https://dx.doi.org/10.1038/nature12373', '/works/doi:10.1038/nature12373'],
+      ['HTTPS://DOI.ORG/10.1038/nature12373', '/works/doi:10.1038/nature12373'],
+      ['www.doi.org/10.1038/nature12373', '/works/doi:10.1038/nature12373'],
+      ['  http://doi.org/10.1038/nature12373\n', '/works/doi:10.1038/nature12373'],
+      ['http://doi.org/10.1136/BMJ.F5137', '/works/doi:10.1136/BMJ.F5137'],
+      ['http://doi.org/10.1038%2Fnature12373', '/works/doi:10.1038%2Fnature12373'],
+      ['http://doi.org/10.1038/nature12373?a=b#c/', '/works/doi:10.1038/nature12373%3Fa=b%23c/'],
+      [
+        'http://orcid.org/0000-0002-1825-0097',
+        '/works/orcid:https://orcid.org/0000-0002-1825-0097',
+      ],
+      [
+        'HTTPS://WWW.ORCID.ORG/0000-0002-1825-0097/',
+        '/works/orcid:https://orcid.org/0000-0002-1825-0097',
+      ],
+      ['http://ror.org/021nxhr62', '/works/ror:https://ror.org/021nxhr62'],
+      ['HTTPS://ROR.ORG/021nxhr62', '/works/ror:https://ror.org/021nxhr62'],
+      ['https://ror.org/021nxhr62/', '/works/ror:https://ror.org/021nxhr62'],
+      ['https://ror.org/021nxhr62?a=b#c', '/works/ror:https://ror.org/021nxhr62'],
+      ['https://pubmed.ncbi.nlm.nih.gov/21491125/#abstract', '/works/pmid:21491125'],
+      ['https://pubmed.ncbi.nlm.nih.gov/21491125/?from_pos=1', '/works/pmid:21491125'],
+      ['https://www.ncbi.nlm.nih.gov/pubmed/21491125', '/works/pmid:21491125'],
+      [
+        'https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=reader',
+        '/works/pmcid:PMC1234567',
+      ],
+      ['https://www.ncbi.nlm.nih.gov/pmc/articles/1234567', '/works/pmcid:PMC1234567'],
+    ])('reads the identifier URL %j as %s (gh #172)', async (id, expected) => {
+      expect((await searchById(id)).pathname).toBe(expected);
+    });
+
+    /**
      * OpenAlex's record pages put the entity type in the path (`/works/W…`), and its API URLs,
      * `http://` links, and scheme-less copies carry a different host or scheme. Each names
      * exactly one ID, so each reaches the by-ID path as that bare ID. (gh #99)
@@ -967,6 +1004,56 @@ describe('OpenAlexService', () => {
         id: 'pmid:21491125',
         scheme: 'pmid',
       });
+    });
+
+    /**
+     * Each URL spelling is the identifier its canonical `https://` URL is, entity types and the
+     * Funder Registry branch included; before, these fell through to a name search. (gh #172)
+     */
+    it.each([
+      ['http://doi.org/10.1038/nature12373', ['works'], 'doi', 'doi:10.1038/nature12373'],
+      ['http://doi.org/10.13039/100000001', ['funders'], 'doi', 'doi:10.13039/100000001'],
+      ['https://dx.doi.org/10.13039/100000001', ['funders'], 'doi', 'doi:10.13039/100000001'],
+      [
+        'http://orcid.org/0000-0002-1825-0097',
+        ['authors'],
+        'orcid',
+        'orcid:https://orcid.org/0000-0002-1825-0097',
+      ],
+      [
+        'HTTPS://ROR.ORG/021nxhr62',
+        ['institutions', 'funders', 'publishers'],
+        'ror',
+        'ror:https://ror.org/021nxhr62',
+      ],
+      [
+        'https://dx.doi.org/10.48550/arXiv.1706.03762v7',
+        ['works'],
+        'arxiv',
+        'doi:10.48550/arXiv.1706.03762',
+      ],
+      ['https://www.ncbi.nlm.nih.gov/pubmed/21491125', ['works'], 'pmid', 'pmid:21491125'],
+      [
+        'https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=reader',
+        ['works'],
+        'pmcid',
+        'pmcid:PMC1234567',
+      ],
+    ])(
+      'reads %s as its canonical URL is read (gh #172)',
+      async (query, entityTypes, scheme, id) => {
+        expect(await infer(query)).toEqual({ entityTypes, id, scheme });
+      },
+    );
+
+    it.each([
+      'http://doi.org.example/10.1038/nature12373',
+      'https://notror.org/021nxhr62',
+      'http://orcid.org@example.com/0000-0002-1825-0097',
+      'ror.org',
+      'https://www.ncbi.nlm.nih.gov/gene/7157',
+    ])('leaves %s to name resolution (gh #172)', async (query) => {
+      expect(await infer(query)).toBeUndefined();
     });
 
     it.each([
@@ -2018,10 +2105,8 @@ describe('OpenAlexService', () => {
       // form that ORs two phrases. Both returned nothing upstream before; now they fail loudly.
       ['geo.city', '"New York"|"Boston"'],
       ['raw_affiliation_strings', '"A, B"|"C, D"'],
-      // A caller's quote pair the server's own wrap encloses — a pair set off by a blank or behind
-      // a `!` the wrap does not read as negation — puts a `"` inside the phrase as sent.
-      ['geo.city', '! "New York"'],
-      ['raw_affiliation_strings', '! "University of California, Berkeley"'],
+      // A caller's quote pair the server's own wrap encloses — a search value's pair set off by a
+      // blank or behind a `!` — puts a `"` inside the phrase as sent.
       ['title.search', ' "cats, dogs"'],
       ['title.search', '"cats, dogs" '],
       ['title.search.exact', '!"cats, dogs"'],
@@ -2054,6 +2139,32 @@ describe('OpenAlexService', () => {
       const service = await getService();
       await service.search({ entityType: 'works', filters: { [key]: value } }, createMockContext());
       expect(lastFetchUrl().searchParams.get('filter')).toBe(filter);
+    });
+  });
+
+  /**
+   * OpenAlex reads a `!` as negation only against the character after it. With a space between,
+   * `type:! article` returns the articles (176,165,160, the same as `type:article`), and
+   * `geo.city:"! Boston"` returns every institution. (live, 2026-12-14)
+   */
+  describe('a space after "!"', () => {
+    it.each([
+      ['type', '! article', '!article'],
+      ['type', ' !  article', '!article'],
+      ['type', '! article|book', '!article|book'],
+      ['publication_year', '! 2020', '!2020'],
+      ['authorships.author.id', '! A5023888391', '!A5023888391'],
+      ['geo.city', '! Boston', '!Boston'],
+      ['geo.city', '! New York', '"!New York"'],
+      ['geo.city', '! "New York"', '!"New York"'],
+      ['raw_affiliation_strings', '! Harvard, Boston', '"!Harvard, Boston"'],
+      ['raw_affiliation_strings', '! "Harvard, Boston"', '!"Harvard, Boston"'],
+      // Free-text search has its own syntax, and its value goes out as written.
+      ['title.search', '! cancer', '! cancer'],
+    ])('sends %s %j as the negation %s', async (key, value, sent) => {
+      const service = await getService();
+      await service.search({ entityType: 'works', filters: { [key]: value } }, createMockContext());
+      expect(lastFetchUrl().searchParams.get('filter')).toBe(`${key}:${sent}`);
     });
   });
 
@@ -2724,7 +2835,9 @@ describe('OpenAlexService', () => {
       ['works', 'type', 'article, review'],
       ['works', 'authorships.institutions.country_code', 'DE,FR'],
       ['works', 'language', 'en, fr'],
-      ['works', 'primary_location.raw_type', 'Journal Article, Review'],
+      ['works', 'primary_location.source.type', 'journal, book series'],
+      ['awards', 'funding_type', 'grant, contract'],
+      ['awards', 'lead_investigator.orcid', '0000-0001-6187-6610, 0000-0002-1825-0097'],
       ['institutions', 'display_name_alternatives', 'UC Berkeley, Cal'],
       ['institutions', 'geo.city_id', 'New York, NY'],
     ] as const)(
@@ -2794,6 +2907,165 @@ describe('OpenAlexService', () => {
       );
       expect(sentFilter()).toBe('filter=display_name%3A%22University+of+California%2C+Berkeley%22');
     });
+
+    /**
+     * Five more keys OpenAlex matches whole: awards `funder_scheme` and
+     * `lead_investigator.affiliation.country`, and the three works `raw_type` keys. Unquoted,
+     * `funder_scheme:Standard Grant` matches nothing and `locations.raw_type:Journal Article` the
+     * 576 works carrying both words as separate types; quoted, 359,223 awards and 32,970,183 works.
+     * `|` ORs and `!` negates inside the one pair of quotes: `"Standard Grant|Continuing Grant"`
+     * 514,844, `"!Standard Grant"` every award but those 359,223 (2026-12-15).
+     */
+    describe('awards text and works raw_type keys (gh #169)', () => {
+      const WHOLE_TEXT_KEYS = [
+        ['awards', 'funder_scheme'],
+        ['awards', 'lead_investigator.affiliation.country'],
+        ['works', 'best_oa_location.raw_type'],
+        ['works', 'locations.raw_type'],
+        ['works', 'primary_location.raw_type'],
+      ] as const;
+
+      /**
+       * Matched by word, so a space already asks for every word and only a comma needs the quotes:
+       * `lead_investigator.affiliation.name:"University of California, Berkeley"` matches 14,554
+       * awards, and `"…, Berkeley|Harvard University"` 27,429 (2026-12-15).
+       */
+      const WORD_MATCHED_KEYS = [
+        ['awards', 'lead_investigator.affiliation.name'],
+        ['awards', 'lead_investigator.family_name'],
+        ['awards', 'lead_investigator.given_name'],
+      ] as const;
+
+      const EVERY_KEY = [...WHOLE_TEXT_KEYS, ...WORD_MATCHED_KEYS];
+
+      it.each(WHOLE_TEXT_KEYS)(
+        'on %s, sends a %s value holding a space as one quoted phrase',
+        async (entityType, key) => {
+          const sent = (value: string) => searchWith(entityType, { [key]: value });
+          expect(await sent('Standard Grant')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
+          expect(await sent('  Standard Grant ')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
+          expect(await sent('!Standard Grant')).toBe(`filter=${key}%3A%22%21Standard+Grant%22`);
+          expect(await sent('Standard Grant|R01')).toBe(
+            `filter=${key}%3A%22Standard+Grant%7CR01%22`,
+          );
+        },
+      );
+
+      it.each(EVERY_KEY)(
+        'on %s, sends a %s value holding a comma as one quoted phrase',
+        async (entityType, key) => {
+          const sent = (value: string) => searchWith(entityType, { [key]: value });
+          expect(await sent('Cruz, Maria')).toBe(`filter=${key}%3A%22Cruz%2C+Maria%22`);
+          expect(await sent('!Cruz, Maria')).toBe(`filter=${key}%3A%22%21Cruz%2C+Maria%22`);
+          expect(await sent('Cruz, Maria|Smith')).toBe(
+            `filter=${key}%3A%22Cruz%2C+Maria%7CSmith%22`,
+          );
+          expect(await sent('"Cruz, Maria"')).toBe(`filter=${key}%3A%22Cruz%2C+Maria%22`);
+          expect(await sent('!"Cruz, Maria"')).toBe(`filter=${key}%3A%21%22Cruz%2C+Maria%22`);
+        },
+      );
+
+      it.each(EVERY_KEY)(
+        'on %s, sends a %s value that needs no quotes as written',
+        async (entityType, key) => {
+          const sent = (value: string) => searchWith(entityType, { [key]: value });
+          expect(await sent('R01')).toBe(`filter=${key}%3AR01`);
+          expect(await sent('!R01')).toBe(`filter=${key}%3A%21R01`);
+          expect(await sent('R01|R21')).toBe(`filter=${key}%3AR01%7CR21`);
+          expect(await sent('journal-article')).toBe(`filter=${key}%3Ajournal-article`);
+          expect(await sent('"Standard Grant"')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
+          expect(await sent('!"Standard Grant"')).toBe(`filter=${key}%3A%21%22Standard+Grant%22`);
+          expect(await sent('journal-article+posted-content')).toBe(
+            `filter=${key}%3Ajournal-article+posted-content`,
+          );
+        },
+      );
+
+      it.each(WORD_MATCHED_KEYS)(
+        'on %s, leaves the spaces of a %s value with no comma as AND',
+        async (entityType, key) => {
+          expect(await searchWith(entityType, { [key]: 'Mary Ann' })).toBe(
+            `filter=${key}%3AMary+Ann`,
+          );
+          await expect(searchWith(entityType, { [key]: 'Mary Ann|John' })).rejects.toMatchObject({
+            data: { reason: 'mixed_and_or_in_filter_value', filterKey: key },
+          });
+          await expect(searchWith(entityType, { [key]: 'Mary+Ann|John' })).rejects.toMatchObject({
+            data: { reason: 'mixed_and_or_in_filter_value', filterKey: key },
+          });
+        },
+      );
+
+      /**
+       * A caller's quotes make the spaces text:
+       * `"University of California Berkeley|Harvard University"` matches the same 27,429.
+       */
+      it.each(WORD_MATCHED_KEYS)(
+        'on %s, sends a quoted %s value holding "|" as written',
+        async (entityType, key) => {
+          expect(await searchWith(entityType, { [key]: '"Mary Ann|John"' })).toBe(
+            `filter=${key}%3A%22Mary+Ann%7CJohn%22`,
+          );
+          expect(await searchWith(entityType, { [key]: '"R+D Lab|John"' })).toBe(
+            `filter=${key}%3A%22R%2BD+Lab%7CJohn%22`,
+          );
+        },
+      );
+
+      it.each([
+        ['Standard "Continuing" Grant', WHOLE_TEXT_KEYS],
+        ['Cruz, "Maria"', EVERY_KEY],
+        ['"Cruz, Maria"|"Smith, Ann"', EVERY_KEY],
+      ] as const)('refuses a double quote inside the phrase %j', async (value, keys) => {
+        for (const [entityType, key] of keys) {
+          await expect(searchWith(entityType, { [key]: value })).rejects.toMatchObject({
+            data: { reason: 'quote_in_filter_value', filterKey: key },
+          });
+        }
+      });
+
+      /**
+       * The field holds each funder's own spelling of a country, so a code or name is never
+       * converted.
+       */
+      it.each(['US', 'USA', 'uk', '276', 'Germany', 'Narnia'])(
+        'sends the lead investigator country %j as written',
+        async (value) => {
+          expect(
+            await searchWith('awards', { 'lead_investigator.affiliation.country': value }),
+          ).toBe(`filter=lead_investigator.affiliation.country%3A${value}`);
+        },
+      );
+
+      it('ORs four spellings of a lead investigator country in one quoted value', async () => {
+        expect(
+          await searchWith('awards', {
+            'lead_investigator.affiliation.country': 'United States|UNITED STATES|USA|US',
+          }),
+        ).toBe(
+          'filter=lead_investigator.affiliation.country%3A%22United+States%7CUNITED+STATES%7CUSA%7CUS%22',
+        );
+      });
+
+      it('reads a hyphenated key spelling the same way', async () => {
+        expect(await searchWith('works', { 'locations.raw-type': 'Journal Article' })).toBe(
+          'filter=locations.raw-type%3A%22Journal+Article%22',
+        );
+        expect(await searchWith('awards', { 'lead-investigator.family-name': 'Cruz, Maria' })).toBe(
+          'filter=lead-investigator.family-name%3A%22Cruz%2C+Maria%22',
+        );
+      });
+
+      /** `type` is matched by word on both keys: `book series` unquoted already finds them. */
+      it.each([
+        ['sources', 'type'],
+        ['works', 'primary_location.source.type'],
+      ] as const)('on %s, leaves %s "book series" unquoted', async (entityType, key) => {
+        expect(await searchWith(entityType, { [key]: 'book series' })).toBe(
+          `filter=${key}%3Abook+series`,
+        );
+      });
+    });
   });
 
   // --- Country and language filter values (gh #101) ---
@@ -2862,11 +3134,11 @@ describe('OpenAlexService', () => {
         'apc_usd',
         'authors_count',
         'awards_count',
+        'child_works_count',
         'citation_normalized_percentile.value',
         'cited_by_count',
         'cited_by_percentile_year.max',
         'cited_by_percentile_year.min',
-        'concepts_count',
         'countries_distinct_count',
         'end_year',
         'first_publication_year',
@@ -2883,6 +3155,7 @@ describe('OpenAlexService', () => {
         'primary_location.source.summary_stats.h_index',
         'publication_year',
         'referenced_works_count',
+        'reviewed_by_count',
         'start_year',
         'sub_awards_count',
         'summary_stats.2yr_mean_citedness',
@@ -2912,7 +3185,14 @@ describe('OpenAlexService', () => {
       ['cited_by_count', '!0'],
       ['cited_by_count', '0-0'],
       ['publication_year', ' 2020 | 2021'],
+      ['child_works_count', '>1'],
+      ['child_works_count', '1-'],
+      ['reviewed_by_count', '>1'],
+      ['reviewed_by_count', '1-'],
       ['biblio.volume', '>=1'],
+      ['isbn', '978-0-521-41308-4'],
+      ['isbn', '9780521413084'],
+      ['ids.isbn', '0521413087'],
       ['display_name', '1..2'],
       ['publication_date', '>=2020-01-01'],
       ['title.search', '2020..2022'],
@@ -2940,6 +3220,25 @@ describe('OpenAlexService', () => {
       ['cited_by_count', '007..7', '007-7'],
       ['fwci', '1.50..1.5', '1.50-1.5'],
       ['cited-by-count', '>=50', '50-'],
+      // The numeric keys on which OpenAlex answers a negated comparison or open range:
+      // `child_works_count:!>1` 297,136,560 works, all but the 2,560,242 above 1 (2026-12-14).
+      ['child_works_count', '!>=5', '!5-'],
+      ['child_works_count', '!<=5', '!-5'],
+      ['child_works_count', '!5..', '!5-'],
+      ['child_works_count', '!>1', '!>1'],
+      ['child_works_count', '!5-', '!5-'],
+      ['child-works-count', '!5-', '!5-'],
+      ['reviewed_by_count', '!<3', '!<3'],
+      ['reviewed_by_count', '!-5', '!-5'],
+      ['primary_location.source.summary_stats.h_index', '!>1', '!>1'],
+      ['primary_location.source.summary_stats.2yr_mean_citedness', '!>=5', '!5-'],
+      ['sub_awards_count', '!<5', '!<5'],
+      ['child_works_count', '>=1', '1-'],
+      ['child_works_count', '<=5', '-5'],
+      ['child_works_count', '1..5', '1-5'],
+      ['reviewed_by_count', '>=1', '1-'],
+      ['reviewed_by_count', '<=5', '-5'],
+      ['reviewed_by_count', '1..5', '1-5'],
     ])('sends %s:%s as the OpenAlex range %s', async (key, value, range) => {
       expect(await sentFilter({ [key]: value })).toBe(`${key}:${range}`);
     });
@@ -2968,9 +3267,15 @@ describe('OpenAlexService', () => {
       ['publication_year', '!2024-2020', 'high bound first'],
       ['fwci', '2.5..1.5', 'high bound first'],
       ['fwci', '0.30000000000000001..0.3', 'high bound first'],
+      ['child_works_count', '10-1', 'high bound first'],
+      ['child_works_count', '10..1', 'high bound first'],
+      ['reviewed_by_count', '10-1', 'high bound first'],
+      ['reviewed_by_count', '10..1', 'high bound first'],
       ['cited_by_count', '!>=50', 'negates'],
       ['cited_by_count', '!>50', 'negates'],
       ['cited_by_count', '!<50', 'negates'],
+      // Answered on authors, refused on institutions and funders.
+      ['awards_count', '!>1', 'negates'],
       ['publication_year', '!2020..', 'negates'],
       ['publication_year', '!..2022', 'negates'],
       ['publication_year', '!2020-', 'negates'],
@@ -3386,6 +3691,213 @@ describe('OpenAlexService', () => {
     });
   });
 
+  /**
+   * OpenAlex matches an ORCID, ROR, or PubMed filter value against the one URL it stores, so any
+   * other spelling of that URL gets HTTP 200 and matches nothing; a `doi` OR list does the same,
+   * while a lone `doi` is read in any spelling. Each URL goes out in the spelling that matches, and
+   * everything that already matches goes out as written. (gh #172)
+   */
+  describe('identifier URLs in filter values (gh #172)', () => {
+    async function searchWith(entityType: EntityType, filters: Record<string, string>) {
+      routeFetch({
+        [`/${entityType}`]: () => jsonResponse({ meta: { count: 0, per_page: 25 }, results: [] }),
+      });
+      const service = await getService();
+      await service.search({ entityType, filters }, createMockContext());
+      // The raw `filter=` pair, so a literal `+` (`%2B`) and the AND a raw `+` spells stay apart.
+      const pair = lastFetchUrl()
+        .search.slice(1)
+        .split('&')
+        .find((param) => param.startsWith('filter='));
+      return decodeURIComponent((pair ?? '').slice('filter='.length).replaceAll('+', ' AND '));
+    }
+
+    const ORCID = 'https://orcid.org/0000-0002-1825-0097';
+    const ROR = 'https://ror.org/021nxhr62';
+
+    it.each([
+      ['works', 'author.orcid', 'http://orcid.org/0000-0002-1825-0097', ORCID],
+      ['works', 'authorships.author.orcid', 'http://orcid.org/0000-0002-1825-0097', ORCID],
+      ['works', 'authorships.raw_orcid', 'orcid.org/0000-0002-1825-0097', ORCID],
+      ['works', 'authorships.raw-orcid', 'orcid.org/0000-0002-1825-0097', ORCID],
+      ['authors', 'orcid', 'HTTPS://ORCID.ORG/0000-0002-1825-0097', ORCID],
+      ['works', 'authorships.institutions.ror', 'http://ror.org/021nxhr62', ROR],
+      ['works', 'institutions.ror', 'https://ror.org/021nxhr62/', ROR],
+      ['authors', 'affiliations.institution.ror', 'https://www.ror.org/021nxhr62', ROR],
+      ['authors', 'last_known_institutions.ror', 'ror.org/021nxhr62', ROR],
+      ['institutions', 'ror', 'http://ror.org/021nxhr62', ROR],
+      ['publishers', 'ids.ror', 'http://ror.org/021nxhr62', ROR],
+      ['funders', 'ids.ror', 'http://ror.org/021nxhr62?a=b', ROR],
+      ['awards', 'recipients.ror', 'http://ror.org/021nxhr62', ROR],
+      [
+        'works',
+        'pmid',
+        'http://pubmed.ncbi.nlm.nih.gov/21491125/',
+        'https://pubmed.ncbi.nlm.nih.gov/21491125',
+      ],
+      [
+        'works',
+        'ids.pmid',
+        'https://www.ncbi.nlm.nih.gov/pubmed/21491125',
+        'https://pubmed.ncbi.nlm.nih.gov/21491125',
+      ],
+      ['works', 'doi_starts_with', 'http://doi.org/10.1038/nature1237', '10.1038/nature1237'],
+      ['works', 'doi_starts_with', 'https://doi.org/10.1038', '10.1038'],
+    ] as const)('sends %s %s %s as %s', async (entityType, key, value, sent) => {
+      expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${sent}`);
+    });
+
+    it.each([
+      [
+        'OR, one segment already canonical',
+        'ror',
+        'https://ror.org/021nxhr62|http://ror.org/00hx57361',
+        'https://ror.org/021nxhr62|https://ror.org/00hx57361',
+      ],
+      [
+        'OR with a bare ID',
+        'ror',
+        '00hx57361|http://ror.org/021nxhr62',
+        '00hx57361|https://ror.org/021nxhr62',
+      ],
+      ['NOT', 'ror', '!http://ror.org/021nxhr62', '!https://ror.org/021nxhr62'],
+      [
+        'NOT in each OR segment',
+        'ror',
+        '!http://ror.org/021nxhr62|!null',
+        '!https://ror.org/021nxhr62|!null',
+      ],
+      [
+        'AND as a "+"',
+        'ror',
+        'http://ror.org/021nxhr62+!http://ror.org/00hx57361',
+        'https://ror.org/021nxhr62 AND !https://ror.org/00hx57361',
+      ],
+      [
+        'AND as a space',
+        'ror',
+        'http://ror.org/021nxhr62 http://ror.org/00hx57361',
+        'https://ror.org/021nxhr62 AND https://ror.org/00hx57361',
+      ],
+      ['the caller’s quotes', 'ror', '"http://ror.org/021nxhr62"', '"https://ror.org/021nxhr62"'],
+      [
+        'a negated OR list in quotes',
+        'ror',
+        '!"http://ror.org/021nxhr62|http://ror.org/00hx57361"',
+        '!"https://ror.org/021nxhr62|https://ror.org/00hx57361"',
+      ],
+    ])('keeps %s around the URLs it converts', async (_label, key, value, sent) => {
+      expect(await searchWith('institutions', { [key]: value })).toBe(`${key}:${sent}`);
+    });
+
+    /** Every one of these is a DOI's own character, so none splits a segment or is cut. */
+    it('converts a DOI OR list, SICI DOIs with a "+" whole', async () => {
+      const sici = '10.1002/1097-0142(19940801)74:3+<1030::aid-cncr2820741510>3.0.co;2-q';
+      expect(
+        await searchWith('works', {
+          doi: `http://doi.org/${sici}|https://dx.doi.org/10.1136/BMJ.F5137/|10.1038/nature12373`,
+        }),
+      ).toBe(`doi:https://doi.org/${sici}|https://doi.org/10.1136/BMJ.F5137/|10.1038/nature12373`);
+    });
+
+    it.each([
+      // already in a spelling OpenAlex matches
+      ['works', 'authorships.author.orcid', ORCID],
+      ['works', 'authorships.author.orcid', '0000-0002-1825-0097'],
+      ['works', 'authorships.institutions.ror', 'https://ror.org/021NXHR62'],
+      ['works', 'pmid', '21491125|https://pubmed.ncbi.nlm.nih.gov/7717779'],
+      ['works', 'doi', 'https://doi.org/10.1038/NATURE12373|10.1136/bmj.f5137'],
+      ['works', 'doi', 'http://doi.org/10.1038/nature12373'],
+      ['works', 'doi', '!https://dx.doi.org/10.1038/nature12373'],
+      ['works', 'doi', '"http://doi.org/10.1038/nature12373"'],
+      ['works', 'pmcid', 'http://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=reader'],
+      ['funders', 'ids.doi', 'http://doi.org/10.13039/100000001|https://dx.doi.org/10.13039/2'],
+      ['awards', 'funder.doi', 'http://doi.org/10.13039/100000001'],
+      ['awards', 'funder.ror', 'http://ror.org/021nxhr62'],
+      ['awards', 'institution_awarded.ror', 'HTTPS://WWW.ROR.ORG/02e2c7k09/'],
+      ['awards', 'lead_investigator.orcid', 'http://orcid.org/0000-0002-6595-1478'],
+      // no identifier URL of the key's own kind
+      ['institutions', 'ror', 'null'],
+      ['institutions', 'ror', 'http://orcid.org/0000-0002-1825-0097'],
+      ['institutions', 'ror', 'http://ror.org.example/021nxhr62'],
+      ['institutions', 'ror', 'https://example.com/?u=http://ror.org/021nxhr62'],
+      // text and stored URLs, which match as written
+      ['works', 'title.search', 'http://doi.org/10.1038/nature12373|b'],
+      ['works', 'primary_location.landing_page_url', 'http://doi.org/10.1038/a|http://doi.org/b'],
+    ] as const)('sends %s %s %s as written', async (entityType, key, value) => {
+      expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${value}`);
+    });
+
+    /**
+     * Every ORCID, ROR, DOI, and PubMed key the catalog lists is rewritten but these, whose values
+     * go out as written: each matched every spelling when probed live, but works `awards.doi`,
+     * which no work carries a value under. A new key ending in one of these names fails here until it
+     * is probed.
+     */
+    it('rewrites every identifier key in the catalog but the ones that read any spelling', async () => {
+      const { buildFilterString, getFieldCatalog } = await import(
+        '@/services/openalex/openalex-service.js'
+      );
+      const urls: Record<string, string> = {
+        doi: 'http://doi.org/10.1038/a|http://doi.org/10.1038/b',
+        doi_starts_with: 'http://doi.org/10.1038/a',
+        orcid: 'http://orcid.org/0000-0002-1825-0097',
+        raw_orcid: 'http://orcid.org/0000-0002-1825-0097',
+        ror: 'http://ror.org/021nxhr62',
+        pmid: 'http://pubmed.ncbi.nlm.nih.gov/21491125',
+        pmcid: 'http://pmc.ncbi.nlm.nih.gov/articles/PMC1234567',
+      };
+      const asWritten = Object.entries(getFieldCatalog()).flatMap(([entityType, { filter }]) =>
+        filter.flatMap((key) => {
+          const value = urls[key.slice(key.lastIndexOf('.') + 1)];
+          if (value === undefined) return [];
+          return buildFilterString([[key, value]]) === `${key}:${value}`
+            ? [`${entityType} ${key}`]
+            : [];
+        }),
+      );
+      expect(asWritten.sort()).toEqual([
+        'awards funder.doi',
+        'awards funder.ror',
+        'awards institution_awarded.ror',
+        'awards lead_investigator.orcid',
+        'funders ids.doi',
+        'works awards.doi',
+        'works ids.pmcid',
+        'works pmcid',
+      ]);
+    });
+
+    it('still refuses a comma-joined list, whose fix is "|"', async () => {
+      routeFetch({});
+      const service = await getService();
+      await expect(
+        service.search(
+          { entityType: 'institutions', filters: { ror: `http://ror.org/021nxhr62,${ROR}` } },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'comma_in_filter_value', filterKey: 'ror' } });
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    it('still refuses a "|" beside an AND', async () => {
+      routeFetch({});
+      const service = await getService();
+      await expect(
+        service.search(
+          {
+            entityType: 'institutions',
+            filters: { ror: 'http://ror.org/a http://ror.org/b|http://ror.org/c' },
+          },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        data: { reason: 'mixed_and_or_in_filter_value', filterKey: 'ror' },
+      });
+      expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+  });
+
   // --- Abstract reconstruction ---
 
   describe('reconstructAbstract', () => {
@@ -3447,6 +3959,96 @@ describe('OpenAlexService', () => {
 
       expect(result.results).toHaveLength(1);
       expect(result.results[0]).toHaveProperty('abstract', 'the cat sat on the mat');
+    });
+
+    /**
+     * OpenAlex sends `abstract_inverted_index: null` for a selected abstract it does not hold, so a
+     * page carries `abstract` on every record: text where there is an index, null where there is
+     * not. (gh #171)
+     */
+    it.each([
+      ['null', null],
+      ['a string', 'Hello world'],
+      ['an array', [0, 1]],
+      ['a number', 0],
+      ['false', false],
+    ])(
+      'returns abstract: null for an index that is %s, beside a reconstructed one',
+      async (_label, index) => {
+        routeFetch({
+          '/works': () =>
+            jsonResponse({
+              meta: { count: 2, per_page: 25, next_cursor: null },
+              results: [
+                {
+                  id: 'W1',
+                  display_name: 'With',
+                  abstract_inverted_index: { Proteins: [0], matter: [1] },
+                },
+                { id: 'W2', display_name: 'Without', abstract_inverted_index: index },
+              ],
+            }),
+        });
+
+        const service = await getService();
+        const result = await service.search(
+          { entityType: 'works', select: ['abstract'] },
+          createMockContext(),
+        );
+
+        expect(result.results).toEqual([
+          { id: 'W1', display_name: 'With', abstract: 'Proteins matter' },
+          { id: 'W2', display_name: 'Without', abstract: null },
+        ]);
+      },
+    );
+
+    it.each([
+      [['abstract']],
+      [['abstract_inverted_index']],
+      [['*']],
+      [['abstract', 'author_list']],
+    ])('returns abstract: null on an id lookup selecting %j', async (select) => {
+      routeFetch({
+        '/works/W4323655724': () =>
+          jsonResponse({
+            id: 'https://openalex.org/W4323655724',
+            display_name: 'No abstract',
+            abstract_inverted_index: null,
+          }),
+      });
+
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', id: 'W4323655724', select },
+        createMockContext(),
+      );
+
+      expect(result.results).toEqual([
+        {
+          id: 'https://openalex.org/W4323655724',
+          display_name: 'No abstract',
+          abstract: null,
+        },
+      ]);
+    });
+
+    it('adds no abstract to a record OpenAlex sent without the index', async () => {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({
+            meta: { count: 1, per_page: 25, next_cursor: null },
+            results: [{ id: 'W1', display_name: 'Unselected', doi: null }],
+          }),
+      });
+
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', select: ['doi'] },
+        createMockContext(),
+      );
+
+      expect(result.results).toEqual([{ id: 'W1', display_name: 'Unselected', doi: null }]);
     });
   });
 
@@ -4287,7 +4889,6 @@ describe('OpenAlexService', () => {
       ['works', 'authorships.countries'],
       ['works', 'authorships.institutions.country_code'],
       ['works', 'institutions.country_code'],
-      ['works', 'institution_assertions.country_code'],
       ['authors', 'affiliations.institution.country_code'],
       ['authors', 'last_known_institutions.country_code'],
       ['sources', 'country_code'],
@@ -6560,8 +7161,40 @@ describe('OpenAlexService', () => {
         const { isBooleanGroupBy } = await import('@/services/openalex/openalex-service.js');
         expect(isBooleanGroupBy(field)).toBe(true);
         expect(isBooleanGroupBy(`${field}:include_unknown`)).toBe(true);
+        expect(isBooleanGroupBy(`${field}:known`)).toBe(true);
       },
     );
+
+    /**
+     * A single boolean or fixed-bucket field comes back whole whatever `per_page` says — `is_oa`,
+     * `has_doi`, `mag_only`, `version`, and the continent fields were each sent a `per_page` of 1
+     * or 2 and returned every bucket (live, 2026-12-14) — so no group is omitted. (gh #164)
+     */
+    it.each([
+      ['is_oa', true],
+      ['mag_only:include_unknown', true],
+      ['version', true],
+      ['best_open_version:include_unknown', true],
+      ['recipient_countries.continent', true],
+      ['type', false],
+      ['publication_year:include_unknown', false],
+      ['primary_location.version', false],
+      ['is_oa,type', false],
+      ['version,version', false],
+    ])('reads whether one page holds every group of %s as %s (gh #164)', async (groupBy, every) => {
+      const { parseGroupBy, returnsEveryGroup } = await import(
+        '@/services/openalex/openalex-service.js'
+      );
+      expect(returnsEveryGroup(parseGroupBy(groupBy, false))).toBe(every);
+    });
+
+    it('reads the :include_unknown suffix in any letter case, as OpenAlex does', async () => {
+      const { parseGroupBy } = await import('@/services/openalex/openalex-service.js');
+      expect(parseGroupBy('language:INCLUDE_UNKNOWN,type', false)).toEqual([
+        { field: 'language', includeUnknown: true },
+        { field: 'type', includeUnknown: false },
+      ]);
+    });
 
     it.each([
       'publication_year',
@@ -6584,6 +7217,8 @@ describe('OpenAlexService', () => {
       ['works', 'mag_only'],
       ['works', 'open_access.any_repository_has_fulltext:include_unknown'],
       ['sources', 'is_in_doaj'],
+      ['works', 'has_ai_disclosure'],
+      ['awards', 'has_proposal'],
     ] as const)(
       'sends no cursor for %s boolean %s under order "key" (gh #123)',
       async (entityType, groupBy) => {
@@ -6595,6 +7230,76 @@ describe('OpenAlexService', () => {
         expect(lastFetchUrl().searchParams.has('cursor')).toBe(false);
       },
     );
+
+    /**
+     * Every field OpenAlex answers with all of its buckets on one count-descending page whatever
+     * `cursor` or `per_page` says: each was sent `cursor=*` with a `per_page` below its bucket
+     * count and came back whole, in count order, with `next_cursor: null` (live, 2026-12-14). No
+     * parameter gives them key order, so no cursor is sent. (gh #164)
+     */
+    const FIXED_BUCKET_FIELDS_LIVE = [
+      ['works', 'version'],
+      ['works', 'best_open_version'],
+      ['works', 'authorships.institutions.continent'],
+      ['works', 'institutions.continent'],
+      ['authors', 'last_known_institutions.continent'],
+      ['sources', 'continent'],
+      ['institutions', 'continent'],
+      ['publishers', 'continent'],
+      ['funders', 'continent'],
+      ['awards', 'institution_awarded.continent'],
+      ['awards', 'recipient_countries.continent'],
+    ] as const;
+
+    it.each(FIXED_BUCKET_FIELDS_LIVE)(
+      'sends no cursor for %s fixed-bucket %s under order "key" or a caller cursor (gh #164)',
+      async (entityType, field) => {
+        vi.mocked(globalThis.fetch).mockImplementation(async () =>
+          Response.json({ meta: { count: 0 }, group_by: [] }),
+        );
+        const service = await getService();
+        // `:known` is OpenAlex's deprecated spelling of a field with no unknown bucket.
+        for (const groupBy of [field, `${field}:include_unknown`, `${field}:known`]) {
+          for (const ask of [
+            { order: 'key' },
+            { cursor: 'IjE0MDAi' },
+            { order: 'count', cursor: 'IjE0MDAi' },
+            { order: 'key', cursor: '*' },
+          ] as const) {
+            await service.analyze({ entityType, groupBy, ...ask }, createMockContext());
+            const { searchParams } = lastFetchUrl();
+            expect(searchParams.get('group_by')).toBe(groupBy);
+            expect(searchParams.has('cursor'), `${groupBy} ${JSON.stringify(ask)}`).toBe(false);
+            expect(searchParams.has('sort')).toBe(false);
+          }
+        }
+      },
+    );
+
+    it.each([
+      'primary_location.version',
+      'best_oa_location.version',
+      'locations.version',
+      'primary_topic.domain.id',
+      'publication_year',
+      'repository',
+      'journal',
+      'sustainable_development_goals.id',
+    ])('still walks %s by cursor, bare and with :include_unknown (gh #164)', async (field) => {
+      vi.mocked(globalThis.fetch).mockImplementation(async () =>
+        Response.json({ meta: { count: 0 }, group_by: [] }),
+      );
+      const service = await getService();
+      for (const groupBy of [field, `${field}:include_unknown`]) {
+        for (const [ask, sent] of [
+          [{ order: 'key' }, '*'],
+          [{ cursor: 'IjE0MDAi' }, 'IjE0MDAi'],
+        ] as const) {
+          await service.analyze({ entityType: 'works', groupBy, ...ask }, createMockContext());
+          expect(lastFetchUrl().searchParams.get('cursor')).toBe(sent);
+        }
+      }
+    });
 
     it.each(['oa_status', 'apc_paid.value_usd', 'authorships.institutions.country_code'])(
       'still sends cursor=* for non-boolean %s under order "key" (gh #123)',
@@ -6880,6 +7585,10 @@ describe('OpenAlexService', () => {
       ['type,is_oa', 'key', undefined, 'key:asc', null],
       ['is_oa,type', 'key', undefined, 'key:asc', null],
       ['type,oa_status', undefined, 'IjE0MDAi', null, 'IjE0MDAi'],
+      // OpenAlex refuses both of these with HTTP 400, and that refusal is the caller's answer.
+      ['is_oa', undefined, 'IjE0MDAi', null, 'IjE0MDAi'],
+      ['version,type', undefined, 'IjE0MDAi', null, 'IjE0MDAi'],
+      ['type,version', 'key', undefined, 'key:asc', null],
     ] as const)(
       'group_by %s with order %s and cursor %s sends sort %s and cursor %s',
       async (groupBy, order, cursor, sort, sentCursor) => {
@@ -9165,22 +9874,28 @@ describe('OpenAlexService', () => {
       });
     });
 
-    // --- A filter OpenAlex serves only on a paid plan (gh #114) ---
+    // --- A filter or sort OpenAlex serves only on a paid plan (gh #114, gh #168) ---
 
     /**
-     * OpenAlex answers a filter its paid plans gate — `created_date`, `updated_date`, and their
-     * `from_`/`to_` forms — with HTTP 429 `{"error":"Plan upgrade required", …}`. No wait clears a
-     * plan gate, so it fails on its one request under a reason and message of its own; every other
-     * 429 keeps the rate-limit handling. `CREATED_BODY` is a verbatim live capture (2026-10-18), and
-     * `planBody` rebuilds the same shape for the other clauses OpenAlex refused.
+     * OpenAlex refuses a filter on `created_date`, `updated_date`, or a `from_`/`to_` form of
+     * either, and a sort by `created_date` or `updated_date`, with `{"error":"Plan upgrade
+     * required", …}` — HTTP 403 since November 2026, 429 before. No wait clears a plan gate, so it
+     * fails on its one request under a reason and message of its own whichever status carries it;
+     * every other 429 keeps the rate-limit handling and every other 403 stays
+     * `upstream_forbidden`. `CREATED_BODY` and `SORT_BODY` are verbatim live captures (2026-12-14),
+     * and `planBody` and `sortBody` rebuild their shapes for the other clauses OpenAlex refused.
      */
-    describe('plan-gated filters (gh #114)', () => {
+    describe('plan-gated filters and sorts (gh #114, gh #168)', () => {
       const CREATED_BODY =
         '{"error":"Plan upgrade required","message":"The \\"from_created_date:2026-10-01\\" filter is part of daily sync, which comes with the Member+ and Partner plans. See https://help.openalex.org/access/sync/ for details."}';
       const CREATED_MESSAGE =
         "The `from_created_date` filter needs a paid OpenAlex plan, which this server's OpenAlex access does not include.";
+      const SORT_BODY =
+        '{"error":"Plan upgrade required","message":"Sorting by \\"updated_date:desc\\" is part of daily sync, which comes with the Member+ and Partner plans. See https://help.openalex.org/access/sync/ for details."}';
+      const SORT_MESSAGE =
+        "Sorting by `updated_date` needs a paid OpenAlex plan, which this server's OpenAlex access does not include.";
       const UNNAMED_MESSAGE =
-        "A filter in this request needs a paid OpenAlex plan, which this server's OpenAlex access does not include.";
+        "A filter or sort in this request needs a paid OpenAlex plan, which this server's OpenAlex access does not include.";
 
       /** The upstream body for a plan-gated filter `clause`, as OpenAlex words it. */
       function planBody(clause: string): string {
@@ -9190,8 +9905,16 @@ describe('OpenAlexService', () => {
         });
       }
 
-      function status429(body: string): Response {
-        return new Response(body, { status: 429, statusText: 'Too Many Requests' });
+      /** The upstream body for a plan-gated sort `clause`, as OpenAlex words it. */
+      function sortBody(clause: string): string {
+        return JSON.stringify({
+          error: 'Plan upgrade required',
+          message: `Sorting by "${clause}" is part of daily sync, which comes with the Member+ and Partner plans. See https://help.openalex.org/access/sync/ for details.`,
+        });
+      }
+
+      function refusal(status: number, body: string): Response {
+        return new Response(body, { status });
       }
 
       interface Failure {
@@ -9201,103 +9924,168 @@ describe('OpenAlexService', () => {
       }
 
       /** Run a works search under fake timers, so a retried failure settles without real waits. */
-      async function failSearch(filters: Record<string, string>): Promise<Failure> {
+      async function failSearch(params: {
+        filters?: Record<string, string>;
+        sort?: string;
+      }): Promise<Failure> {
         vi.useFakeTimers();
         const service = await getService();
-        const outcome = service.search({ entityType: 'works', filters }, createMockContext()).then(
-          () => {
-            throw new Error('expected the search to fail');
-          },
-          (error: unknown) => error as Failure,
-        );
+        const outcome = service
+          .search({ entityType: 'works', ...params }, createMockContext())
+          .then(
+            () => {
+              throw new Error('expected the search to fail');
+            },
+            (error: unknown) => error as Failure,
+          );
         await vi.runAllTimersAsync();
         return outcome;
       }
 
-      it('fails on its one request under its own reason and message, keeping the body', async () => {
-        routeFetch({ '/works': () => status429(CREATED_BODY) });
+      /**
+       * The body decides, so each case runs on the status OpenAlex sends and the one it used to.
+       */
+      describe.each([403, 429])('on HTTP %i', (status) => {
+        it('fails on its one request under its own reason and message, keeping the body', async () => {
+          routeFetch({ '/works': () => refusal(status, CREATED_BODY) });
 
-        const error = await failSearch({ from_created_date: '2026-10-01' });
+          const error = await failSearch({ filters: { from_created_date: '2026-10-01' } });
 
-        expect(error).toMatchObject({
-          code: JsonRpcErrorCode.Forbidden,
-          message: CREATED_MESSAGE,
-          data: {
-            reason: 'upstream_plan_required',
-            retryable: false,
-            statusCode: 429,
-            upstreamError: 'Plan upgrade required',
-            upstreamMessage: JSON.parse(CREATED_BODY).message,
-            responseBody: CREATED_BODY,
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.Forbidden,
+            message: CREATED_MESSAGE,
+            data: {
+              reason: 'upstream_plan_required',
+              retryable: false,
+              statusCode: status,
+              upstreamError: 'Plan upgrade required',
+              upstreamMessage: JSON.parse(CREATED_BODY).message,
+              responseBody: CREATED_BODY,
+            },
+          });
+          expect(error.data).not.toHaveProperty('retryAttempts');
+          expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+          expect(lastFetchUrl().searchParams.get('filter')).toBe('from_created_date:2026-10-01');
+        });
+
+        it.each([
+          ['from_created_date', 'from_created_date:2026-10-01T00:00:00+00:00'],
+          ['to_created_date', 'to_created_date:2026-10-01'],
+          ['from_updated_date', 'from_updated_date:2026-10-01T00:00:00+00:00'],
+          ['to_updated_date', 'to_updated_date:2026-10-01'],
+          ['created_date', 'created_date:2026-10-01'],
+          ['updated_date', 'updated_date:2026-10-01'],
+          ['from-created-date', 'from-created-date:2026-10-01'],
+        ])('names %s, the filter the upstream message refused', async (key, clause) => {
+          routeFetch({ '/works': () => refusal(status, planBody(clause)) });
+
+          const error = await failSearch({ filters: { [key]: clause.slice(key.length + 1) } });
+
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.Forbidden,
+            message: CREATED_MESSAGE.replace('from_created_date', key),
+            data: { reason: 'upstream_plan_required', retryable: false },
+          });
+          expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        });
+
+        it.each([
+          ['-updated_date', 'updated_date:desc', 'updated_date:desc', 'updated_date'],
+          ['created_date', 'created_date', 'created_date', 'created_date'],
+          [
+            '-cited_by_count,created_date',
+            'cited_by_count:desc,created_date',
+            'created_date',
+            'created_date',
+          ],
+          ['-updated-date', 'updated-date:desc', 'updated-date:desc', 'updated-date'],
+        ])(
+          'names the sort refused for sort: "%s", not a filter',
+          async (sort, sent, clause, field) => {
+            routeFetch({ '/works': () => refusal(status, sortBody(clause)) });
+
+            const error = await failSearch({ sort });
+
+            expect(lastFetchUrl().searchParams.get('sort')).toBe(sent);
+            expect(error).toMatchObject({
+              code: JsonRpcErrorCode.Forbidden,
+              message: SORT_MESSAGE.replace('updated_date', field),
+              data: { reason: 'upstream_plan_required', retryable: false, statusCode: status },
+            });
+            expect(error.message).not.toMatch(/filter/i);
+            expect(globalThis.fetch).toHaveBeenCalledTimes(1);
           },
+        );
+
+        it.each([
+          ['no message', JSON.stringify({ error: 'Plan upgrade required' })],
+          [
+            'a message in another shape',
+            JSON.stringify({
+              error: 'Plan upgrade required',
+              message: 'Daily sync comes with the Member+ and Partner plans.',
+            }),
+          ],
+          ['a filter whose name is not a field name', planBody('x\n# Forged heading:2026-10-01')],
+          ['a filter whose name holds a backtick', planBody('a`b:2026-10-01')],
+          ['a sort whose name is not a field name', sortBody('x\n# Forged heading:desc')],
+        ])('names neither a filter nor a sort on %s', async (_label, body) => {
+          routeFetch({ '/works': () => refusal(status, body) });
+
+          const error = await failSearch({ filters: { from_created_date: '2026-10-01' } });
+
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.Forbidden,
+            message: UNNAMED_MESSAGE,
+            data: { reason: 'upstream_plan_required', retryable: false, responseBody: body },
+          });
+          expect(globalThis.fetch).toHaveBeenCalledTimes(1);
         });
-        expect(error.data).not.toHaveProperty('retryAttempts');
-        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-        expect(lastFetchUrl().searchParams.get('filter')).toBe('from_created_date:2026-10-01');
+
+        it('still classifies a body cut to the capture limit, and names its filter', async () => {
+          const value = Array.from(
+            { length: 60 },
+            (_, i) => `2026-10-${String(i).padStart(2, '0')}`,
+          ).join('|');
+          const body = planBody(`from_created_date:${value}`);
+          routeFetch({ '/works': () => refusal(status, body) });
+
+          const error = await failSearch({ filters: { from_created_date: value } });
+
+          expect(error).toMatchObject({
+            code: JsonRpcErrorCode.Forbidden,
+            message: CREATED_MESSAGE,
+            data: { reason: 'upstream_plan_required', upstreamError: 'Plan upgrade required' },
+          });
+          // The framework keeps the head and tail of an over-limit body; the cut is what reaches
+          // us.
+          expect(error.data.responseBody).toMatch(/^\{"error":"Plan upgrade required".*elided\]…/s);
+          expect(body.length).toBeGreaterThan(String(error.data.responseBody).length);
+          expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        });
       });
 
+      /** The other 403 bodies OpenAlex's API proxy sends, and one that only mentions a plan. */
       it.each([
-        ['from_created_date', 'from_created_date:2026-10-01T00:00:00+00:00'],
-        ['to_created_date', 'to_created_date:2026-10-01'],
-        ['from_updated_date', 'from_updated_date:2026-10-01T00:00:00+00:00'],
-        ['to_updated_date', 'to_updated_date:2026-10-01'],
-        ['created_date', 'created_date:2026-10-01'],
-        ['updated_date', 'updated_date:2026-10-01'],
-      ])('names %s, the filter the upstream message refused', async (key, clause) => {
-        routeFetch({ '/works': () => status429(planBody(clause)) });
-
-        const error = await failSearch({ [key]: clause.slice(key.length + 1) });
-
-        expect(error).toMatchObject({
-          code: JsonRpcErrorCode.Forbidden,
-          message: CREATED_MESSAGE.replace('from_created_date', key),
-          data: { reason: 'upstream_plan_required', retryable: false },
-        });
-        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-      });
-
-      it.each([
-        ['no message', JSON.stringify({ error: 'Plan upgrade required' })],
         [
-          'a message in another shape',
-          JSON.stringify({
-            error: 'Plan upgrade required',
-            message: 'Daily sync comes with the Member+ and Partner plans.',
-          }),
+          'a key that is not activated',
+          { error: 'Forbidden', code: 'key_not_activated', message: 'Activate this API key.' },
         ],
-        ['a clause whose name is not a field name', planBody('x\n# Forged heading:2026-10-01')],
-        ['a clause whose name holds a backtick', planBody('a`b:2026-10-01')],
-      ])('falls back to an unnamed filter on %s', async (_label, body) => {
-        routeFetch({ '/works': () => status429(body) });
+        ['a blocked client', { error: 'Forbidden', message: 'Access denied.' }],
+        [
+          'a refusal whose message mentions a plan',
+          { error: 'Forbidden', message: 'Plan upgrade required for this endpoint.' },
+        ],
+      ])('keeps a 403 for %s on upstream_forbidden', async (_label, body) => {
+        routeFetch({ '/works': () => refusal(403, JSON.stringify(body)) });
 
-        const error = await failSearch({ from_created_date: '2026-10-01' });
-
-        expect(error).toMatchObject({
-          code: JsonRpcErrorCode.Forbidden,
-          message: UNNAMED_MESSAGE,
-          data: { reason: 'upstream_plan_required', retryable: false, responseBody: body },
-        });
-        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
-      });
-
-      it('still classifies a body cut to the capture limit, and names its filter', async () => {
-        const value = Array.from(
-          { length: 60 },
-          (_, i) => `2026-10-${String(i).padStart(2, '0')}`,
-        ).join('|');
-        const body = planBody(`from_created_date:${value}`);
-        routeFetch({ '/works': () => status429(body) });
-
-        const error = await failSearch({ from_created_date: value });
+        const error = await failSearch({ filters: { from_created_date: '2026-10-01' } });
 
         expect(error).toMatchObject({
           code: JsonRpcErrorCode.Forbidden,
-          message: CREATED_MESSAGE,
-          data: { reason: 'upstream_plan_required', upstreamError: 'Plan upgrade required' },
+          message: body.message,
+          data: { reason: 'upstream_forbidden', upstreamError: 'Forbidden' },
         });
-        // The framework keeps the head and tail of an over-limit body; the cut is what reaches us.
-        expect(error.data.responseBody).toMatch(/^\{"error":"Plan upgrade required".*elided\]…/s);
-        expect(body.length).toBeGreaterThan(String(error.data.responseBody).length);
         expect(globalThis.fetch).toHaveBeenCalledTimes(1);
       });
 
@@ -9318,9 +10106,9 @@ describe('OpenAlexService', () => {
           }),
         ],
       ])('keeps %s on the retried rate_limited reason', async (_label, body) => {
-        routeFetch({ '/works': () => status429(body) });
+        routeFetch({ '/works': () => refusal(429, body) });
 
-        const error = await failSearch({ from_created_date: '2026-10-01' });
+        const error = await failSearch({ filters: { from_created_date: '2026-10-01' } });
 
         expect(error).toMatchObject({
           code: JsonRpcErrorCode.RateLimited,
@@ -9330,15 +10118,41 @@ describe('OpenAlexService', () => {
         expect(globalThis.fetch).toHaveBeenCalledTimes(3);
       });
 
-      /** A loaded tool: its declared contract, and the call that runs the repro through it. */
+      /** The caller input a case has OpenAlex refuse. */
+      type GatedInput = { filters: Record<string, string> } | { sort: string };
+
+      /**
+       * A loaded tool: its declared contract, and the call that runs a refused input through it.
+       */
       interface LoadedTool {
-        call: () => ReturnType<typeof runToolContract>;
+        call: (gated: GatedInput) => ReturnType<typeof runToolContract>;
         errors: readonly ErrorContract[] | undefined;
       }
 
+      const FILTER_CASES: [string, number, GatedInput, string, string][] = [
+        [
+          'filter',
+          403,
+          { filters: { from_created_date: '2026-10-01' } },
+          CREATED_BODY,
+          CREATED_MESSAGE,
+        ],
+        [
+          'filter',
+          429,
+          { filters: { from_created_date: '2026-10-01' } },
+          CREATED_BODY,
+          CREATED_MESSAGE,
+        ],
+      ];
+      const SORT_CASES: typeof FILTER_CASES = [
+        ['sort', 403, { sort: '-updated_date' }, SORT_BODY, SORT_MESSAGE],
+        ['sort', 429, { sort: '-updated_date' }, SORT_BODY, SORT_MESSAGE],
+      ];
+
       /**
-       * Every tool that sends `filters` fails the same way, with its own contract's recovery on
-       * both surfaces. Each case answers the filtered request with the plan-gated 429 and any
+       * Every tool that sends `filters` or `sort` fails the same way, with its own contract's
+       * recovery on both surfaces. Each case answers the gated request with the refusal and any
        * request before it (the citation graph's seed lookup) as OpenAlex does. The tool module
        * loads before fake timers start, so a retry's backoff would run instead of stalling.
        */
@@ -9347,6 +10161,7 @@ describe('OpenAlexService', () => {
           name: string,
           gatedPath: string,
           routes: Record<string, (url: URL) => Response>,
+          cases: typeof FILTER_CASES,
           load: () => Promise<LoadedTool>,
         ]
       >([
@@ -9354,17 +10169,15 @@ describe('OpenAlexService', () => {
           'openalex_search_entities',
           '/works',
           {},
+          [...FILTER_CASES, ...SORT_CASES],
           async () => {
             const { searchEntitiesTool } = await import(
               '@/mcp-server/tools/definitions/search-entities.tool.js'
             );
             return {
               errors: searchEntitiesTool.errors,
-              call: () =>
-                runToolContract(searchEntitiesTool, {
-                  entity_type: 'works',
-                  filters: { from_created_date: '2026-10-01' },
-                }),
+              call: (gated) =>
+                runToolContract(searchEntitiesTool, { entity_type: 'works', ...gated }),
             };
           },
         ],
@@ -9372,17 +10185,18 @@ describe('OpenAlexService', () => {
           'openalex_analyze_trends',
           '/works',
           {},
+          FILTER_CASES,
           async () => {
             const { analyzeTrendsTool } = await import(
               '@/mcp-server/tools/definitions/analyze-trends.tool.js'
             );
             return {
               errors: analyzeTrendsTool.errors,
-              call: () =>
+              call: (gated) =>
                 runToolContract(analyzeTrendsTool, {
                   entity_type: 'works',
                   group_by: 'type',
-                  filters: { from_created_date: '2026-10-01' },
+                  ...gated,
                 }),
             };
           },
@@ -9391,17 +10205,18 @@ describe('OpenAlexService', () => {
           'openalex_resolve_name',
           '/autocomplete/works',
           {},
+          FILTER_CASES,
           async () => {
             const { resolveNameTool } = await import(
               '@/mcp-server/tools/definitions/resolve-name.tool.js'
             );
             return {
               errors: resolveNameTool.errors,
-              call: () =>
+              call: (gated) =>
                 runToolContract(resolveNameTool, {
                   query: 'cancer',
                   entity_type: 'works',
-                  filters: { from_created_date: '2026-10-01' },
+                  ...gated,
                 }),
             };
           },
@@ -9410,66 +10225,89 @@ describe('OpenAlexService', () => {
           'openalex_get_citation_graph',
           '/works',
           { '/works/W2741809807': () => jsonResponse({ id: 'https://openalex.org/W2741809807' }) },
+          [...FILTER_CASES, ...SORT_CASES],
           async () => {
             const { getCitationGraphTool } = await import(
               '@/mcp-server/tools/definitions/citation-graph.tool.js'
             );
             return {
               errors: getCitationGraphTool.errors,
-              call: () =>
+              call: (gated) =>
                 runToolContract(getCitationGraphTool, {
                   seed_id: 'W2741809807',
                   direction: 'cites',
-                  filters: { from_created_date: '2026-10-01' },
+                  ...gated,
                 }),
             };
           },
         ],
-      ])('on %s', (_name, gatedPath, routes, load) => {
-        it('fails on one gated request with the contract recovery on both surfaces', async () => {
-          routeFetch({ ...routes, [gatedPath]: () => status429(CREATED_BODY) });
-          await getService();
-          const { errors, call } = await load();
+      ])('on %s', (_name, gatedPath, routes, cases, load) => {
+        it('declares the refusal under the inputs the tool has, with what to use instead', async () => {
+          const { errors } = await load();
+          const entry = errors?.find((e) => e.reason === 'upstream_plan_required');
+          const takesSort = cases.some(([input]) => input === 'sort');
 
-          vi.useFakeTimers();
-          const pending = call();
-          await vi.runAllTimersAsync();
-          const result = await pending;
-
-          const gatedCalls = vi
-            .mocked(globalThis.fetch)
-            .mock.calls.filter(([input]) => new URL(String(input)).pathname === gatedPath);
-          expect(gatedCalls).toHaveLength(1);
-          expect(globalThis.fetch).toHaveBeenCalledTimes(Object.keys(routes).length + 1);
-
-          const recovery = errors?.find((e) => e.reason === 'upstream_plan_required')?.recovery;
-          expect(recovery).toMatch(/publication_date/);
-          expect(result.isError).toBe(true);
-          const { error } = result.structuredContent as { error: ErrorEnvelope };
-          expect(error).toMatchObject({
-            code: JsonRpcErrorCode.Forbidden,
-            message: CREATED_MESSAGE,
-            data: {
-              reason: 'upstream_plan_required',
-              retryable: false,
-              recovery: { hint: recovery },
-              upstreamError: 'Plan upgrade required',
-              upstreamMessage: JSON.parse(CREATED_BODY).message,
-            },
-          });
-          // The raw body stays on the server; its two fields above are what the client receives.
-          expect(error.data).not.toHaveProperty('body');
-          expect(error.data).not.toHaveProperty('responseBody');
-
-          // The text a client reads, through a CommonMark parse.
-          const text = renderedText(
-            (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n'),
+          expect(entry).toMatchObject({ code: JsonRpcErrorCode.Forbidden, retryable: false });
+          expect(entry?.when).toContain('HTTP 403');
+          expect(entry?.when).not.toContain('429');
+          for (const text of [entry?.when, entry?.recovery]) {
+            expect(text).toMatch(/filter/i);
+            expect(/\bsort/i.test(text ?? '')).toBe(takesSort);
+          }
+          // OpenAlex names only the first gated clause, so the recovery lists every field to drop:
+          // a caller who sent `from_created_date` and `to_updated_date` is refused once, not twice.
+          expect(entry?.recovery).toContain(
+            'Drop every filter on created_date, updated_date, or a from_/to_ form of either',
           );
-          expect(text).toContain(`Error: ${CREATED_MESSAGE}`);
-          expect(text).toContain(`Recovery: ${recovery}`);
-          expect(text).toContain('(reason upstream_plan_required · not retryable)');
-          expect(text).not.toMatch(/Wait several seconds|failed after/);
         });
+
+        it.each(cases)(
+          'fails a gated %s on one HTTP %i with the contract recovery on both surfaces',
+          async (_input, status, gated, body, message) => {
+            routeFetch({ ...routes, [gatedPath]: () => refusal(status, body) });
+            await getService();
+            const { errors, call } = await load();
+
+            vi.useFakeTimers();
+            const pending = call(gated);
+            await vi.runAllTimersAsync();
+            const result = await pending;
+
+            const gatedCalls = vi
+              .mocked(globalThis.fetch)
+              .mock.calls.filter(([input]) => new URL(String(input)).pathname === gatedPath);
+            expect(gatedCalls).toHaveLength(1);
+            expect(globalThis.fetch).toHaveBeenCalledTimes(Object.keys(routes).length + 1);
+
+            const recovery = errors?.find((e) => e.reason === 'upstream_plan_required')?.recovery;
+            expect(recovery).toMatch(/publication_date/);
+            expect(result.isError).toBe(true);
+            const { error } = result.structuredContent as { error: ErrorEnvelope };
+            expect(error).toMatchObject({
+              code: JsonRpcErrorCode.Forbidden,
+              message,
+              data: {
+                reason: 'upstream_plan_required',
+                retryable: false,
+                recovery: { hint: recovery },
+                upstreamError: 'Plan upgrade required',
+                upstreamMessage: JSON.parse(body).message,
+              },
+            });
+            // The raw body stays on the server; its two fields above are what the client receives.
+            expect(error.data).not.toHaveProperty('body');
+            expect(error.data).not.toHaveProperty('responseBody');
+
+            // The text a client reads, through a CommonMark parse.
+            const text = renderedText(
+              (result.content ?? []).map((block) => ('text' in block ? block.text : '')).join('\n'),
+            );
+            expect(text).toContain(`Error: ${message}`);
+            expect(text).toContain(`Recovery: ${recovery}`);
+            expect(text).toContain('(reason upstream_plan_required · not retryable)');
+            expect(text).not.toMatch(/Wait several seconds|failed after/);
+          },
+        );
       });
     });
 
@@ -11282,41 +12120,153 @@ describe('OpenAlexService', () => {
         'sustainable_development_goals_aurora was removed on 2 November 2026 (deprecated since October 2026). Use sustainable_development_goals. See https://help.openalex.org/api/deprecations/',
     };
 
-    it('surfaces OpenAlex retirement guidance for dotted volume.id on a works lookup', async () => {
+    /**
+     * OpenAlex as a key with a spent daily budget meets it: every list request is refused with the
+     * budget 429 before `select` is read, while a by-ID request is free and validated as usual.
+     * `<head>,_probe` answers `probed`; any other by-ID `select` answers `rejected`. Returns every
+     * URL asked for. (gh #167)
+     */
+    function spendBudget(
+      head: string,
+      rejected: Record<string, string>,
+      probed: Record<string, string>,
+    ): URL[] {
       const urls: URL[] = [];
       vi.mocked(globalThis.fetch).mockImplementation((input) => {
         const url = new URL(String(input));
         urls.push(url);
-        if (url.pathname === '/works/W2741809807') {
-          return Promise.resolve(jsonResponse(VOLUME_ID_400, 400));
+        if (/^\/[a-z]+$/.test(url.pathname)) {
+          return Promise.resolve(
+            jsonResponse(
+              {
+                error: 'Rate limit exceeded',
+                message:
+                  'Insufficient budget. This request costs $0.0001 but you only have $0 remaining. Resets at midnight UTC.',
+              },
+              429,
+            ),
+          );
         }
-        if (url.pathname === '/works' && url.searchParams.get('select') === 'volume,_probe') {
-          return Promise.resolve(jsonResponse(VOLUME_RETIRED_400, 400));
-        }
-        return Promise.reject(new Error(`unexpected fetch: ${url.href}`));
+        return Promise.resolve(
+          jsonResponse(
+            url.searchParams.get('select') === `${head},_probe` ? probed : rejected,
+            400,
+          ),
+        );
+      });
+      return urls;
+    }
+
+    /** The probe repeats the path of the request OpenAlex rejected, byte for byte. (gh #167) */
+    it.each<[entityType: EntityType, id: string, path: string]>([
+      ['works', 'W2741809807', '/works/W2741809807'],
+      ['works', '10.7717/peerj.4375', '/works/doi:10.7717/peerj.4375'],
+      ['works', '10.1000/a#b?c', '/works/doi:10.1000/a%23b%3Fc'],
+      ['works', 'pmid:29456894', '/works/pmid:29456894'],
+      ['works', '1706.03762', '/works/doi:10.48550/arXiv.1706.03762'],
+      ['authors', '0000-0001-6187-6610', '/authors/orcid:0000-0001-6187-6610'],
+    ])(
+      'surfaces retirement guidance looking up %s by %s with the daily budget spent',
+      async (entityType, id, path) => {
+        const urls = spendBudget('volume', VOLUME_ID_400, VOLUME_RETIRED_400);
+
+        const service = await getService();
+        const err = (await service
+          .search({ entityType, id, select: ['volume.id'] }, createMockContext())
+          .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
+
+        expect(urls.map((url) => url.pathname)).toEqual([path, path]);
+        expect(urls[1]?.searchParams.get('select')).toBe('volume,_probe');
+        expect(urls[1]?.searchParams.has('per_page')).toBe(false);
+        expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(err.message).toBe(VOLUME_RETIRED_400.message);
+        expect(err.message).not.toContain('Did you mean:');
+        expect(err.data).toMatchObject({
+          reason: 'upstream_invalid_params_other',
+          path,
+          upstreamError: VOLUME_RETIRED_400.error,
+          upstreamMessage: VOLUME_RETIRED_400.message,
+        });
+      },
+    );
+
+    it('surfaces removal guidance on a lookup with the daily budget spent', async () => {
+      const urls = spendBudget(
+        'sustainable_development_goals_aurora',
+        SDG_AURORA_ID_400,
+        SDG_AURORA_REMOVED_400,
+      );
+
+      const service = await getService();
+      await expect(
+        service.search(
+          {
+            entityType: 'works',
+            id: 'W2741809807',
+            select: ['sustainable_development_goals_aurora.id'],
+          },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        message: SDG_AURORA_REMOVED_400.message,
+        data: { reason: 'upstream_invalid_params_other' },
+      });
+      expect(urls).toHaveLength(2);
+    });
+
+    it.each(['foo.bar', 'host_venue.id'])(
+      'keeps upstream_invalid_params for %s, whose head is not retired, on a lookup',
+      async (dotted) => {
+        const head = dotted.slice(0, dotted.indexOf('.'));
+        const invalid = (field: string) => ({
+          error: 'Invalid query parameters error.',
+          message: `${field} is not a valid select field. Valid fields for select are: id, doi, title.`,
+        });
+        const urls = spendBudget(head, invalid(dotted), invalid(head));
+
+        const service = await getService();
+        const err = (await service
+          .search({ entityType: 'works', id: 'W2741809807', select: [dotted] }, createMockContext())
+          .catch((e) => e)) as { message: string; data: Record<string, unknown> };
+
+        expect(urls.map((url) => url.pathname)).toEqual([
+          '/works/W2741809807',
+          '/works/W2741809807',
+        ]);
+        expect(err.message).toContain(`${dotted} is not a valid select field.`);
+        expect(err.data).toMatchObject({ reason: 'upstream_invalid_params' });
+      },
+    );
+
+    /** A list request, the funder-DOI lookup among them, probes its list with one record. */
+    it.each<[label: string, params: { entityType: EntityType; id?: string }, path: string]>([
+      ['a works list', { entityType: 'works' }, '/works'],
+      [
+        'a funder looked up by its registry DOI',
+        { entityType: 'funders', id: '10.13039/501100000780' },
+        '/funders',
+      ],
+    ])('probes the list with per_page=1 for %s', async (_label, params, path) => {
+      const urls: URL[] = [];
+      vi.mocked(globalThis.fetch).mockImplementation((input) => {
+        const url = new URL(String(input));
+        urls.push(url);
+        const probe = url.searchParams.get('select') === 'volume,_probe';
+        return Promise.resolve(jsonResponse(probe ? VOLUME_RETIRED_400 : VOLUME_ID_400, 400));
       });
 
       const service = await getService();
-      const err = (await service
-        .search(
-          { entityType: 'works', id: 'W2741809807', select: ['volume.id'] },
-          createMockContext(),
-        )
-        .catch((e) => e)) as { code: unknown; message: string; data: Record<string, unknown> };
-
-      expect(urls).toHaveLength(2);
-      expect(urls[1]?.pathname).toBe('/works');
-      expect(urls[1]?.searchParams.get('select')).toBe('volume,_probe');
-      expect(urls[1]?.searchParams.get('per_page')).toBe('1');
-      expect(err.code).toBe(JsonRpcErrorCode.InvalidParams);
-      expect(err.message).toBe(VOLUME_RETIRED_400.message);
-      expect(err.message).not.toContain('Did you mean:');
-      expect(err.data).toMatchObject({
-        reason: 'upstream_invalid_params_other',
-        path: '/works/W2741809807',
-        upstreamError: VOLUME_RETIRED_400.error,
-        upstreamMessage: VOLUME_RETIRED_400.message,
+      await expect(
+        service.search({ ...params, select: ['volume.id'] }, createMockContext()),
+      ).rejects.toMatchObject({
+        message: VOLUME_RETIRED_400.message,
+        data: { reason: 'upstream_invalid_params_other' },
       });
+
+      expect(urls.map((url) => url.pathname)).toEqual([path, path]);
+      const { searchParams: sent } = urls[1] as URL;
+      sent.delete('api_key');
+      expect(Object.fromEntries(sent)).toEqual({ select: 'volume,_probe', per_page: '1' });
     });
 
     it('surfaces removal guidance for sustainable_development_goals_aurora.id and future retired fields', async () => {

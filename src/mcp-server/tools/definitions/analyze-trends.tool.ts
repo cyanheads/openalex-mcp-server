@@ -19,9 +19,13 @@ import {
   worksViewParts,
 } from '@/mcp-server/tools/works-view-input.js';
 import {
+  type GroupByField,
   getOpenAlexService,
+  groupByFieldName,
+  isBooleanGroupBy,
   parseGroupBy,
   resolveGroupOrder,
+  returnsEveryGroup,
 } from '@/services/openalex/openalex-service.js';
 import {
   CORPUS_VALUES,
@@ -39,6 +43,10 @@ const COUNTRIES_CAP_NOTICE =
 /** Upstream cursors can wrap even after a short page; callers own the stopping decision. */
 const KEY_ORDER_GUIDANCE =
   "OpenAlex can wrap a key-ordered walk to earlier groups. Stop when a page's first key repeats an earlier key, or when a page is short or empty.";
+
+/** Disclosure for a `cursor` on a field OpenAlex serves whole (see `resolveGroupOrder`). */
+const CURSOR_NOT_APPLIED_NOTICE =
+  '`cursor` was not applied: OpenAlex returns every group of this group_by on one page, in count order, so there is no further page.';
 
 /**
  * One aggregation group's own fields, built fresh for each nesting level of the output schema so
@@ -148,10 +156,10 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     {
       reason: 'upstream_plan_required',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'A filter is one OpenAlex serves only on a paid plan — created_date, updated_date, or a from_/to_ form of either (HTTP 429 "Plan upgrade required").',
+      when: 'A filter is one OpenAlex serves only on a paid plan — created_date, updated_date, or a from_/to_ form of either (HTTP 403 "Plan upgrade required").',
       retryable: false,
       recovery:
-        'Drop the plan-gated filter and rerun; retrying it unchanged will not succeed. To bound works by date, filter on publication_date, from_publication_date, or to_publication_date, which need no paid plan.',
+        'Drop every filter on created_date, updated_date, or a from_/to_ form of either, then rerun; retrying unchanged will not succeed. To bound works by date, filter on publication_date, from_publication_date, or to_publication_date, which need no paid plan.',
       thrownBy: 'service',
     },
     {
@@ -191,7 +199,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     {
       reason: 'comma_in_filter_value',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, parsed_longest_name, biblio fields) are exempt: a comma there is sent quoted, as part of the phrase.',
+      when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, parsed_longest_name, biblio fields, raw_type fields such as locations.raw_type, and on awards funder_scheme and lead_investigator.affiliation.country) are exempt, as are lead_investigator.given_name, lead_investigator.family_name, and lead_investigator.affiliation.name on awards: a comma there is sent quoted, as part of the phrase.',
       recovery:
         'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search.',
       thrownBy: 'service',
@@ -199,7 +207,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     {
       reason: 'invalid_range_in_filter_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A numeric filter (publication_year, cited_by_count, fwci, and the other count, year, and score fields) holds a range OpenAlex cannot read: a negative bound, a reversed range (high bound first), a "!" before a comparison or an open range, a bound that is not a plain decimal, or two comparisons ANDed in one value.',
+      when: 'A numeric filter (publication_year, cited_by_count, fwci, and the other count, year, and score fields) holds a range OpenAlex cannot read: a negative bound, a reversed range (high bound first), a "!" before a comparison or an open range on most numeric fields, a bound that is not a plain decimal, or two comparisons ANDed in one value.',
       recovery:
         'Write the bound as a non-negative decimal number: >=N, <=N, >N, <N, a..b, a.., or ..b, low bound first. "!" negates only an exact value or a closed range a..b.',
       thrownBy: 'service',
@@ -223,7 +231,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     {
       reason: 'quote_in_filter_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter value sent to OpenAlex double-quoted holds a double quote inside its outer pair — a value the server quotes (a multi-word value on a field matched as whole text, or a value holding a comma on such a field or on a free-text search filter), or one the caller wrapped in double quotes on any filter but a free-text search.',
+      when: 'A filter value sent to OpenAlex double-quoted holds a double quote inside its outer pair — a value the server quotes (a multi-word value on a field matched as whole text, or a value holding a comma on any field that takes one), or one the caller wrapped in double quotes on any filter but a free-text search.',
       recovery:
         'Remove the double quote from the value; a phrase is matched without quoting its own text.',
       thrownBy: 'service',
@@ -314,7 +322,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     filters: filtersInput({ nativeString: false })
       .optional()
       .describe(
-        'Filter record object, using the same value syntax as openalex_search_entities; native string input is unavailable here. Narrows the population before aggregation. On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, geo.city, raw_affiliation_strings) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. For full-text within filters, use abstract.search, title.search, or default.search — there is no bare \'search\' filter key. Example: group works by year filtered to a specific topic.',
+        'Filter record object, using the same value syntax as openalex_search_entities; native string input is unavailable here. Narrows the population before aggregation. On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, geo.city, raw_affiliation_strings, locations.raw_type, and on awards funder_scheme and lead_investigator.affiliation.country) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and it cannot contain a double quote of its own), "!" and "|" included, but cannot be ANDed with "+" in the same field. lead_investigator.affiliation.country holds each funder\'s own spelling and is never converted: OR the spellings ("United States|UNITED STATES|USA|US"). A value sent unquoted must have paired double quotes; balanced search phrases remain valid. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. For full-text within filters, use abstract.search, title.search, or default.search — there is no bare \'search\' filter key. Example: group works by year filtered to a specific topic.',
       ),
     corpus: optionalEnum(CORPUS_VALUES).describe(
       'Which works corpus to aggregate. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" counts only expansion works; "all" counts core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works only: another entity_type fails as works_only_input. A key-order `cursor` does not carry it: send the same value on every page.',
@@ -335,7 +343,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       .boolean()
       .default(false)
       .describe(
-        'Add a group for entities with no value for the grouped field — on every field of a multi-field group_by. Hidden by default unless a group_by field has the native ":include_unknown" suffix, which enables this setting for that field alone, even when the boolean is false; passing both adds the suffix once. That group carries `is_unknown: true`; OpenAlex keys it -111 or -111.0 on numeric fields; "unknown" on text fields, under order "key", and on entity-ID fields such as institutions and topics; an ID ending in /unknown on other ID fields (https://openalex.org/languages/unknown); and https://openalex.org/countries/UNKNOWN, upper case, on country-code fields — a sentinel, not a measured value. The key is not a filter value: passing -111 as a filter matches a numeric range, not the entities with no value. Boolean fields have no separate group — a missing value counts as false.',
+        'Add a group for entities with no value for the grouped field — on every field of a multi-field group_by. Hidden by default unless a group_by field has the native ":include_unknown" suffix, which enables this setting for that field alone, even when the boolean is false; passing both adds the suffix once. That group carries `is_unknown: true`; OpenAlex keys it -111 or -111.0 on numeric fields; "unknown" on text fields, under order "key", and on entity-ID fields such as institutions and topics; an ID ending in /unknown on other ID fields (https://openalex.org/languages/unknown); and https://openalex.org/countries/UNKNOWN, upper case, on country-code fields — a sentinel, not a measured value. The key is not a filter value: passing -111 as a filter matches a numeric range, not the entities with no value. Most boolean fields have no such group and count a missing value as false; others, such as works `mag_only` and `authorships.is_corresponding`, return one keyed "unknown".',
       ),
     per_page: pageSizeSchema(200)
       .default(200)
@@ -343,7 +351,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
         'Maximum groups per page, at every level: a multi-field group_by returns up to per_page top-level groups and up to per_page under each, so two fields can return per_page² groups and three per_page³ — size it to the cross-tab you need, since a large three-field page can time out upstream. Default 200 (the upstream cap); positive integers above 200 clamp to 200 with a notice unless OPENALEX_CLAMP_PER_PAGE=false restores rejection. A real top-N knob in count order without a cursor (the default) and under rank_by, which serves no further page either — reduce to return only the highest-ranked groups. Fixed-bucket fields (continent fields, works version and best_open_version, and booleans) ignore per_page and return all buckets on one page, which notice discloses.',
       ),
     order: optionalEnum(['count', 'key']).describe(
-      `Sort order for groups. Without a cursor, omit or pass "count" (default) to return the top-N groups by count descending — no further pages. Pass "key" to enumerate distinct values in key-ascending order with cursor pagination. With several group_by fields, either order applies at every level, and "key" orders every level by key on one page with no cursor and no continuation. Boolean fields keep count order even with "key" and do not support cursor pagination. A supplied cursor selects key order even if order is omitted or "count". Omit order with rank_by, which orders groups by its statistic; the two together fail before any request. ${KEY_ORDER_GUIDANCE}`,
+      `Sort order for groups. Without a cursor, omit or pass "count" (default) to return the top-N groups by count descending — no further pages. Pass "key" to enumerate distinct values in key-ascending order with cursor pagination. With several group_by fields, either order applies at every level, and "key" orders every level by key on one page with no cursor and no continuation. Fixed-bucket fields (continent fields, works version and best_open_version, and booleans) keep count order even with "key": every bucket is already on one page, and no cursor continues it. On any other field, a supplied cursor selects key order even if order is omitted or "count". Omit order with rank_by, which orders groups by its statistic; the two together fail before any request. ${KEY_ORDER_GUIDANCE}`,
     ),
     rank_by: z
       .object({
@@ -360,14 +368,14 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       })
       .optional()
       .describe(
-        "Rank groups by a statistic of a number field instead of by count, descending — sent as OpenAlex's sort=<field>.<stat>:desc, which applies at every level of a multi-field group_by. Every group at every level then carries metric: {name, value}, name being OpenAlex's key for the value (<stat>_<field>, dots as underscores: sum_cited_by_count). A ranked page has no continuation — it holds the top per_page groups at each level — so rank_by beside order or cursor fails before any request. mean and min let one entity decide a small group's value, so single-entity groups often lead. A group none of whose entities has a value gets null, which OpenAlex lists ahead of every value under mean and min (a mean of fwci by type leads with the types that have none) and after them under max; its sum is 0. Some fields OpenAlex does not aggregate at all — the summary_stats fields, and on works apc_paid.value_usd, citation_normalized_percentile.value, and cited_by_percentile_year.max, among others — and returns null on every group under mean, min, and max and 0 under sum; such a page comes back in key order, and the notice says it is not ranked. A continent group_by, or works version or best_open_version, gets no statistic at all, its groups in count order. OpenAlex refuses a field that is not numeric or not known, and any other statistic.",
+        "Rank groups by a statistic of a number field instead of by count, descending — sent as OpenAlex's sort=<field>.<stat>:desc, which applies at every level of a multi-field group_by. Every group at every level then carries metric: {name, value}, name being OpenAlex's key for the value (<stat>_<field>, dots as underscores: sum_cited_by_count). A ranked page has no continuation — it holds the top per_page groups at each level — so rank_by beside order or cursor fails before any request. mean and min let one entity decide a small group's value, so single-entity groups often lead. A group none of whose entities has a value gets null, which OpenAlex lists ahead of every value under mean and min (a mean of fwci by type leads with the types that have none) and after them under max; its sum is 0. Some fields OpenAlex does not aggregate at all — the summary_stats fields, and on works apc_paid.value_usd, citation_normalized_percentile.value, and cited_by_percentile_year.max, among others — and returns null on every group under mean, min, and max and 0 under sum; such a page comes back in key order (true, then false, on a boolean field), and the notice says it is not ranked. A continent group_by, or works version or best_open_version, gets no statistic at all, its groups in count order. OpenAlex refuses a field that is not numeric or not known, and any other statistic.",
       ),
     cursor: z
       .string()
       .min(1)
       .optional()
       .describe(
-        `Pagination cursor from a previous response. A supplied cursor selects key order even if order is omitted or "count". Pass the next_cursor from the previous response to advance, subject to the stop conditions below. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for the first page. A multi-field group_by takes no cursor; OpenAlex refuses one. A cursor does not carry \`corpus\`, \`include_pulled\`, or \`include_parts\`: send the values the first page used with every cursor. ${KEY_ORDER_GUIDANCE}`,
+        `Pagination cursor from a previous response. A supplied cursor selects key order even if order is omitted or "count". Pass the next_cursor from the previous response to advance, subject to the stop conditions below. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for the first page. A multi-field group_by takes no cursor, nor does a boolean field; OpenAlex refuses one. A cursor on a continent field or works version or best_open_version is not sent, and \`notice\` says so: every bucket is already on one page. A cursor does not carry \`corpus\`, \`include_pulled\`, or \`include_parts\`: send the values the first page used with every cursor. ${KEY_ORDER_GUIDANCE}`,
       ),
   }),
   output: z.object({
@@ -426,7 +434,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (count order, with the count-order truncation signal), when OpenAlex ignored per_page and returned all groups on a fixed-bucket field (naming both counts, with none omitted), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
+        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a `cursor` was not applied because the group_by has no further page (continent fields, works version and best_open_version), when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order, or true then false on a boolean field) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (its groups are then in count order), when OpenAlex ignored per_page and returned all groups on a fixed-bucket field (naming both counts, with none omitted; such a field never carries a truncation signal), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
       ),
     budget: z
       .object({
@@ -529,14 +537,15 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     if (filterRepairs) notices.push(filterRepairs);
 
     // An empty page on a `cursor` continuation means the key-ascending traversal already
-    // enumerated every group, so there is nothing left to remove or regroup. On a first call
-    // the same shape can still be an honest zero — including the all-values-unknown case,
-    // where `count` is nonzero but every matched entity is null for the grouped field.
+    // enumerated every group, so there is nothing left to remove or regroup. On a first call (`*`
+    // opens a walk), or beside a cursor that was not sent, the same shape can still be an honest
+    // zero — including the all-values-unknown case, where `count` is nonzero but every matched
+    // entity is null for the grouped field.
     // A notice is authored Markdown, so the caller text the echo repeats is escaped in it.
     if (result.groups.length === 0) {
       const criteria = escapeMarkdown(echo);
       notices.push(
-        input.cursor === undefined
+        input.cursor === undefined || input.cursor === '*' || order.kind === 'count'
           ? `No groups returned for ${criteria}. Try removing filters or grouping by a different field.`
           : `Pagination exhausted for ${criteria} — the previous page held the last group, so this one came back empty. Stop paging rather than removing filters or regrouping.`,
       );
@@ -558,10 +567,9 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
         }
         break;
       case 'count': {
-        const truncation =
-          fields.length > 1
-            ? nestedTruncationNotice(result.groups, pageSize.applied)
-            : topTruncationNotice(result.groups, pageSize.applied);
+        // Count order beside a caller's cursor means the service did not send it.
+        if (input.cursor !== undefined) notices.push(CURSOR_NOT_APPLIED_NOTICE);
+        const truncation = countTruncationNotice(result.groups, pageSize.applied, fields);
         if (truncation) notices.push(truncation);
         break;
       }
@@ -571,10 +579,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
           notices.push(
             `OpenAlex returned no ${escapeMarkdown(order.metricName)} for this group_by, so the groups are not ranked by it: they come back in count order, with no metric.`,
           );
-          const truncation =
-            fields.length > 1
-              ? nestedTruncationNotice(result.groups, pageSize.applied)
-              : topTruncationNotice(result.groups, pageSize.applied);
+          const truncation = countTruncationNotice(result.groups, pageSize.applied, fields);
           if (truncation) notices.push(truncation);
           break;
         }
@@ -583,7 +588,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
           pageSize.applied,
           order.metricName,
           order.stat,
-          fields.length > 1,
+          fields,
         );
         if (ranking) notices.push(ranking);
         break;
@@ -605,7 +610,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     // multi-field group_by.
     if (
       input.entity_type === 'works' &&
-      fields.some(({ field }) => field === 'authorships.countries')
+      fields.some(({ field }) => groupByFieldName(field) === 'authorships.countries')
     ) {
       notices.push(COUNTRIES_CAP_NOTICE);
     }
@@ -671,6 +676,21 @@ interface RenderGroup {
 }
 
 /**
+ * The truncation notice for a page in count order. Undefined when no level is full, and on a
+ * field whose one page holds every group, where a full page omits none.
+ */
+function countTruncationNotice(
+  groups: readonly RenderGroup[],
+  perPage: number,
+  fields: readonly GroupByField[],
+): string | undefined {
+  if (returnsEveryGroup(fields)) return;
+  return fields.length > 1
+    ? nestedTruncationNotice(groups, perPage)
+    : topTruncationNotice(groups, perPage);
+}
+
+/**
  * The count-order notice for a full single-field page. The omitted groups all have counts ≤ the
  * smallest group shown, so the gap is bounded even though OpenAlex exposes no total group count.
  */
@@ -720,7 +740,8 @@ function unrankedBy(groups: readonly RenderGroup[]): { value: number | null } | 
 
 /**
  * The heading's ranking clause: the statistic the groups are ranked by, or — when it does not
- * order them (`unrankedBy`) — that they are in key order and why. Empty for an unranked page.
+ * order them (`unrankedBy`) — that they are not ranked and why; the notice says what order they
+ * are in. Empty for a page without `rank_by`.
  */
 function rankingHeading(
   metricName: string | undefined,
@@ -730,8 +751,8 @@ function rankingHeading(
   const name = escapeMarkdown(metricName);
   if (unranked === undefined) return `, ranked by ${name}, descending`;
   return unranked.value === null
-    ? `, in key order (no group has a ${name} value)`
-    : `, in key order (every group has ${name} ${unranked.value})`;
+    ? `, not ranked (no group has a ${name} value)`
+    : `, not ranked (every group has ${name} ${unranked.value})`;
 }
 
 /** Every list nested under `groups`, at any depth. */
@@ -742,7 +763,8 @@ function nestedLists(groups: readonly RenderGroup[]): (readonly RenderGroup[])[]
 /**
  * The notice for a rank_by page. OpenAlex serves a ranked aggregation as one page — the top
  * `perPage` groups by the statistic at every level — so a full level omits lower-ranked groups,
- * bounded by the last value shown. A top level whose groups all lack the statistic is not ranked
+ * bounded by the last value shown, except on a true/false field, whose page holds every group
+ * (`returnsEveryGroup`). A top level whose groups all lack the statistic is not ranked
  * at all, nor is one whose groups all tie; a nested list of null groups is in key order too, and
  * under mean and min it can hold them ahead of groups that have a value. Undefined when nothing
  * needs saying.
@@ -752,19 +774,22 @@ function rankNotice(
   perPage: number,
   metricName: string,
   stat: RankStat,
-  multiField: boolean,
+  fields: readonly GroupByField[],
 ): string | undefined {
   const name = escapeMarkdown(metricName);
+  const multiField = fields.length > 1;
+  // OpenAlex returns an unranked true/false field as true, then false, which is not key order.
+  const trueFalse = fields.every(({ field }) => isBooleanGroupBy(field));
   const nullsFirst = NULLS_FIRST_STATS.has(stat);
   // Only `max` lists null groups after the values, so only there can an omitted group lack one.
   const orNull = stat === 'max' ? ' or null' : '';
-  const topFull = groups.length > 0 && groups.length === perPage;
+  const topFull = groups.length > 0 && groups.length === perPage && !returnsEveryGroup(fields);
   const advice = 'Narrow with `filters` or raise `per_page` (max 200).';
   const top = unrankedBy(groups);
   if (top?.value === null) {
     // A null parent has null children, so every nested level is unranked too.
     return joinNotices([
-      `OpenAlex returned no ${name} value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order.`,
+      `OpenAlex returned no ${name} value for any group on this page, so the groups are not ranked by it${trueFalse ? '' : ": they come back in OpenAlex's key order"}.`,
       nullsFirst && topFull
         ? `Under ${stat}, OpenAlex lists groups without a value ahead of every value, so groups that have one may follow past per_page (${perPage}). ${advice}`
         : 'No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.',
@@ -776,7 +801,7 @@ function rankNotice(
   const sentences: (string | undefined)[] = [];
   if (top !== undefined) {
     sentences.push(
-      `Every group on this page has ${name} = ${top.value}, so they tie and come back in OpenAlex's key order, not ranked by it.`,
+      `Every group on this page has ${name} = ${top.value}, so they tie and ${trueFalse ? 'are' : "come back in OpenAlex's key order,"} not ranked by it.`,
       top.value === 0 && stat === 'sum'
         ? 'OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total.'
         : undefined,

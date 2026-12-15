@@ -674,6 +674,31 @@ describe('resolveNameTool', () => {
       ],
       ['ROR URL', 'https://ror.org/013meh722', ror('https://ror.org/013meh722'), rorMiss],
       ['bare ROR', '013meh722', ror('013meh722'), rorMiss],
+      // URL spellings other than the canonical `https://` one (gh #172)
+      [
+        'http ORCID URL',
+        'http://orcid.org/0000-0001-9487-6983',
+        ['/authors/orcid:https://orcid.org/0000-0001-9487-6983'],
+        'No author in OpenAlex for ORCID',
+      ],
+      [
+        'dx.doi.org funder DOI URL',
+        'https://dx.doi.org/10.13039/100000001',
+        ['/funders?filter=ids.doi%3A10.13039%2F100000001&per_page=1'],
+        'No funder in OpenAlex for DOI',
+      ],
+      [
+        'PubMed URL with a fragment',
+        'https://pubmed.ncbi.nlm.nih.gov/21491125/#abstract',
+        ['/works/pmid:21491125'],
+        'No work in OpenAlex for PMID',
+      ],
+      [
+        'PMC URL with a query string',
+        'https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=reader',
+        ['/works/pmcid:PMC1234567'],
+        'No work in OpenAlex for PMCID',
+      ],
       [
         'funder DOI',
         '10.13039/100000001',
@@ -727,6 +752,51 @@ describe('resolveNameTool', () => {
         }
       },
     );
+
+    /**
+     * An `http://` ROR used to run a name search, which found the institution alone; it names the
+     * same three records its `https://` form does, and a look-alike host still names none.
+     * (gh #172)
+     */
+    it('returns every record an http:// ROR names, on both surfaces', async () => {
+      const names: Record<string, [id: string, name: string]> = {
+        '/institutions/ror:https://ror.org/021nxhr62': ['I1311060795', 'U.S. NSF'],
+        '/funders/ror:https://ror.org/021nxhr62': ['F4320306076', 'NSF'],
+        '/publishers/ror:https://ror.org/021nxhr62': ['P4365365866', 'NSF Press'],
+      };
+      const { requests } = await routeToRealService((url) => {
+        const [id, display_name] = names[url.pathname] ?? [];
+        return id ? jsonResponse({ id: `https://openalex.org/${id}`, display_name }) : undefined;
+      });
+
+      const result = await runToolContract(resolveNameTool, {
+        query: 'HTTP://ror.org/021nxhr62/',
+      });
+
+      expect(requests()).toEqual(Object.keys(names));
+      const ids = [
+        'https://openalex.org/I1311060795',
+        'https://openalex.org/F4320306076',
+        'https://openalex.org/P4365365866',
+      ];
+      expect(
+        (result.structuredContent as unknown as AutocompleteResult).results.map((r) => r.id),
+      ).toEqual(ids);
+      for (const id of ids) expect(contentText(result)).toContain(id);
+    });
+
+    it('searches a look-alike of an identifier host as a name (gh #172)', async () => {
+      const { requests } = await routeToRealService((url) =>
+        url.pathname === '/autocomplete' ? jsonResponse({ results: [] }) : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, {
+        query: 'http://ror.org.example/021nxhr62',
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(requests()).toEqual(['/autocomplete?q=http%3A%2F%2Fror.org.example%2F021nxhr62']);
+    });
 
     /**
      * The scheme is folded before the by-ID lookup runs, so an uppercase spelling reaches
@@ -1106,7 +1176,8 @@ describe('resolveNameTool', () => {
       '/institutions/ror:0zzzzzz99',
       '/funders/ror:0zzzzzz99',
       '/publishers/ror:0zzzzzz99',
-      // The line break and `#` stay in the ID, percent-encoded, rather than ending the path. (gh #109)
+      // The line break keeps this path from being a ROR alone, so it is sent whole, percent-encoded.
+      // (gh #109)
       ...['institutions', 'funders', 'publishers'].map(
         (type) => `/${type}/ror:https://ror.org/0zzzzzz99%0A%23%20Injected`,
       ),

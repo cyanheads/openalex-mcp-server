@@ -10,7 +10,7 @@ import {
   getEnrichment,
   runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
 import type { EntityRecord, SearchParams, SearchResult } from '@/services/openalex/types.js';
 import {
@@ -784,6 +784,22 @@ describe('getCitationGraphTool', () => {
       expect(description).toMatch(/comma-separate/i);
       expect(description).toContain('-publication_year,cited_by_count');
     });
+
+    /**
+     * A walk carries no search unless a `.search` filter adds one, so OpenAlex serves it in its
+     * default works order: citation percentile, then citation count. A lower-percentile work can
+     * follow with more citations, so the default is no `cited_by_count` order either. (gh #174)
+     */
+    it('names the order OpenAlex serves a walk in when sort is omitted (gh #174)', () => {
+      const description = getCitationGraphTool.input.shape.sort.description ?? '';
+      expect(description).toContain(
+        'Omitted, OpenAlex orders the works by citation percentile (`cited_by_percentile_year.max`), then `cited_by_count`, both descending; with a `*.search` filter, by relevance to it. Pass "-cited_by_count" for a strict most-cited order.',
+      );
+      expect(description).not.toContain('Default is');
+      expect(searchEntitiesTool.input.shape.sort.description).toContain(
+        '"-relevance_score" (default when query present)',
+      );
+    });
   });
 
   /**
@@ -1424,6 +1440,25 @@ describe('getCitationGraphTool', () => {
       const { notice } = getEnrichment(ctx);
       expect(notice).toContain('No edges for');
       expect(notice).not.toContain('Pagination exhausted');
+    });
+
+    it('keeps the broadening advice on a first page opened with cursor "*"', async () => {
+      mockSearch.mockResolvedValueOnce(lookupResponse('W2741809807')).mockResolvedValueOnce({
+        meta: { count: 0, per_page: 25, next_cursor: null },
+        results: [],
+      });
+
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: 'W2741809807',
+        direction: 'related_to',
+        cursor: '*',
+      });
+
+      const notice = (result.structuredContent as { notice?: string }).notice ?? '';
+      for (const surface of [notice, renderedText(result.content)]) {
+        expect(surface).toContain('No edges for');
+        expect(surface).not.toContain('Pagination exhausted');
+      }
     });
 
     it('describes meta.per_page as the requested page size, not the record count', () => {
@@ -2183,6 +2218,26 @@ describe('getCitationGraphTool', () => {
         expect(structured).toEqual({ ...pageOf(93), echo, totalCount: 93 });
         expect(text).toContain(`**Query:** \`${echo}\``);
       });
+    });
+
+    /**
+     * The echo names a sort only when one is sent: OpenAlex gets none for a blank one. (gh #170)
+     */
+    it.each([
+      ['', '', ''],
+      ['  ', '', ''],
+      ['\t\n', '', ''],
+      [' -cited_by_count ', ' | sort=" -cited_by_count "', '&sort=cited_by_count%3Adesc'],
+    ])('echoes sort %j only when the graph request carries it', async (sort, echoed, sent) => {
+      const { result, graphQuery, structured, text } = await walk({ direction: 'cites', sort });
+      const echo = `seed_id="${SEED}" | direction=cites${echoed}`;
+
+      expect(result.isError).toBeFalsy();
+      expect(graphQuery).toBe(
+        `filter=cites%3A${SEED}${sent}&select=id%2Cdisplay_name&per_page=2&cursor=*`,
+      );
+      expect(structured.echo).toBe(echo);
+      expect(text).toContain(`**Query:** \`${echo}\``);
     });
 
     describe('forwarding', () => {
@@ -3104,6 +3159,32 @@ describe('getCitationGraphTool', () => {
       });
     });
 
+    it('returns abstract on every edge, null where OpenAlex has none (gh #171)', async () => {
+      const { structured, text } = await walk('references', { select: ['abstract'] }, undefined, {
+        meta: { count: 2, per_page: 2, next_cursor: null },
+        results: [
+          {
+            id: 'https://openalex.org/W1',
+            display_name: 'With',
+            abstract_inverted_index: { Open: [0], access: [1] },
+          },
+          {
+            id: 'https://openalex.org/W1767272795',
+            display_name: 'Without',
+            abstract_inverted_index: null,
+          },
+        ],
+      });
+
+      expect(structured.results).toEqual([
+        { id: 'https://openalex.org/W1', display_name: 'With', abstract: 'Open access' },
+        { id: 'https://openalex.org/W1767272795', display_name: 'Without', abstract: null },
+      ]);
+      expect(text).toContain('**Abstract:** Open access');
+      expect(text).toContain('**Abstract:** —');
+      expect(text).not.toMatch(/inverted/i);
+    });
+
     /**
      * Dotted `select` under a retired field on the graph page surfaces OpenAlex's retirement
      * guidance on both surfaces after the seed lookup succeeds. (gh #160)
@@ -3167,6 +3248,7 @@ describe('getCitationGraphTool', () => {
         expect(urls).toHaveLength(3);
         expect(urls[2]?.pathname).toBe('/works');
         expect(urls[2]?.searchParams.get('select')).toBe('volume,_probe');
+        expect(urls[2]?.searchParams.get('per_page')).toBe('1');
         expect(result.structuredContent).toMatchObject({
           error: {
             code: JsonRpcErrorCode.InvalidParams,
@@ -3186,6 +3268,11 @@ describe('getCitationGraphTool', () => {
 
     describe('blank optional enums (gh #162)', () => {
       it('reads corpus: "" as unset, matching an omitted corpus with no notice', async () => {
+        // Both calls send the time left of one deadline, so the clock stands still between them.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        onTestFinished(() => {
+          vi.useRealTimers();
+        });
         const seedRes: SearchResult = {
           meta: { count: 1, per_page: 1, next_cursor: null },
           results: [{ id: 'https://openalex.org/W2741809807', display_name: 'Seed Work' }],

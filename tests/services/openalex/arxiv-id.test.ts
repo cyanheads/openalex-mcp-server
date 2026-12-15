@@ -57,6 +57,14 @@ describe('parseArxivId (gh #137)', () => {
     ['https://doi.org/10.48550/arXiv.1706.03762', { id: '1706.03762' }],
     ['doi:10.48550/arXiv.1706.03762', { id: '1706.03762' }],
     ['DOI:10.48550/arXiv.hep-th/9901001', { id: 'hep-th/9901001' }],
+    // every spelling of the DOI's URL (gh #172)
+    ['http://doi.org/10.48550/arXiv.1706.03762', { id: '1706.03762' }],
+    ['http://doi.org/10.48550/arXiv.1706.03762v7', { id: '1706.03762', version: 'v7' }],
+    ['https://dx.doi.org/10.48550/arXiv.1706.03762v7', { id: '1706.03762', version: 'v7' }],
+    ['http://dx.doi.org/10.48550/arXiv.hep-th/9901001', { id: 'hep-th/9901001' }],
+    ['https://www.doi.org/10.48550/arXiv.1706.03762', { id: '1706.03762' }],
+    ['HTTPS://DOI.ORG/10.48550/ARXIV.1706.03762V7', { id: '1706.03762', version: 'v7' }],
+    ['doi.org/10.48550/arXiv.1706.03762', { id: '1706.03762' }],
   ])('reads %j', (value, expected) => {
     expect(parseArxivId(value)).toEqual(expected);
   });
@@ -87,8 +95,13 @@ describe('parseArxivId (gh #137)', () => {
     '10.48551/arXiv.1706.03762',
     '10.48550/arXiv.',
     '10.48550/arXiv.arXiv:1706.03762',
-    'http://doi.org/10.48550/arXiv.1706.03762',
+    'https://doi.org/doi:10.48550/arXiv.1706.03762',
+    // a DOI suffix is kept as written, so what follows the ID makes it some other DOI
+    'https://doi.org/10.48550/arXiv.1706.03762/',
+    'http://doi.org/10.48550/arXiv.1706.03762?v=7',
     // look-alike hosts and paths
+    'http://doi.org.example/10.48550/arXiv.1706.03762',
+    'https://orcid.org/10.48550/arXiv.1706.03762',
     'https://arxiv.org.evil.test/abs/1706.03762',
     'https://arxiv.org@evil.test/abs/1706.03762',
     'https://evil.test/arxiv.org/abs/1706.03762',

@@ -41,6 +41,7 @@ import fieldCatalog from './field-catalog.json' with { type: 'json' };
 import { rankFields } from './field-ranker.js';
 import { quoteCallerText, quotedCommaValue, upstreamFilterValue } from './filter-values.js';
 import { isGroupableField } from './groupable-fields.js';
+import { readIdentifierUrl } from './identifier-url.js';
 import { normalizeProviderText, normalizeProviderValue } from './provider-text.js';
 import {
   type AnalyzeParams,
@@ -74,28 +75,55 @@ const UNPREFIXED_BOOLEAN_GROUP_BY_FIELDS: ReadonlySet<string> = new Set([
   'open_access.any_repository_has_fulltext',
 ]);
 
+/**
+ * Fields whose buckets OpenAlex counts one search each instead of aggregating: every continent
+ * field, and works `version` and `best_open_version`. It answers them with every bucket on one
+ * count-descending page and `next_cursor: null`, ignoring `per_page`, `sort`, and any `cursor`
+ * with HTTP 200. Exact names, not a rule on the leaf: `primary_location.version` and the other
+ * location versions are plain fields that page by cursor.
+ */
+const FIXED_BUCKET_GROUP_BY_FIELDS: ReadonlySet<string> = new Set([
+  'authorships.institutions.continent',
+  'best_open_version',
+  'continent',
+  'institution_awarded.continent',
+  'institutions.continent',
+  'last_known_institutions.continent',
+  'recipient_countries.continent',
+  'version',
+]);
+
 /** The native suffix that adds a field's missing-value bucket to a group_by. */
 const UNKNOWN_BUCKET_SUFFIX = ':include_unknown';
 
+/** A group_by field without its suffix: `:include_unknown`, or OpenAlex's deprecated `:known`. */
+export function groupByFieldName(field: string): string {
+  const suffixAt = field.indexOf(':');
+  return suffixAt === -1 ? field : field.slice(0, suffixAt);
+}
+
 /**
- * Whether one group_by field is true/false, ignoring the native unknown-bucket suffix: such a
- * field never has more than two groups, and OpenAlex answers its `cursor=*` with HTTP 400
- * ("Cannot use cursor pagination when grouping fields that return true or false.").
+ * Whether one group_by field is true/false, ignoring its suffix: such a field has a true and a
+ * false group, and on some fields (`mag_only`, `best_oa_location.is_oa`) `:include_unknown` adds
+ * an unknown one, all on one page whatever `per_page` says. OpenAlex answers its `cursor=*` with
+ * HTTP 400 ("Cannot use cursor pagination when grouping fields that return true or false.").
  *
  * A field is boolean when any dotted segment starts with `is_` or `has_` — the segment, not the
  * leaf, so `has_content.pdf` counts — or when it is one of the unprefixed fields above. That
  * covered every groupable boolean on every entity type in a live sweep (2026-10-28), and no
- * groupable field it matches is anything but true/false. `resolveGroupOrder` reads it to keep
- * such a field out of a cursor walk.
+ * groupable field it matches is anything but true/false.
  */
 export function isBooleanGroupBy(field: string): boolean {
-  const baseField = field.endsWith(UNKNOWN_BUCKET_SUFFIX)
-    ? field.slice(0, -UNKNOWN_BUCKET_SUFFIX.length)
-    : field;
+  const name = groupByFieldName(field);
   return (
-    UNPREFIXED_BOOLEAN_GROUP_BY_FIELDS.has(baseField) ||
-    baseField.split('.').some((segment) => segment.startsWith('is_') || segment.startsWith('has_'))
+    UNPREFIXED_BOOLEAN_GROUP_BY_FIELDS.has(name) ||
+    name.split('.').some((segment) => segment.startsWith('is_') || segment.startsWith('has_'))
   );
+}
+
+/** Whether one group_by field is in `FIXED_BUCKET_GROUP_BY_FIELDS`, ignoring its suffix. */
+function isFixedBucketGroupBy(field: string): boolean {
+  return FIXED_BUCKET_GROUP_BY_FIELDS.has(groupByFieldName(field));
 }
 
 /** One field of a group_by, and whether its missing-value bucket is requested. */
@@ -105,17 +133,29 @@ export interface GroupByField {
 }
 
 /**
+ * Whether one page holds every group of a group_by, however few `per_page` asks for, so nothing
+ * was omitted from it: a single true/false or fixed-bucket field. Never several fields — OpenAlex
+ * refuses both kinds in a multi-field group_by.
+ */
+export function returnsEveryGroup(fields: readonly GroupByField[]): boolean {
+  return (
+    fields.length === 1 &&
+    fields.every(({ field }) => isBooleanGroupBy(field) || isFixedBucketGroupBy(field))
+  );
+}
+
+/**
  * Split a group_by into its fields, outermost first. OpenAlex nests up to three comma-separated
  * fields — each group carries the next field's groups — and refuses a fourth with HTTP 400, so a
  * longer list passes through to that refusal. `:include_unknown` is per field upstream:
  * `includeUnknown` requests the bucket on every field, and a native suffix enables only the field
- * it is written on. Each segment is trimmed: OpenAlex reads a segment byte for byte and refuses
- * `publication_year, type` (" type is not a valid field").
+ * it is written on, in any letter case as OpenAlex reads it. Each segment is trimmed: OpenAlex
+ * refuses `publication_year, type` (" type is not a valid field").
  */
 export function parseGroupBy(groupBy: string, includeUnknown: boolean): GroupByField[] {
   return groupBy.split(',').map((untrimmed) => {
     const segment = untrimmed.trim();
-    const field = segment.endsWith(UNKNOWN_BUCKET_SUFFIX)
+    const field = segment.toLowerCase().endsWith(UNKNOWN_BUCKET_SUFFIX)
       ? segment.slice(0, -UNKNOWN_BUCKET_SUFFIX.length)
       : segment;
     return { field, includeUnknown: includeUnknown || field !== segment };
@@ -154,11 +194,13 @@ export type GroupOrder =
  * A ranking decides alone: the tool rejects it beside `order` or a cursor, and OpenAlex serves a
  * ranked aggregation without a continuation. Its value comes back keyed `<stat>_<field>`, dots as
  * underscores (`sum_cited_by_count`, `max_summary_stats_h_index`). Otherwise a caller's cursor
- * continues a key walk whatever `order` says; on a multi-field group_by OpenAlex refuses it
- * ("Cursor pagination is not supported with multi-dimensional group_by."), and that refusal
- * passes through. Order "key" opens a walk at `cursor=*` on one field, except a true/false field,
- * which keeps count order. Several fields sort by key instead, which OpenAlex applies at every
- * level and serves without a continuation.
+ * continues a key walk whatever `order` says, except on a single fixed-bucket field, which keeps
+ * count order: OpenAlex would ignore the cursor there, so a `count` order beside one means it was
+ * not sent. OpenAlex refuses a cursor on a true/false field and on a multi-field group_by
+ * ("Cursor pagination is not supported with multi-dimensional group_by."), and those refusals
+ * pass through. Order "key" opens a walk at `cursor=*` on one field, except a true/false or
+ * fixed-bucket field, which keeps count order. Several fields sort by key instead, which OpenAlex
+ * applies at every level and serves without a continuation.
  */
 export function resolveGroupOrder(
   fields: readonly GroupByField[],
@@ -172,12 +214,10 @@ export function resolveGroupOrder(
       stat: rankBy.stat,
     };
   }
-  if (cursor) return { kind: 'key_walk', cursor };
-  if (order !== 'key') return { kind: 'count' };
-  if (fields.length > 1) return { kind: 'key_sort' };
-  return fields.some(({ field }) => isBooleanGroupBy(field))
-    ? { kind: 'count' }
-    : { kind: 'key_walk', cursor: '*' };
+  const fixedBuckets = fields.length === 1 && fields.every((f) => isFixedBucketGroupBy(f.field));
+  if (cursor && !fixedBuckets) return { kind: 'key_walk', cursor };
+  if (order !== 'key' || returnsEveryGroup(fields)) return { kind: 'count' };
+  return fields.length > 1 ? { kind: 'key_sort' } : { kind: 'key_walk', cursor: '*' };
 }
 
 /** One upstream filter clause: the canonical key and the value it constrains. */
@@ -194,23 +234,25 @@ type FilterClause = [key: string, value: string];
  *
  * Comma handling (commas collide with OpenAlex's filter clause separator):
  * - Free-text search keys (`title.search`, `abstract.search.exact`, `semantic.search`, …) and
- *   keys matched as whole text (`raw_affiliation_strings`, `display_name`, `geo.city`, …): the
- *   value goes out double-quoted as `quotedCommaValue()` writes it, so the comma stays part of the
- *   phrase. The quoted value is sent as written, `+` included.
+ *   keys matched as whole text (`raw_affiliation_strings`, `display_name`, `geo.city`, …), and an
+ *   award's lead-investigator name keys: the value goes out double-quoted as `quotedCommaValue()`
+ *   writes it, so the comma stays part of the phrase. The quoted value is sent as written, `+`
+ *   included.
  * - All other keys: throw a pre-flight validation error — OpenAlex OR-lists use `|`, not commas.
  *
  * Every other value goes out as `upstreamFilterValue()` writes it: country and `language` values
  * converted to the codes OpenAlex stores (a country segment that cannot be a code throws
- * `invalid_country_code`), a multi-word value on a key matched as whole text (`geo.city`,
- * `awards.funder_display_name`, …) double-quoted so OpenAlex reads it as one phrase, and the AND
+ * `invalid_country_code`), an ORCID, ROR, DOI, or PubMed URL in the spelling its key matches, a
+ * multi-word value on a key matched as whole text (`geo.city`, `awards.funder_display_name`, …)
+ * double-quoted so OpenAlex reads it as one phrase, and the AND
  * operator — a `+`, or a space on a key where words mean AND — sent as the AND it spells. A value
  * that puts that operator beside a `|` throws `mixed_and_or_in_filter_value`, since OpenAlex drops
  * every `|` alternative that ANDs more than one value; a value sent double-quoted that carries a
  * `"` of its own throws `quote_in_filter_value`. A value left unquoted with an unmatched `"`
  * throws `unmatched_quote_in_filter_value`. On a numeric key, `>=N`, `<=N`, and `a..b` go out as
  * OpenAlex's hyphen ranges, and a range it cannot read (a negative bound, a reversed range, a
- * negated comparison or open range) throws `invalid_range_in_filter_value`. Every throw runs
- * before any request.
+ * negated comparison or open range where the key takes none) throws
+ * `invalid_range_in_filter_value`. Every throw runs before any request.
  *
  * Exported for the timing suite, which runs it on caller-sized keys and values.
  */
@@ -239,23 +281,6 @@ export function buildFilterString(filters: FilterClause[]): string {
  * must not additionally require a letter to be present.
  */
 const BARE_ROR_PATTERN = /^0[0-9a-hj-km-np-tv-z]{6}\d{2}$/;
-
-/**
- * A PubMed article URL. OpenAlex does not accept the bare URL as a work ID, but the numeric
- * article path is a PMID, so the URL carries exactly the same meaning as the bare form. The
- * host is anchored on both ends so a look-alike domain can never be read as PubMed.
- */
-const PUBMED_URL_PATTERN = /^https?:\/\/(?:www\.)?pubmed\.ncbi\.nlm\.nih\.gov\/(\d+)\/?$/i;
-
-/**
- * A PubMed Central article URL — the current `pmc.ncbi.nlm.nih.gov/articles/…` host and the
- * legacy `ncbi.nlm.nih.gov/pmc/articles/…` path alike. The article segment is a PMCID, so the
- * URL carries exactly the same meaning as the bare form; normalizing it is what makes the URL
- * resolve as the bare form does instead of being forwarded verbatim as a work ID. As with PubMed,
- * the host is anchored on both ends so a look-alike domain can never be read as PubMed Central.
- */
-const PMC_URL_PATTERN =
-  /^https?:\/\/(?:www\.)?(?:pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov\/pmc)\/articles\/(PMC\d+)\/?$/i;
 
 /**
  * The start of an OpenAlex URL — `openalex.org`, `www.openalex.org`, or `api.openalex.org`, with
@@ -326,10 +351,9 @@ const ENTITY_TYPES_BY_ID_PREFIX: Record<string, readonly EntityType[]> = {
 };
 
 /**
- * The Crossref Funder Registry's DOI prefix. Funders are keyed by these DOIs, which OpenAlex's
- * `/funders/doi:` path does not resolve — only the `ids.doi` filter matches them, with the bare
- * DOI. A few thousand works carry one too, by mis-attribution, so a funder DOI still reaches a
- * work when the caller asks for works.
+ * The Crossref Funder Registry's DOI prefix. Funders are keyed by these DOIs, which
+ * `funderByDoi()` looks up on the `ids.doi` filter. A few thousand works carry one too, by
+ * mis-attribution, so a funder DOI still reaches a work when the caller asks for works.
  */
 const FUNDER_REGISTRY_DOI_PREFIX = '10.13039/';
 
@@ -349,17 +373,21 @@ export function funderDoiFilter(doi: string): string | undefined {
 }
 
 /**
- * Detect ID format and return the API path segment.
+ * Detect ID format and return the API path segment. A DOI, ORCID, ROR, PubMed, or PubMed Central
+ * URL is read in any spelling `readIdentifierUrl()` reads: `http://`, `https://`, or no scheme,
+ * with or without `www.`, in any case.
  * "10.1038/nature12373" → "doi:10.1038/nature12373"
  * "https://doi.org/10.1038/nature12373" → "doi:10.1038/nature12373"
+ * "http://dx.doi.org/10.1038/nature12373" → "doi:10.1038/nature12373"
  * "0000-0002-1825-0097" → "orcid:0000-0002-1825-0097"
- * "https://orcid.org/0000-0002-1825-0097" → "orcid:https://orcid.org/0000-0002-1825-0097"
- * "https://ror.org/00hx57361" → "ror:https://ror.org/00hx57361"
+ * "http://orcid.org/0000-0002-1825-0097" → "orcid:https://orcid.org/0000-0002-1825-0097"
+ * "https://ror.org/00hx57361/" → "ror:https://ror.org/00hx57361"
  * "013meh722" → "ror:013meh722"
  * "PMC1234567" → "pmcid:PMC1234567"
- * "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/" → "pmcid:PMC1234567"
- * "https://www.ncbi.nlm.nih.gov/pmc/articles/PMC1234567/" → "pmcid:PMC1234567"
- * "https://pubmed.ncbi.nlm.nih.gov/21491125" → "pmid:21491125"
+ * "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/?report=reader" → "pmcid:PMC1234567"
+ * "https://www.ncbi.nlm.nih.gov/pmc/articles/1234567" → "pmcid:PMC1234567"
+ * "https://pubmed.ncbi.nlm.nih.gov/21491125/#abstract" → "pmid:21491125"
+ * "https://www.ncbi.nlm.nih.gov/pubmed/21491125" → "pmid:21491125"
  * "PMID:21491125" → "pmid:21491125"
  * "https://openalex.org/works/W2741809807" → "W2741809807"
  * "https://api.openalex.org/keywords/groundwater" → "groundwater"
@@ -374,24 +402,17 @@ export function normalizeId(id: string): string {
     return openAlexId.id;
   }
 
-  // DOI URL
-  if (trimmed.startsWith('https://doi.org/')) {
-    return `doi:${trimmed.replace('https://doi.org/', '')}`;
+  // DOI, PubMed, or PubMed Central URL → the bare form the branches below emit. ORCID or ROR URL →
+  // its canonical URL, which upstream accepts after the scheme prefix.
+  const link = readIdentifierUrl(trimmed);
+  if (link) {
+    const value = link.scheme === 'orcid' || link.scheme === 'ror' ? link.url : link.id;
+    return `${link.scheme}:${value}`;
   }
 
   // DOI pattern (10.xxxx/...)
   if (/^10\.\d{4,}\//.test(trimmed)) {
     return `doi:${trimmed}`;
-  }
-
-  // ORCID URL — upstream accepts the URL after the scheme prefix, as it does for ROR
-  if (trimmed.startsWith('https://orcid.org/')) {
-    return `orcid:${trimmed}`;
-  }
-
-  // ROR URL
-  if (trimmed.startsWith('https://ror.org/')) {
-    return `ror:${trimmed}`;
   }
 
   // Bare ROR — see BARE_ROR_PATTERN for why the leading zero settles the PMID overlap
@@ -417,20 +438,6 @@ export function normalizeId(id: string): string {
   // Pure numeric → PMID
   if (/^\d{5,}$/.test(trimmed)) {
     return `pmid:${trimmed}`;
-  }
-
-  // PubMed URL → the bare PMID form, matching the pure-numeric branch above. Runs after every
-  // shape-matching branch so it can never shadow the bare ROR/PMID disambiguation.
-  const pubmedPmid = PUBMED_URL_PATTERN.exec(trimmed)?.[1];
-  if (pubmedPmid) {
-    return `pmid:${pubmedPmid}`;
-  }
-
-  // PubMed Central URL → the bare PMCID form, matching the `PMC\d+` branch above. Placed with
-  // the PubMed URL branch, after the shape-matching ones, for the same reason.
-  const pmcId = PMC_URL_PATTERN.exec(trimmed)?.[1];
-  if (pmcId) {
-    return `pmcid:${pmcId}`;
   }
 
   // Already prefixed — OpenAlex's bare external-ID schemes are case-sensitive, so a caller's
@@ -679,26 +686,28 @@ function mergedIdsMeta(value: unknown): { merged_ids?: MergedId[] } {
   return pairs.length > 0 ? { merged_ids: pairs } : {};
 }
 
-function hasAbstractInvertedIndex(
-  record: EntityRecord,
-): record is EntityRecord & { abstract_inverted_index: Record<string, number[]> } {
-  return isRecord(record.abstract_inverted_index);
+/** Is `value` an abstract's inverted index, rather than the null OpenAlex sends for no abstract? */
+function isInvertedIndex(value: unknown): value is Record<string, number[]> {
+  return isRecord(value);
 }
 
 /**
  * Normalize provider text on one record, once, at the service boundary — both response surfaces
- * read the result, and nothing downstream normalizes again.
+ * read the result, and nothing downstream normalizes again. `abstract_inverted_index` becomes
+ * `abstract`: the text, or null when OpenAlex holds none. OpenAlex sends that key, null or not,
+ * whenever it is selected, so a record without it is one whose abstract was not requested, and it
+ * gets no `abstract`.
  */
 function normalizeEntityRecord(record: EntityRecord): EntityRecord {
-  if (!hasAbstractInvertedIndex(record)) return normalizeProviderValue(record);
+  if (!Object.hasOwn(record, 'abstract_inverted_index')) return normalizeProviderValue(record);
 
-  const { abstract_inverted_index, ...rest } = record;
+  const { abstract_inverted_index: index, ...rest } = record;
   // Normalize the reconstructed abstract, not the index — `normalizeProviderValue` only walks
   // values, so entities and markup living in inverted-index word keys (`"&amp;"`, `"<!--"`)
   // would otherwise survive, and a tag split across words only exists once they are joined.
   return {
     ...normalizeProviderValue(rest),
-    abstract: normalizeProviderText(reconstructAbstract(abstract_inverted_index)),
+    abstract: isInvertedIndex(index) ? normalizeProviderText(reconstructAbstract(index)) : null,
   };
 }
 
@@ -1688,35 +1697,43 @@ export const BUDGET_EXHAUSTED_KEYLESS_HINT =
   "This server's daily OpenAlex budget is spent and refills at midnight UTC — retrying before then will not succeed. The server sends no OpenAlex API key, so it runs on the smaller anonymous budget; setting OPENALEX_API_KEY to a free key (https://openalex.org/settings/api) raises it.";
 
 /**
- * The `error` field of the HTTP 429 OpenAlex answers a filter its paid plans gate with, observed
- * live (2026-10-18) for `created_date`, `updated_date`, and their `from_`/`to_` forms on works and
- * authors lists, a works group_by, and works autocomplete. Its `message` names the refused clause:
- * `The "from_created_date:2026-10-01" filter is part of daily sync, which comes with the Member+
- * and Partner plans. See https://help.openalex.org/access/sync/ for details.` It is a plan gate,
- * not a rate: no wait clears it.
+ * The `error` field of the body OpenAlex refuses a request with when it filters or sorts by a
+ * field its paid plans gate: `created_date`, `updated_date`, and, as filters, their `from_`/`to_`
+ * forms, on any entity type, list, group_by, or autocomplete. The status is HTTP 403, and was 429
+ * until November 2026, so the body alone identifies it. Its `message` names the first refused
+ * clause, a filter before a sort (live, 2026-12-14): `The "from_created_date:2026-10-01" filter is
+ * part of daily sync, which comes with the Member+ and Partner plans. See
+ * https://help.openalex.org/access/sync/ for details.`, or `Sorting by "updated_date:desc" is part
+ * of daily sync, …`. No wait clears it.
  */
 const PLAN_UPGRADE_REQUIRED_ERROR = 'Plan upgrade required';
 
-/** The filter name opening a plan-gated 429's `message`: `The "<filter>:<value>" filter …`. */
-const PLAN_GATED_FILTER_RE = /^The "([\w.]+):/;
+/**
+ * The opening of a plan-gated refusal's `message`, capturing which input it names and the field:
+ * `The "<field>:<value>" filter …`, or `Sorting by "<field>" …` with an optional `:asc`/`:desc`
+ * after the field. OpenAlex reads `-` in a field name as `_` and echoes it as sent.
+ */
+const PLAN_GATED_CLAUSE_RE = /^(The|Sorting by) "([\w.-]+)[:"]/;
 
 /**
- * The server's own message for a plan-gated filter, naming the filter when the upstream message
- * opens with it. The name is read as a field-name run only, so caller text the upstream clause
- * echoes cannot carry markdown or a line break into the message.
+ * The server's own message for a plan-gated filter or sort, naming the one the upstream message
+ * opens with. The name is read as a field-name run only, so caller text the upstream clause echoes
+ * cannot carry markdown or a line break into the message.
  */
-export function planGatedFilterMessage(upstreamMessage: string | undefined): string {
-  const filter =
-    upstreamMessage === undefined ? undefined : PLAN_GATED_FILTER_RE.exec(upstreamMessage)?.[1];
-  const subject = filter === undefined ? 'A filter in this request' : `The \`${filter}\` filter`;
+export function planGatedMessage(upstreamMessage: string | undefined): string {
+  const [, opening, field] = PLAN_GATED_CLAUSE_RE.exec(upstreamMessage ?? '') ?? [];
+  let subject = 'A filter or sort in this request';
+  if (field !== undefined) {
+    subject = opening === 'The' ? `The \`${field}\` filter` : `Sorting by \`${field}\``;
+  }
   return `${subject} needs a paid OpenAlex plan, which this server's OpenAlex access does not include.`;
 }
 
 /**
- * Besides a filter its paid plans gate (classified before this, on its body's `error`), OpenAlex
- * returns 429 for two unrelated conditions: bursting past its per-second ceiling, and spending
- * the daily usage budget. The recoveries are opposites — one clears in seconds, the other not
- * until the midnight-UTC reset — so they need separate reasons.
+ * OpenAlex returns 429 for two unrelated conditions: bursting past its per-second ceiling, and
+ * spending the daily usage budget. The recoveries are opposites — one clears in seconds, the other
+ * not until the midnight-UTC reset — so they need separate reasons. (A plan-gated refusal is
+ * classified before this, on its body's `error`, whatever its status.)
  *
  * The literal budget-exhaustion body is not published in OpenAlex's docs, so the match is
  * deliberately loose: several independent signals, none of them load-bearing on an exact
@@ -2064,6 +2081,11 @@ class OpenAlexService {
    * added valid field on an unbilled HTTP 400. Any outcome other than a custom-message HTTP 400
    * returns undefined so the caller keeps the original `upstream_invalid_params` error untouched;
    * a caller cancellation (`ctx.signal.aborted`) rethrows immediately.
+   *
+   * The probe goes to the rejected request's own `path`. OpenAlex prices a request by its path and
+   * checks the daily budget before it reads `select`, so on a spent budget it refuses a list probe
+   * with a 429 while a by-ID lookup, which is free, still gets its `select` checked — before the
+   * ID is looked up, so a merged or unknown ID answers too (gh #167).
    */
   private async probeRetiredDottedSelect(
     error: unknown,
@@ -2103,9 +2125,9 @@ class OpenAlexService {
     if (probeTimeoutMs <= 0) return;
 
     const head = rejectedField.slice(0, dot);
-    const probeUrl = this.buildRequestUrl(`/${entityType}`, {
+    const probeUrl = this.buildRequestUrl(path, {
       select: `${head},_probe`,
-      per_page: '1',
+      ...(path === `/${entityType}` && { per_page: '1' }),
     });
     ctx.log.debug('Probing rejected dotted select head', { entityType, head });
 
@@ -2202,14 +2224,15 @@ class OpenAlexService {
         { cause: error },
       );
     }
-    // A filter OpenAlex serves only on a paid plan comes back as a 429, which reads as a throttle:
-    // it would be retried and reported with wait-and-retry advice, yet no wait clears a plan gate.
+    // A filter or sort OpenAlex serves only on a paid plan is refused with a status that misreads:
+    // as a plain 403 it would be reported as an API key without access, and as a 429 retried as a
+    // throttle, when the fix is to drop the filter or sort. The body decides, whatever the status.
     // `Forbidden` sits outside `withRetry`'s transient set, so the first request is the only one,
-    // and `retryable: false` tells the caller the same over the 429 status left on `data`. The
-    // message is the server's own; the upstream text rides `upstreamError` and `upstreamMessage`.
-    if (statusCode === 429 && upstream?.error === PLAN_UPGRADE_REQUIRED_ERROR) {
+    // and `retryable: false` tells the caller the same. The message is the server's own; the
+    // upstream text rides `upstreamError` and `upstreamMessage`.
+    if (upstream?.error === PLAN_UPGRADE_REQUIRED_ERROR) {
       throw forbidden(
-        planGatedFilterMessage(upstream.message),
+        planGatedMessage(upstream.message),
         {
           ...error.data,
           path,
@@ -2412,8 +2435,8 @@ class OpenAlexService {
     // cursor with a 400, and pages a seeded draw by number. Every other listing walks by cursor.
     // The tool rejects `cursor` on either, `sample` under semantic mode (OpenAlex ignores it
     // there, and the population request below would pair `search.semantic` with `cursor=*`),
-    // `sample` beside `sort` (OpenAlex refuses the pair), and `page` on an unseeded sample or
-    // past the first 10,000 records of one (both 400s upstream), so none reaches this method.
+    // `sample` beside `sort` (OpenAlex refuses the pair), and a sample `page` past 1 with no
+    // `seed` or past record 10,000 (both 400s upstream), so none reaches this method.
     if (params.searchMode === 'semantic' || params.sample !== undefined) {
       if (params.page !== undefined) queryParams.page = String(params.page);
     } else {
@@ -2463,10 +2486,9 @@ class OpenAlexService {
   }
 
   /**
-   * Look a funder up by its Crossref Funder Registry DOI. OpenAlex's `/funders/doi:` path
-   * resolves nothing, so this is a one-result list request on the `ids.doi` filter, which OpenAlex
-   * bills like any list request. A value the filter would read as more than one literal DOI fails
-   * as not found without a request (see `funderDoiFilter`).
+   * Look a funder up by its Crossref Funder Registry DOI: a one-result list request on the
+   * `ids.doi` filter, which OpenAlex bills like any list request. A value the filter would read as
+   * more than one literal DOI fails as not found without a request (see `funderDoiFilter`).
    */
   private async funderByDoi(
     doi: string,
