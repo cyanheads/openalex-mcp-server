@@ -20,6 +20,10 @@ import { clampPageSize } from '@/mcp-server/tools/page-size.js';
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
 import type { EntityRecord, SearchParams, SearchResult } from '@/services/openalex/types.js';
 import {
+  expectFilterPreflightFailure,
+  FILTER_PREFLIGHT_CASES,
+} from '../../../helpers/filter-preflight.js';
+import {
   nodeTypes,
   nonAutolinks,
   renderedText as readMarkdown,
@@ -2076,11 +2080,18 @@ describe('searchEntitiesTool', () => {
       vi.unstubAllGlobals();
     });
 
+    /** A listed path OpenAlex answers with its HTML 404 page. */
+    const NO_SUCH_RECORD = Symbol('404');
+
     /** Route `mockSearch` to the real service; `fetch` answers only the listed paths. */
     async function useRealService(routes: Record<string, unknown>) {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         const body = url.hostname === 'api.openalex.org' ? routes[url.pathname] : undefined;
+        if (body === NO_SUCH_RECORD) {
+          const page = '<!doctype html><title>404 Not Found</title>';
+          return Promise.resolve(new Response(page, { status: 404 }));
+        }
         return body === undefined
           ? Promise.reject(new Error(`unmocked fetch: ${url.pathname}`))
           : Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
@@ -2220,25 +2231,24 @@ describe('searchEntitiesTool', () => {
     };
 
     it.each(['10.13039/100000001', 'doi:10.13039/100000001', 'https://doi.org/10.13039/100000001'])(
-      'returns the funder a Funder Registry DOI %s names, on both surfaces (gh #98)',
+      'returns the funder a Funder Registry DOI %s names, on both surfaces (gh #98, #176)',
       async (id) => {
         const fetchMock = await useRealService({
-          '/funders': { meta: { count: 1, per_page: 1, next_cursor: null }, results: [nsfFunder] },
+          '/funders/doi:10.13039/100000001': nsfFunder,
         });
 
         const result = await runToolContract(searchEntitiesTool, { entity_type: 'funders', id });
 
         expect(result.isError).toBeFalsy();
-        const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
-        expect(url.searchParams.get('filter')).toBe('ids.doi:10.13039/100000001');
+        expect(fetchMock).toHaveBeenCalledTimes(1);
         expect(result.structuredContent).toMatchObject({ results: [nsfFunder] });
         expect(contentText(result)).toContain('National Science Foundation');
       },
     );
 
-    it('fails a DOI no funder carries as entity_not_found (gh #98)', async () => {
+    it('fails a DOI no funder carries as entity_not_found (gh #98, #176)', async () => {
       const fetchMock = await useRealService({
-        '/funders': { meta: { count: 0, per_page: 1, next_cursor: null }, results: [] },
+        '/funders/doi:10.1038/nature12373': NO_SUCH_RECORD,
       });
 
       const result = await runToolContract(searchEntitiesTool, {
@@ -2248,14 +2258,11 @@ describe('searchEntitiesTool', () => {
 
       expect(result.isError).toBe(true);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
-      expect(url.pathname).toBe('/funders');
-      expect(url.searchParams.get('filter')).toBe('ids.doi:10.1038/nature12373');
       expect(result.structuredContent).toMatchObject({
         error: { code: JsonRpcErrorCode.NotFound, data: { reason: 'entity_not_found' } },
       });
       const text = contentText(result);
-      expect(text).toContain('No funder in OpenAlex carries the DOI 10.1038/nature12373.');
+      expect(text).toContain('/funders/doi:10.1038/nature12373');
       expect(text).toContain('(reason entity_not_found');
     });
 
@@ -2308,11 +2315,13 @@ describe('searchEntitiesTool', () => {
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
 
-    it('prices a funder looked up by DOI as the billed exception to free id lookups (gh #98)', () => {
+    it('names the two billed exceptions to free id lookups, a funder DOI not among them (gh #176)', () => {
       const costUsd =
         searchEntitiesTool.enrichment?.budget.unwrap().shape.costUsd.description ?? '';
-      expect(costUsd).toMatch(/funder/);
-      expect(costUsd).toMatch(/DOI/);
+      const [, billed = ''] = costUsd.split('OpenAlex bills like one list request');
+      expect(billed).toContain('characters past the identifier itself');
+      expect(billed).toContain('arXiv ID no work carries the 10.48550 DOI of');
+      expect(costUsd).not.toMatch(/funder/i);
       expect(searchEntitiesTool.input.shape.id.description ?? '').toMatch(/10\.13039/);
     });
   });
@@ -2332,7 +2341,7 @@ describe('searchEntitiesTool', () => {
 
     async function run(
       filters: Record<string, unknown> | string,
-      entityType: 'works' | 'awards' = 'works',
+      entityType: 'works' | 'awards' | 'funders' = 'works',
       upstream: object = { meta: { count: 0, per_page: 25 }, results: [] },
     ) {
       const fetchMock = vi.fn((input: unknown) => {
@@ -2788,6 +2797,16 @@ describe('searchEntitiesTool', () => {
       const entry = searchEntitiesTool.errors?.find((e) => e.reason === 'quote_in_filter_value');
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
+
+    it.each(FILTER_PREFLIGHT_CASES)(
+      'fails $reason before any request, with its declared recovery (gh #178, #179)',
+      async (testCase) => {
+        const outcome = await run(testCase.filters, testCase.entityType);
+        expectFilterPreflightFailure(outcome, searchEntitiesTool, testCase, (result) =>
+          readMarkdown(contentText(result)),
+        );
+      },
+    );
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {

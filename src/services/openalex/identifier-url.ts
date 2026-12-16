@@ -1,7 +1,8 @@
 /**
  * @fileoverview Identifier URLs: the spellings a DOI, ORCID, ROR, PubMed, or PubMed Central URL
- * is written in, read down to the identifier each carries and its canonical URL. ID lookups, the
- * arXiv DOI parse, and filter values all read such a URL here.
+ * is written in, read down to the identifier each carries and its canonical URL, and a Wikidata
+ * item's, read down to its Q-ID. ID lookups, the arXiv DOI parse, and filter values all read such a
+ * URL here.
  * @module services/openalex/identifier-url
  */
 
@@ -71,4 +72,20 @@ export function readIdentifierUrl(value: string): IdentifierUrl | undefined {
   if (!article) return;
   const id = `PMC${article}`;
   return { scheme: 'pmcid', id, url: `https://pmc.ncbi.nlm.nih.gov/articles/${id}` };
+}
+
+/**
+ * A Wikidata item: a bare Q-ID, or an item page or entity URL on `wikidata.org`, ending and anchored
+ * as `PUBMED_URL` is.
+ */
+const WIKIDATA_ITEM =
+  /^(?:(Q\d+)|(?:https?:\/\/)?(?:www\.|m\.)?wikidata\.org\/(?:entity|wiki)\/(Q\d+)\/?(?:[?#].*)?)$/is;
+
+/**
+ * The Q-ID, in upper case, of `value`, already trimmed, or undefined when it names no Wikidata item.
+ * It carries no canonical URL, unlike an `IdentifierUrl`: OpenAlex stores more than one spelling.
+ */
+export function readWikidataId(value: string): string | undefined {
+  const item = WIKIDATA_ITEM.exec(value);
+  return (item?.[1] ?? item?.[2])?.toUpperCase();
 }

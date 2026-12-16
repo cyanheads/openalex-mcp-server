@@ -12,6 +12,10 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyzeResult } from '@/services/openalex/types.js';
+import {
+  expectFilterPreflightFailure,
+  FILTER_PREFLIGHT_CASES,
+} from '../../../helpers/filter-preflight.js';
 import { bulletTree, nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
 import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
@@ -3399,7 +3403,7 @@ describe('analyzeTrendsTool', () => {
       vi.unstubAllGlobals();
     });
 
-    async function run(filters: Record<string, string>) {
+    async function run(filters: Record<string, string>, entityType: 'works' | 'funders' = 'works') {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         return url.hostname === 'api.openalex.org' && url.pathname === '/works'
@@ -3417,7 +3421,7 @@ describe('analyzeTrendsTool', () => {
       );
 
       const result = await runToolContract(analyzeTrendsTool, {
-        entity_type: 'works',
+        entity_type: entityType,
         group_by: 'is_oa',
         filters,
       });
@@ -3567,6 +3571,16 @@ describe('analyzeTrendsTool', () => {
       const entry = analyzeTrendsTool.errors?.find((e) => e.reason === 'quote_in_filter_value');
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
+
+    it.each(FILTER_PREFLIGHT_CASES)(
+      'fails $reason before any request, with its declared recovery (gh #178, #179)',
+      async (testCase) => {
+        const outcome = await run(testCase.filters, testCase.entityType);
+        expectFilterPreflightFailure(outcome, analyzeTrendsTool, testCase, (result) =>
+          renderedText(textOf(result)),
+        );
+      },
+    );
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {

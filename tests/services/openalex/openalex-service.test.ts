@@ -160,6 +160,8 @@ describe('OpenAlexService', () => {
     vi.resetModules();
   });
 
+  type Service = Awaited<ReturnType<typeof getService>>;
+
   async function getService() {
     const { initOpenAlexService, getOpenAlexService } = await import(
       '@/services/openalex/openalex-service.js'
@@ -1513,31 +1515,22 @@ describe('OpenAlexService', () => {
       display_name: 'National Science Foundation',
     };
 
-    /**
-     * OpenAlex's `/funders/doi:` path resolves nothing, while the `ids.doi` filter matches a
-     * funder by its bare registry DOI; the DOI's URL form matches nothing there.
-     */
+    /** The funder's own by-ID path, which OpenAlex does not bill, unlike an `ids.doi` filter. */
     it.each([
       '10.13039/100000001',
       'doi:10.13039/100000001',
       'DOI:10.13039/100000001',
       'https://doi.org/10.13039/100000001',
-    ])('looks %s up through the ids.doi filter', async (id) => {
-      routeFetch({
-        '/funders': () =>
-          jsonResponse({
-            meta: { count: 1, per_page: 1, next_cursor: null },
-            results: [nsfFunder],
-          }),
-      });
+    ])('looks %s up by ID (gh #176)', async (id) => {
+      routeFetch({ '/funders/doi:10.13039/100000001': () => jsonResponse(nsfFunder) });
       const service = await getService();
 
       const result = await service.search({ entityType: 'funders', id }, createMockContext());
 
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
       const url = lastFetchUrl();
-      expect(url.pathname).toBe('/funders');
-      expect(url.searchParams.get('filter')).toBe('ids.doi:10.13039/100000001');
-      expect(url.searchParams.get('per_page')).toBe('1');
+      expect(url.pathname).toBe('/funders/doi:10.13039/100000001');
+      expect(url.searchParams.has('filter')).toBe(false);
       expect(url.searchParams.get('select')).toBe(DEFAULT_SELECT.funders.join(','));
       expect(result).toEqual({
         meta: { count: 1, per_page: 1, next_cursor: null },
@@ -1545,36 +1538,17 @@ describe('OpenAlexService', () => {
       });
     });
 
-    it('fails a DOI no funder carries as entity_not_found', async () => {
-      routeFetch({
-        '/funders': () =>
-          jsonResponse({ meta: { count: 0, per_page: 1, next_cursor: null }, results: [] }),
-      });
-      const service = await getService();
-
-      await expect(
-        service.search({ entityType: 'funders', id: '10.1038/nature12373' }, createMockContext()),
-      ).rejects.toMatchObject({
-        code: JsonRpcErrorCode.NotFound,
-        data: { reason: 'entity_not_found' },
-        message: expect.stringContaining('10.1038/nature12373'),
-      });
-      expect(lastFetchUrl().searchParams.get('filter')).toBe('ids.doi:10.1038/nature12373');
-    });
-
     /**
-     * A filter value is read as filter syntax: `|` is OR, `+` is AND, `!` negates, and a comma
-     * splits the clause. A DOI carrying one would match some other funder — or every funder —
-     * and come back as "the entity at that ID", so it fails without a request.
+     * A `|`, `+`, or comma is filter syntax only in a filter value. On the path it is a character of
+     * the DOI, and OpenAlex answers each with HTTP 404, as it does any DOI no funder carries.
      */
     it.each([
-      '10.1000/a|10.13039/100000001',
-      'doi:!10.13039/100000001',
-      'doi:10.13039/1+10.13039/2',
-      'doi:10.13039/1,2',
-      'doi:>10.13039/1',
-    ])('fails %j as entity_not_found without a request', async (id) => {
-      routeFetch({});
+      ['10.1038/nature12373', '/funders/doi:10.1038/nature12373'],
+      ['10.1000/a|10.13039/100000001', '/funders/doi:10.1000/a|10.13039/100000001'],
+      ['doi:10.13039/1+10.13039/2', '/funders/doi:10.13039/1+10.13039/2'],
+      ['doi:10.13039/1,2', '/funders/doi:10.13039/1,2'],
+    ])('fails %j, which no funder carries, as entity_not_found', async (id, path) => {
+      routeFetch({ [path]: () => jsonResponse({ error: 'Not Found' }, 404) });
       const service = await getService();
 
       await expect(
@@ -1583,6 +1557,20 @@ describe('OpenAlexService', () => {
         code: JsonRpcErrorCode.NotFound,
         data: { reason: 'entity_not_found' },
       });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(lastFetchUrl().pathname).toBe(path);
+    });
+
+    it('settles a funder DOI lookup by the deadline it is given (gh #176)', async () => {
+      routeFetch({ '/funders/doi:10.13039/100000001': () => jsonResponse(nsfFunder) });
+      const service = await getService();
+
+      await expect(
+        service.search(
+          { entityType: 'funders', id: '10.13039/100000001', deadlineMs: 0 },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({ data: { reason: 'upstream_timeout' } });
       expect(globalThis.fetch).not.toHaveBeenCalled();
     });
 
@@ -2636,8 +2624,7 @@ describe('OpenAlexService', () => {
      * The quote goes around the whole value, operators included: `"!New York"` and
      * `!"New York"` both match the 141,903 institutions outside New York, and
      * `"National Science Foundation|National Institutes of Health"` matches the works funded by
-     * either. A `+` on a key that keeps it literal stays a literal inside the phrase, and the
-     * value is quoted without its edge whitespace, which a quoted phrase would otherwise keep.
+     * either. A `+` on a key that keeps it literal stays a literal inside the phrase.
      */
     it.each([
       ['institutions', 'geo.city', '!New York', 'filter=geo.city%3A%22%21New+York%22'],
@@ -2649,7 +2636,8 @@ describe('OpenAlexService', () => {
         'filter=awards.funder_display_name%3A%22National+Science+Foundation%7CNational+Institutes+of+Health%22',
       ],
       ['works', 'display_name', 'C++ Primer', 'filter=display_name%3A%22C%2B%2B+Primer%22'],
-      ['institutions', 'geo.city', '  New York  ', 'filter=geo.city%3A%22New+York%22'],
+      // quoted or not, `null` asks for the records with no value
+      ['institutions', 'geo.city', 'null ', 'filter=geo.city%3A%22null%22'],
     ] as const)(
       'on %s, sends the %s value %j as one quoted phrase',
       async (entityType, key, value, wire) => {
@@ -2664,7 +2652,7 @@ describe('OpenAlexService', () => {
      */
     it.each([
       ['institutions', 'geo.city', 'Tokyo', 'filter=geo.city%3ATokyo'],
-      ['institutions', 'geo.city', 'Boston ', 'filter=geo.city%3ABoston+'],
+      ['institutions', 'geo.city', '!null', 'filter=geo.city%3A%21null'],
       ['institutions', 'geo.city', 'Tokyo+Kyoto', 'filter=geo.city%3ATokyo+Kyoto'],
       ['institutions', 'geo.city', 'New York+Boston', 'filter=geo.city%3ANew+York+Boston'],
       [
@@ -2713,8 +2701,8 @@ describe('OpenAlexService', () => {
      * as the other phrases are read: `|` ORs (`"…, Italy|University of California, Berkeley"`,
      * 129,488 + 92,012), a leading `!` negates the whole value, and a `+` is the literal character
      * (`"PRISMA+ Cluster of Excellence & …, Mainz, Germany"` matches its 31 works only as `%2B`).
-     * So the value goes out as a free-text search phrase does — whole, quoted, `+` literal —
-     * trimmed as any other phrase is. (gh #115)
+     * So the value goes out as a free-text search phrase does — whole, quoted, `+` literal.
+     * (gh #115)
      */
     it.each([
       [
@@ -2740,12 +2728,6 @@ describe('OpenAlexService', () => {
         'raw_affiliation_strings',
         '!University of California, Berkeley',
         'filter=raw_affiliation_strings%3A%22%21University+of+California%2C+Berkeley%22',
-      ],
-      [
-        'works',
-        'raw_affiliation_strings',
-        '  University of California, Berkeley  ',
-        'filter=raw_affiliation_strings%3A%22University+of+California%2C+Berkeley%22',
       ],
       [
         'works',
@@ -2943,7 +2925,6 @@ describe('OpenAlexService', () => {
         async (entityType, key) => {
           const sent = (value: string) => searchWith(entityType, { [key]: value });
           expect(await sent('Standard Grant')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
-          expect(await sent('  Standard Grant ')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
           expect(await sent('!Standard Grant')).toBe(`filter=${key}%3A%22%21Standard+Grant%22`);
           expect(await sent('Standard Grant|R01')).toBe(
             `filter=${key}%3A%22Standard+Grant%7CR01%22`,
@@ -2975,7 +2956,13 @@ describe('OpenAlexService', () => {
           expect(await sent('journal-article')).toBe(`filter=${key}%3Ajournal-article`);
           expect(await sent('"Standard Grant"')).toBe(`filter=${key}%3A%22Standard+Grant%22`);
           expect(await sent('!"Standard Grant"')).toBe(`filter=${key}%3A%21%22Standard+Grant%22`);
-          expect(await sent('journal-article+posted-content')).toBe(
+        },
+      );
+
+      it.each(EVERY_KEY.filter(([, key]) => key !== 'funder_scheme'))(
+        'on %s, sends the "+" of an unquoted %s value as AND',
+        async (entityType, key) => {
+          expect(await searchWith(entityType, { [key]: 'journal-article+posted-content' })).toBe(
             `filter=${key}%3Ajournal-article+posted-content`,
           );
         },
@@ -3013,14 +3000,143 @@ describe('OpenAlexService', () => {
       );
 
       it.each([
-        ['Standard "Continuing" Grant', WHOLE_TEXT_KEYS],
-        ['Cruz, "Maria"', EVERY_KEY],
+        ['Standard "Continuing Grant', WHOLE_TEXT_KEYS],
+        ['Cruz "Maria, Ann"', WHOLE_TEXT_KEYS],
+        ['Standard "Continuing" Grant|R01', WHOLE_TEXT_KEYS],
+        ['Cruz, "Maria"', WORD_MATCHED_KEYS],
         ['"Cruz, Maria"|"Smith, Ann"', EVERY_KEY],
       ] as const)('refuses a double quote inside the phrase %j', async (value, keys) => {
         for (const [entityType, key] of keys) {
           await expect(searchWith(entityType, { [key]: value })).rejects.toMatchObject({
             data: { reason: 'quote_in_filter_value', filterKey: key },
           });
+        }
+      });
+
+      /**
+       * A value OpenAlex stores with whitespace at its ends matches only with it: `Small Grant ` 18
+       * awards, `Small Grant` 34. Typed by accident it must not cost the match, so it goes out both
+       * ways. Only a quote pair of its own keeps an alternative's ends in a list: in
+       * `"Small Grant |R01"` OpenAlex trims the first. (gh #180, 2026-12-15)
+       */
+      it.each([
+        ['Small Grant ', '"Small Grant"|"Small Grant "'],
+        [' Projets ad-hoc', '"Projets ad-hoc"|" Projets ad-hoc"'],
+        ['Fiksu kaupunki\u00a0 \u00a0', '"Fiksu kaupunki"|"Fiksu kaupunki\u00a0 \u00a0"'],
+        ['Image ', '"Image"|"Image "'],
+        ['!Small Grant ', '"!Small Grant"|"Small Grant "'],
+        [' ! Small Grant ', '"!Small Grant"|"Small Grant "'],
+        ['Small Grant |R01', '"Small Grant"|"Small Grant "|"R01"'],
+        ['Small Grant | null ', '"Small Grant"|"Small Grant "|"null"'],
+        ['Cruz, Maria ', '"Cruz, Maria"|"Cruz, Maria "'],
+        ['!Cruz, Maria |Smith', '"!Cruz, Maria"|"Cruz, Maria "|"Smith"'],
+        ['"Small Grant "', '"Small Grant "'],
+      ])('sends %j both trimmed and as given', async (value, sent) => {
+        for (const [entityType, key] of WHOLE_TEXT_KEYS) {
+          const filter = await searchWith(entityType, { [key]: value });
+          expect(new URLSearchParams(filter).get('filter')).toBe(`${key}:${sent}`);
+        }
+      });
+
+      it('sends a list trimmed when both forms of each value would pass 100 alternatives', async () => {
+        const list = (count: number) => Array.from({ length: count }, (_, i) => `a ${i} `);
+        const sent = async (count: number) =>
+          new URLSearchParams(
+            await searchWith('awards', { funder_scheme: list(count).join('|') }),
+          ).get('filter');
+        expect((await sent(50))?.split('|')).toHaveLength(100);
+        expect(await sent(51)).toBe(`funder_scheme:"${list(51).join('|').trim()}"`);
+      });
+
+      /**
+       * OpenAlex refuses a request line over 8,190 bytes with HTTP 400. Nine Cyrillic schemes joined
+       * with " | " match 3,753 awards sent once each, and are refused sent both ways. (2026-12-16)
+       */
+      it.each([
+        [
+          'search',
+          (service: Service, filters: Record<string, string>) =>
+            service.search({ entityType: 'awards', filters }, createMockContext()),
+        ],
+        [
+          'analyze',
+          (service: Service, filters: Record<string, string>) =>
+            service.analyze(
+              { entityType: 'awards', groupBy: 'funder.id', filters },
+              createMockContext(),
+            ),
+        ],
+        [
+          'autocomplete',
+          (service: Service, filters: Record<string, string>) =>
+            service.autocomplete(
+              { entityType: 'works', query: 'grant', filters },
+              createMockContext(),
+            ),
+        ],
+      ] as const)(
+        '%s sends padded values trimmed alone when both forms would pass the URL length OpenAlex reads',
+        async (_label, send) => {
+          const body = { meta: { count: 0, per_page: 25 }, results: [], group_by: [] };
+          routeFetch({
+            '/awards': () => jsonResponse(body),
+            '/autocomplete/works': () => jsonResponse(body),
+          });
+          const service = await getService();
+          const sentFor = async (schemes: string[]) => {
+            await send(service, { funder_scheme: schemes.join(' | '), currency: 'RUB' });
+            const url = lastFetchUrl();
+            expect(url.href.length).toBeLessThanOrEqual(8_190);
+            return url.searchParams.get('filter');
+          };
+          const schemes = Array.from({ length: 10 }, (_, i) => `${'конкурс '.repeat(10)}${i}`);
+
+          expect(await sentFor(schemes)).toBe(`funder_scheme:"${schemes.join('|')}",currency:RUB`);
+          expect(await sentFor(schemes.slice(0, 2))).toBe(
+            `funder_scheme:"${schemes[0]}"|"${schemes[0]} "|"${schemes[1]}"|" ${schemes[1]}",currency:RUB`,
+          );
+        },
+      );
+
+      it('trims a word-matched name with a comma, whose ends no match turns on', async () => {
+        for (const [entityType, key] of WORD_MATCHED_KEYS) {
+          expect(await searchWith(entityType, { [key]: ' Cruz, Maria ' })).toBe(
+            `filter=${key}%3A%22Cruz%2C+Maria%22`,
+          );
+        }
+      });
+
+      /** An award has one scheme, so a `+` there could only AND two that never meet. (gh #180) */
+      it.each([
+        [
+          'Proyectos de I+D+I (Generación de Conocimiento)',
+          '"Proyectos de I+D+I (Generación de Conocimiento)"',
+        ],
+        ['Biodiversa+', 'Biodiversa+'],
+        ['Biodiversa+|Standard Grant', '"Biodiversa+|Standard Grant"'],
+      ])('keeps the "+" of the funding scheme %j literal', async (value, sent) => {
+        const filter = await searchWith('awards', { funder_scheme: value });
+        expect(filter).toContain('%2B');
+        expect(new URLSearchParams(filter).get('filter')).toBe(`funder_scheme:${sent}`);
+      });
+
+      /**
+       * OpenAlex stores schemes such as `["Preventieprogramma 4"]` (541 awards) and matches one
+       * inside the outer pair. Its clause split counts every quote, so the value's own must pair up
+       * with no comma between them, which is what keeps a following clause apart. (gh #180)
+       */
+      it.each([
+        ['["Preventieprogramma 4"]', '"["Preventieprogramma 4"]"'],
+        ['!["Preventieprogramma 4"]', '"!["Preventieprogramma 4"]"'],
+        ['Standard "Continuing" Grant', '"Standard "Continuing" Grant"'],
+        ['Plan "A": a, b', '"Plan "A": a, b"'],
+        ['["Preventieprogramma 4"] ', '"["Preventieprogramma 4"]"'],
+        ['["Sportimpuls"]', '["Sportimpuls"]'],
+        ['["Sportimpuls"]|Fellowship ', '["Sportimpuls"]|Fellowship '],
+      ])('sends %j, which holds paired double quotes of its own', async (value, sent) => {
+        for (const [entityType, key] of WHOLE_TEXT_KEYS) {
+          const filter = await searchWith(entityType, { [key]: value });
+          expect(new URLSearchParams(filter).get('filter')).toBe(`${key}:${sent}`);
         }
       });
 
@@ -3743,6 +3859,7 @@ describe('OpenAlexService', () => {
       ],
       ['works', 'doi_starts_with', 'http://doi.org/10.1038/nature1237', '10.1038/nature1237'],
       ['works', 'doi_starts_with', 'https://doi.org/10.1038', '10.1038'],
+      ['works', 'doi-starts-with', 'https://doi.org/10.5281/ZENODO', '10.5281/zenodo'],
     ] as const)('sends %s %s %s as %s', async (entityType, key, value, sent) => {
       expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${sent}`);
     });
@@ -3829,10 +3946,10 @@ describe('OpenAlexService', () => {
     });
 
     /**
-     * Every ORCID, ROR, DOI, and PubMed key the catalog lists is rewritten but these, whose values
-     * go out as written: each matched every spelling when probed live, but works `awards.doi`,
-     * which no work carries a value under. A new key ending in one of these names fails here until it
-     * is probed.
+     * Every ORCID, ROR, DOI, PubMed, and Wikidata key the catalog lists is rewritten but these,
+     * whose values go out as written: each matched every spelling when probed live, but works
+     * `awards.doi`, which no work carries a value under. A new key ending in one of these names
+     * fails here until it is probed.
      */
     it('rewrites every identifier key in the catalog but the ones that read any spelling', async () => {
       const { buildFilterString, getFieldCatalog } = await import(
@@ -3846,6 +3963,7 @@ describe('OpenAlexService', () => {
         ror: 'http://ror.org/021nxhr62',
         pmid: 'http://pubmed.ncbi.nlm.nih.gov/21491125',
         pmcid: 'http://pmc.ncbi.nlm.nih.gov/articles/PMC1234567',
+        wikidata: 'Q42',
       };
       const asWritten = Object.entries(getFieldCatalog()).flatMap(([entityType, { filter }]) =>
         filter.flatMap((key) => {
@@ -3866,6 +3984,195 @@ describe('OpenAlexService', () => {
         'works ids.pmcid',
         'works pmcid',
       ]);
+    });
+
+    /**
+     * `doi_starts_with` reads one prefix. Every count is OpenAlex's own (2026-12-15): of 299,829,600
+     * works, `10.1038` matches 1,824,999 and `10.1126` 393,919. A lone `!10.1038` matches nothing,
+     * while `!10.1038|10.1038` returns the other 298,004,601 and `!10.1038|10.1126` the 297,610,682
+     * under neither. `10.5281/ZENODO` matches nothing and `10.5281/zenodo` 2,878,547.
+     */
+    describe('doi_starts_with prefixes (gh #179)', () => {
+      it.each([
+        ['!10.1038', '!10.1038|10.1038'],
+        ['! 10.1038', '!10.1038|10.1038'],
+        [' !10.1038 ', '!10.1038|10.1038'],
+        ['"!10.1038"', '!10.1038|10.1038'],
+        ['!"10.1038"', '!10.1038|10.1038'],
+        ['!https://doi.org/10.5281/ZENODO', '!10.5281/zenodo|10.5281/zenodo'],
+        ['10.5281/ZENODO', '10.5281/zenodo'],
+        ['"10.1371/JOURNAL"', '"10.1371/journal"'],
+        // read as OpenAlex reads them already
+        ['!10.1038|10.1126', '!10.1038|10.1126'],
+        ['!null|10.1038', '!null|10.1038'],
+        ['null', 'null'],
+        ['!null', '!null'],
+        ['!', '!'],
+        // an empty or repeated alternative leaves one prefix: 0.11.5 answered `null|` as `null`
+        ['null|', 'null'],
+        ['10.1038|', '10.1038'],
+        ['10.1038 | 10.1038', '10.1038'],
+        ['!10.1038|', '!10.1038|10.1038'],
+        ['"!10.1038"|', '!10.1038|10.1038'],
+      ])('sends %j as %s', async (value, sent) => {
+        expect(await searchWith('works', { doi_starts_with: value })).toBe(
+          `doi_starts_with:${sent}`,
+        );
+      });
+
+      it.each([
+        '10.1038|10.1126',
+        '"10.1038|10.1126"',
+        'https://doi.org/10.1038|10.1126',
+        '10.1038/nature12373|10.7717/peerj.4375',
+        'null|10.1038',
+      ])('refuses the list %j before any request', async (value) => {
+        routeFetch({});
+        const service = await getService();
+        await expect(
+          service.search(
+            { entityType: 'works', filters: { doi_starts_with: value } },
+            createMockContext(),
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringContaining('one call per prefix'),
+          data: { reason: 'doi_prefix_list_in_filter_value', filterKey: 'doi_starts_with' },
+        });
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+      });
+    });
+
+    it('refuses a stray quote in a negated prefix, which pairs up once the prefix is sent twice', async () => {
+      for (const value of ['!10.1038"', '!"10.1038', '"!10.1038']) {
+        await expect(searchWith('works', { doi_starts_with: value })).rejects.toMatchObject({
+          data: { reason: 'unmatched_quote_in_filter_value', filterKey: 'doi_starts_with' },
+        });
+      }
+    });
+
+    /**
+     * The four spellings funders and publishers store a Wikidata URL in, counted over every record
+     * (2026-12-15): `www…/entity/` 26,122, `www…/wiki/` 3,866, `wikidata.org/entity/` 261, and
+     * `wikidata.org/wiki/` with no scheme 1. A filter matches the record's own spelling alone.
+     */
+    describe('Wikidata IDs (gh #178)', () => {
+      const spellings = (id: string) =>
+        [
+          `https://www.wikidata.org/entity/${id}`,
+          `https://www.wikidata.org/wiki/${id}`,
+          `https://wikidata.org/entity/${id}`,
+          `wikidata.org/wiki/${id}`,
+        ].join('|');
+      const items = (count: number, write: (id: string) => string) =>
+        Array.from({ length: count }, (_, index) => write(`Q${index + 1}`)).join('|');
+      const asStored = (id: string) => `https://www.wikidata.org/entity/${id}`;
+
+      it.each([
+        ['funders', 'ids.wikidata', 'Q390551', spellings('Q390551')],
+        ['funders', 'wikidata', 'q390551', spellings('Q390551')],
+        ['publishers', 'ids.wikidata', 'http://wikidata.org/wiki/Q746413/', spellings('Q746413')],
+        ['publishers', 'wikidata', 'https://m.wikidata.org/wiki/Q746413?x=1', spellings('Q746413')],
+        ['funders', 'ids.wikidata', asStored('Q390551'), spellings('Q390551')],
+        ['funders', 'ids.wikidata', '!Q390551', `!${spellings('Q390551')}`],
+        ['funders', 'ids.wikidata', '"!Q390551"', `!${spellings('Q390551')}`],
+        ['funders', 'ids.wikidata', 'Q1 | Q2', `${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '!Q1|!Q2', `!${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', 'Q1|null', `${spellings('Q1')}|null`],
+        ['funders', 'ids.wikidata', `Q1|${asStored('Q1')}`, spellings('Q1')],
+        ['funders', 'ids.wikidata', items(25, (id) => id), items(25, spellings)],
+        // works concepts store one spelling, and a work can hold several
+        ['works', 'concepts.wikidata', 'Q21198', 'https://www.wikidata.org/wiki/Q21198'],
+        [
+          'works',
+          'concepts.wikidata',
+          '!https://www.wikidata.org/entity/Q21198|Q11862829',
+          '!https://www.wikidata.org/wiki/Q21198|https://www.wikidata.org/wiki/Q11862829',
+        ],
+        [
+          'works',
+          'concepts.wikidata',
+          'Q21198+Q11862829',
+          'https://www.wikidata.org/wiki/Q21198 AND https://www.wikidata.org/wiki/Q11862829',
+        ],
+        // nothing to rewrite
+        ['funders', 'ids.wikidata', 'null', 'null'],
+        ['funders', 'ids.wikidata', '!null', '!null'],
+        ['funders', 'ids.wikidata', 'Q39x', 'Q39x'],
+        [
+          'funders',
+          'ids.wikidata',
+          'https://wikidata.org.example/Q1',
+          'https://wikidata.org.example/Q1',
+        ],
+        // a record holds one URL, so an AND of two matches nothing in any spelling
+        ['funders', 'ids.wikidata', 'Q1+Q2', 'Q1 AND Q2'],
+      ] as const)('on %s, sends %s %j as %s', async (entityType, key, value, sent) => {
+        expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${sent}`);
+      });
+
+      /** OpenAlex refuses more than 100 `|` values, so 25 IDs are the most four spellings fit. */
+      it.each([
+        [26, asStored],
+        [100, (id: string) => `https://www.wikidata.org/wiki/${id.toLowerCase()}`],
+      ])(
+        'sends %i IDs already spelled as OpenAlex stores them as written',
+        async (count, write) => {
+          const value = items(count, write);
+          expect(await searchWith('funders', { 'ids.wikidata': value })).toBe(
+            `ids.wikidata:${value}`,
+          );
+        },
+      );
+
+      it.each([
+        ['bare IDs', items(26, (id) => id)],
+        ['one bare ID among stored URLs', `${items(25, asStored)}|Q26`],
+      ])('refuses 26 IDs with %s before any request', async (_label, value) => {
+        routeFetch({});
+        const service = await getService();
+        await expect(
+          service.search(
+            { entityType: 'funders', filters: { 'ids.wikidata': value } },
+            createMockContext(),
+          ),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          message: expect.stringMatching(/lists 26 Wikidata IDs.*takes at most 25 IDs/),
+          data: { reason: 'too_many_wikidata_ids', filterKey: 'ids.wikidata' },
+        });
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+      });
+
+      it('counts the other alternatives of the list against the IDs a call holds', async () => {
+        const ids = (count: number) => `null|${items(count, (id) => id)}`;
+        await expect(searchWith('funders', { 'ids.wikidata': ids(25) })).rejects.toMatchObject({
+          message: expect.stringMatching(/lists 25 Wikidata IDs.*takes at most 24 IDs/),
+          data: {
+            reason: 'too_many_wikidata_ids',
+            recovery: { hint: expect.stringContaining('at most 24 IDs') },
+          },
+        });
+        expect((await searchWith('funders', { 'ids.wikidata': ids(24) }))?.split('|')).toHaveLength(
+          97,
+        );
+        const others = Array.from({ length: 101 }, (_, i) => `not-an-id-${i}`).join('|');
+        await expect(
+          searchWith('funders', { 'ids.wikidata': `${others}|Q1` }),
+        ).rejects.toMatchObject({ message: expect.stringMatching(/takes at most 0 IDs/) });
+      });
+
+      /** Separate calls each leave out their own IDs alone, so together they exclude nothing. */
+      it('does not say to split a negated list across calls', async () => {
+        await expect(
+          searchWith('funders', { 'ids.wikidata': `!${items(26, (id) => id)}` }),
+        ).rejects.toMatchObject({
+          data: {
+            reason: 'too_many_wikidata_ids',
+            recovery: { hint: expect.stringMatching(/`wikidata` and `ids\.wikidata`/) },
+          },
+        });
+      });
     });
 
     it('still refuses a comma-joined list, whose fix is "|"', async () => {
@@ -12238,14 +12545,10 @@ describe('OpenAlexService', () => {
       },
     );
 
-    /** A list request, the funder-DOI lookup among them, probes its list with one record. */
+    /** A list request probes its list with one record. */
     it.each<[label: string, params: { entityType: EntityType; id?: string }, path: string]>([
       ['a works list', { entityType: 'works' }, '/works'],
-      [
-        'a funder looked up by its registry DOI',
-        { entityType: 'funders', id: '10.13039/501100000780' },
-        '/funders',
-      ],
+      ['a funders list', { entityType: 'funders' }, '/funders'],
     ])('probes the list with per_page=1 for %s', async (_label, params, path) => {
       const urls: URL[] = [];
       vi.mocked(globalThis.fetch).mockImplementation((input) => {

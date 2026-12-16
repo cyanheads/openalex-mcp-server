@@ -7,20 +7,22 @@
  * it, as is a value with a comma on an award investigator's name or institution; and the AND
  * operator — a `+`, or on a key where words mean AND, a space between them — sent as the AND it
  * spells. Values that are text rather than filter syntax keep their `+` literal: free-text search
- * phrases, DOIs, dates, URLs, exactly matched names, `biblio` fields, award numbers, and any value
- * the caller wrapped in quotes. A value that puts an AND operator beside a `|` (OR) fails, since
- * OpenAlex splits on `|` first and drops every alternative that ANDs more than one value. A value
- * sent double-quoted holds no `"` of its own, which would end the quoted phrase early and let the
- * text after it parse as further filter clauses. On a numeric key, a `|` alternative written
- * `>=N`, `<=N`, or `a..b` goes out as the hyphen range OpenAlex reads (`N-`, `-N`, `a-b`), and a
- * range it cannot read — a negative bound, a reversed range, a negated comparison or open range on
- * a key that takes none — fails. A leading `!` is sent against the text it negates.
+ * phrases, DOIs, dates, URLs, exactly matched names, `biblio` fields, award numbers and schemes,
+ * and any value the caller wrapped in quotes. A value that puts an AND operator beside a `|` (OR)
+ * fails, since OpenAlex splits on `|` first and drops every alternative that ANDs more than one
+ * value. A value sent double-quoted fails when a `"` of its own would end the quoted phrase early
+ * and let the text after it parse as further filter clauses. On a numeric key, a `|` alternative
+ * written `>=N`, `<=N`, or `a..b` goes out as the hyphen range OpenAlex reads (`N-`, `-N`, `a-b`),
+ * and a range it cannot read — a negative bound, a reversed range, a negated comparison or open
+ * range on a key that takes none — fails. A Wikidata ID goes out in every spelling its key stores,
+ * and a `doi_starts_with` value in the one form OpenAlex reads as a prefix, a list of prefixes
+ * failing. A leading `!` is sent against the text it negates.
  * @module services/openalex/filter-values
  */
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
-import { type IdentifierUrl, readIdentifierUrl } from './identifier-url.js';
+import { type IdentifierUrl, readIdentifierUrl, readWikidataId } from './identifier-url.js';
 import isoCodes from './iso-codes.json' with { type: 'json' };
 
 /**
@@ -119,8 +121,9 @@ function assertPairedQuotes(key: string, value: string): void {
  * outer pair (a leading `!` aside). OpenAlex ends a quoted phrase at the next `"` with no escape
  * for one inside, so an interior quote closes the phrase early and the text after it reads as
  * further filter clauses. Checking the value as sent, after any wrapping, is what catches a
- * caller's quote pair the wrap encloses (`"New York"|Boston` goes out as `""New York"|Boston"`).
- * Runs before any request.
+ * caller's quote pair the wrap encloses (`"cats, dogs" ` goes out as `""cats, dogs" "`). A
+ * whole-text value the server quotes is checked by `assertPhraseHoldsQuotes()` instead. Runs before
+ * any request.
  */
 function assertNoInteriorQuote(key: string, sent: string): void {
   const trimmed = sent.trim();
@@ -133,6 +136,31 @@ function assertNoInteriorQuote(key: string, sent: string): void {
       { reason: 'quote_in_filter_value', filterKey: key },
     );
   }
+}
+
+/**
+ * Reject a whole-text `phrase` about to be wrapped in double quotes when its own quotes would end
+ * the wrap early. OpenAlex matches a stored value that holds quotes (`["Preventieprogramma 4"]`)
+ * inside the outer pair, but splits clauses on every comma outside a quote pair, counting the
+ * value's own quotes. So they must come in pairs, with no comma between an opening one and its
+ * closing one: inside the outer pair, that comma is outside quotes. In a `|` list OpenAlex strips
+ * the quotes at an alternative's edges and matches nothing, so a list holds none. Runs before any
+ * request.
+ */
+function assertPhraseHoldsQuotes(key: string, phrase: string): void {
+  if (!phrase.includes('"')) return;
+  let open = false;
+  let readable = !phrase.includes('|');
+  for (let index = 0; readable && index < phrase.length; index++) {
+    const char = phrase[index];
+    if (char === '"') open = !open;
+    else if (char === ',' && open) readable = false;
+  }
+  if (readable && !open) return;
+  throw validationError(
+    `Filter ${quoteCallerText(key)} value is sent to OpenAlex as a quoted phrase, which can hold double quotes of its own only in pairs, with no comma between them, and not in a "|" list. Search one value at a time, or remove the double quotes.`,
+    { reason: 'quote_in_filter_value', filterKey: key },
+  );
 }
 
 /**
@@ -164,8 +192,9 @@ function isFreeTextSearchKey(key: string): boolean {
  * (`primary_location.landing_page_url`), which can carry a `+` of its own — every `_url` key but a
  * `has_` boolean such as `has_pdf_url`; a name matched exactly (`display_name`,
  * `awards.funder_display_name`), such as the keyword `C++` or the funder `Erasmus+`; a `biblio`
- * field, such as the combined issue `1+2`; and an award number as its funder deposited it
- * (`awards.funder_award_id`).
+ * field, such as the combined issue `1+2`; an award number as its funder deposited it
+ * (`awards.funder_award_id`); and an award's one funding scheme (`Biodiversa+`), which leaves an
+ * AND nothing to match.
  */
 function keepsPlusLiteral(field: string): boolean {
   if (isFreeTextSearchKey(field) || field.startsWith('biblio.')) return true;
@@ -176,6 +205,7 @@ function keepsPlusLiteral(field: string): boolean {
     leaf === 'display_name' ||
     leaf === 'funder_display_name' ||
     leaf === 'funder_award_id' ||
+    leaf === 'funder_scheme' ||
     leaf.endsWith('_date') ||
     (leaf.endsWith('_url') && !leaf.startsWith('has_'))
   );
@@ -256,23 +286,65 @@ function closedNegation(value: string): string {
   return text === negated ? value : `!${text}`;
 }
 
+/** The most `|` alternatives OpenAlex reads in one filter value; it refuses a longer list. */
+const MAX_ALTERNATIVES = 100;
+
 /**
- * The value as one double-quoted phrase, when a phrase key's value has a space between words and
- * the caller has not quoted it; otherwise `undefined`. OpenAlex reads an unquoted space as AND,
- * so `geo.city:New York` asks for a city named both `New` and `York` and matches nothing, while
- * `geo.city:"New York"` matches the city. The quote goes around the whole value: OpenAlex strips
- * it before reading `!` and `|`, so `"!New York"` excludes the city and `"New York|Boston"`
- * matches either — and it reads a quote around a single `|` alternative as part of that
- * alternative. It keeps edge whitespace inside the quotes (`" New York "` matches nothing), so the
- * phrase is sent trimmed. A value with a `+` that means AND is left alone: no single clause ANDs a
- * phrase with another value, quoted or not, so it goes out as it did before.
+ * A whole-text key's value double-quoted, so its spaces and commas are text. The quote goes around
+ * the whole value: OpenAlex strips it before reading `!` and `|`, so `"!New York"` excludes the
+ * city and `"New York|Boston"` matches either.
+ *
+ * Edge whitespace is kept inside quotes, and both readings of it are real: the stored value can
+ * have it (the award scheme `Small Grant ` beside `Small Grant`), or the caller can have typed it by
+ * accident. So an alternative with edge whitespace goes out trimmed and as given. OpenAlex trims
+ * every alternative of a list but not inside its quotes, so each is then quoted on its own
+ * (`"Small Grant"|"Small Grant "`). A list those extra alternatives would take past
+ * `MAX_ALTERNATIVES` goes out trimmed, as does one they would take past the URL length OpenAlex
+ * reads (`trimmedWholeText()`).
  */
-function quotedPhrase(field: string, value: string): string | undefined {
+function wholeTextPhrase(key: string, value: string): string {
+  const phrase = value.trim();
+  assertPhraseHoldsQuotes(key, phrase);
+  const trimmed = `"${phrase}"`;
+  if (phrase.includes('"')) return trimmed;
+
+  const negation = phrase.startsWith('!') ? '!' : '';
+  const alternatives = (negation ? value.trimStart().slice(1) : value).split('|');
+  const sent = alternatives.flatMap((alternative) => {
+    const text = alternative.trim();
+    return text === alternative || text === '' || text === 'null' ? [text] : [text, alternative];
+  });
+  if (sent.length === alternatives.length || sent.length > MAX_ALTERNATIVES) return trimmed;
+  return `"${negation}${sent.join('"|"')}"`;
+}
+
+/**
+ * A whole-text key's value with no whitespace at the ends of its `|` alternatives, which
+ * `wholeTextPhrase()` then sends once each; any other key's value is returned as given.
+ */
+export function trimmedWholeText(key: string, value: string): string {
+  if (!isPhraseKey(key.replaceAll('-', '_'))) return value;
+  return value
+    .split('|')
+    .map((alternative) => alternative.trim())
+    .join('|');
+}
+
+/**
+ * The value as `wholeTextPhrase()` quotes it, when it is a phrase key's and the caller has not
+ * quoted it; `undefined` where the key takes no phrase or the value matches the same unquoted: one
+ * word with no edge whitespace, or with quotes of its own (`["Sportimpuls"]`). OpenAlex reads an
+ * unquoted space as AND, so `geo.city:New York` asks for a city named both `New` and `York` and
+ * matches nothing, while `geo.city:"New York"` matches the city. A value with a `+` that means AND
+ * is left alone: no single clause ANDs a phrase with another value, quoted or not.
+ */
+function quotedPhrase(key: string, field: string, value: string): string | undefined {
   if (!isPhraseKey(field)) return;
   const phrase = value.trim();
-  if (!phrase.includes(' ') || isQuoted(phrase)) return;
+  if (phrase === '' || isQuoted(phrase)) return;
   if (phrase.includes('+') && !keepsPlusLiteral(field)) return;
-  return `"${phrase}"`;
+  if (!phrase.includes(' ') && (phrase === value || phrase.includes('"'))) return;
+  return wholeTextPhrase(key, value);
 }
 
 /**
@@ -280,17 +352,20 @@ function quotedPhrase(field: string, value: string): string | undefined {
  * and the comma could only read as OpenAlex's clause separator. A free-text search value, a phrase
  * key's, or a word-matched name key's goes out whole and double-quoted, as written — `|` still ORs
  * inside the quotes, a leading `!` still negates the whole value, and a `+` is the literal
- * character, which no clause could AND with a phrase anyway. Except on a search key, the value is
- * trimmed first, as `quotedPhrase()` trims, and one the caller quoted (a leading `!` aside) is
- * sent as written. Either way the value as sent cannot hold a `"` inside its outer pair, which
- * would end the quoted phrase early (`quote_in_filter_value`).
+ * character, which no clause could AND with a phrase anyway. A phrase key's is quoted as
+ * `wholeTextPhrase()` quotes it and a word-matched name key's is trimmed first; one the caller
+ * quoted (a leading `!` aside) is sent as written. A `"` inside the outer pair that would end the
+ * quoted phrase early fails as `quote_in_filter_value`.
  */
 export function quotedCommaValue(key: string, value: string): string | undefined {
+  const field = key.replaceAll('-', '_');
   let sent: string;
   if (isFreeTextSearchKey(key)) {
     sent = value.startsWith('"') && value.endsWith('"') ? value : `"${value}"`;
-  } else if (takesQuotedText(key.replaceAll('-', '_'))) {
-    const phrase = closedNegation(value).trim();
+  } else if (takesQuotedText(field)) {
+    const closed = closedNegation(value);
+    const phrase = closed.trim();
+    if (isPhraseKey(field) && !isQuoted(phrase)) return wholeTextPhrase(key, closed);
     sent = isQuoted(phrase) ? phrase : `"${phrase}"`;
   } else {
     return;
@@ -593,7 +668,8 @@ const DOI_SEGMENT = /[^|\s"]+/g;
  * matches: its canonical `https://` URL, or on `doi_starts_with` the bare DOI prefix. A leading
  * `!`, the operators, the caller's quotes, and every other segment (a bare ID, `null`) stay as
  * given. A lone `doi` is returned whole: OpenAlex reads any spelling there, and only in a `|` list
- * matches the canonical URL and the bare DOI alone.
+ * matches the canonical URL and the bare DOI alone. A `doi_starts_with` value goes on to
+ * `doiPrefixValue()`.
  */
 function identifierValue(field: string, scheme: IdentifierUrl['scheme'], value: string): string {
   if (field === 'doi' && !value.includes('|')) return value;
@@ -606,15 +682,147 @@ function identifierValue(field: string, scheme: IdentifierUrl['scheme'], value: 
 }
 
 /**
+ * A value's `|` alternatives, each trimmed and read through the quotes the caller wrapped the value
+ * in, and whether a leading `!`, on either side of those quotes, negates the list.
+ */
+function readAlternatives(value: string): { alternatives: string[]; negated: boolean } {
+  let text = value.trim();
+  const outerNegation = text.startsWith('!');
+  if (outerNegation) text = text.slice(1).trim();
+  if (isQuoted(text)) text = text.slice(1, -1).trim();
+  const innerNegation = !outerNegation && text.startsWith('!');
+  if (innerNegation) text = text.slice(1);
+  return {
+    alternatives: text.split('|').map((alternative) => alternative.trim()),
+    negated: outerNegation || innerNegation,
+  };
+}
+
+/**
+ * A `doi_starts_with` value, its URLs already bare prefixes, in the form OpenAlex reads as one.
+ *
+ * - A prefix goes out in lowercase, the case OpenAlex stores every DOI in: `10.5281/ZENODO` matches
+ *   nothing.
+ * - A lone negated prefix goes out twice, `!10.1038|10.1038`. OpenAlex reads the `!` as part of a
+ *   lone prefix and matches nothing, but reads a negated list as prefixes and returns every work
+ *   outside them, so a negated list goes out as given. A stray quote in the prefix is refused here,
+ *   before it pairs up with its own copy.
+ * - A `|` list of prefixes fails: OpenAlex compares each alternative with the whole stored DOI URL,
+ *   so no prefix in it matches, beside `null` included. An empty or repeated alternative adds none,
+ *   so `10.1038|` is one prefix.
+ */
+function doiPrefixValue(key: string, value: string): string {
+  const prefixes = value.toLowerCase();
+  const { alternatives, negated } = readAlternatives(prefixes);
+  const given = new Set(alternatives.filter((alternative) => alternative !== ''));
+  const [first = ''] = given;
+  if (given.size === 1 && alternatives.length > 1) {
+    return doiPrefixValue(key, `${negated ? '!' : ''}${first}`);
+  }
+  if (alternatives.length === 1) {
+    if (!negated || first === '' || first === 'null') return prefixes;
+    assertPairedQuotes(key, first);
+    return `!${first}|${first}`;
+  }
+  if (negated || given.size === 0) return prefixes;
+  throw validationError(
+    `Filter ${quoteCallerText(key)} takes one DOI prefix: in a "|" list OpenAlex compares each alternative with the whole DOI, so no prefix in it matches. Run one call per prefix; a list of whole DOIs goes in "doi".`,
+    { reason: 'doi_prefix_list_in_filter_value', filterKey: key },
+  );
+}
+
+/**
+ * What precedes the Q-ID in the Wikidata URL of a funder or publisher, most common first. Each
+ * record stores one of the four (read off every funder and publisher, 2026-12-15).
+ */
+const ORGANIZATION_WIKIDATA_SPELLINGS = [
+  'https://www.wikidata.org/entity/',
+  'https://www.wikidata.org/wiki/',
+  'https://wikidata.org/entity/',
+  'wikidata.org/wiki/',
+];
+
+/**
+ * The (hyphen-normalized) filter keys holding a Wikidata URL, each with every spelling OpenAlex
+ * stores there. A key matches a record's own spelling alone, so where records differ, one spelling
+ * finds only part of them.
+ */
+const WIKIDATA_FILTER_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['concepts.wikidata', ['https://www.wikidata.org/wiki/']],
+  ['ids.wikidata', ORGANIZATION_WIKIDATA_SPELLINGS],
+  ['wikidata', ORGANIZATION_WIKIDATA_SPELLINGS],
+]);
+
+/**
+ * A Wikidata key's value with each item — a bare `Q…` or any Wikidata URL for one — in the
+ * spellings the key stores, joined with `|` where it stores more than one. A leading `!` negates
+ * them all; any other alternative (`null`) stays as given.
+ *
+ * A list whose spellings pass `MAX_ALTERNATIVES` goes out as given when each item is already
+ * written as OpenAlex stores one, and fails otherwise. On a key with more than one spelling, a value
+ * that ANDs items goes out as given: a record holds one Wikidata URL, so it matches nothing in any
+ * spelling.
+ */
+function wikidataValue(key: string, spellings: readonly string[], value: string): string {
+  if (spellings.length === 1) {
+    return value.replace(IDENTIFIER_SEGMENT, (segment) => {
+      const negation = segment.startsWith('!') ? '!' : '';
+      const item = readWikidataId(segment.slice(negation.length));
+      return item === undefined ? segment : `${negation}${spellings[0]}${item}`;
+    });
+  }
+
+  const { alternatives, negated } = readAlternatives(value);
+  if (alternatives.some((alternative) => /[+\s]/.test(alternative))) return value;
+  const items = new Set<string>();
+  const sent = new Set<string>();
+  let asStored = true;
+  for (const alternative of alternatives) {
+    const text = negated && alternative.startsWith('!') ? alternative.slice(1) : alternative;
+    const item = readWikidataId(text);
+    if (item === undefined) {
+      sent.add(alternative);
+      continue;
+    }
+    items.add(item);
+    asStored &&= spellings.some((spelling) => text === `${spelling}${text.slice(-item.length)}`);
+    for (const spelling of spellings) sent.add(`${spelling}${item}`);
+  }
+  if (items.size === 0) return value;
+  if (sent.size <= MAX_ALTERNATIVES) return `${negated ? '!' : ''}${[...sent].join('|')}`;
+  if (asStored) return value;
+  const others = sent.size - items.size * spellings.length;
+  const most = Math.max(0, Math.floor((MAX_ALTERNATIVES - others) / spellings.length));
+  throw validationError(
+    `Filter ${quoteCallerText(key)} lists ${items.size} Wikidata IDs, more than one call can match. OpenAlex stores these URLs in ${spellings.length} spellings and reads at most ${MAX_ALTERNATIVES} "|" values, so this filter takes at most ${most} IDs.`,
+    {
+      reason: 'too_many_wikidata_ids',
+      filterKey: key,
+      recovery: {
+        hint: negated
+          ? `Put at most ${most} of the IDs under each of \`wikidata\` and \`ids.wikidata\`, which exclude together in one call; separate calls each exclude only their own.`
+          : `Split the list into calls of at most ${most} IDs.`,
+      },
+    },
+  );
+}
+
+/**
  * The value with its key's own conversion applied, before any quoting: each `|` alternative of a
  * numeric key's value as `numericAlternative()` writes it, each identifier URL of an ORCID, ROR,
- * DOI, or PMID key's value as `identifierValue()` writes it, or each `|`/`+` segment of a country
- * or `language` value converted to its code, a leading `!` and the operators kept. Any other key's
- * value is returned as given.
+ * DOI, or PMID key's value as `identifierValue()` writes it, a `doi_starts_with` value as
+ * `doiPrefixValue()` does, a Wikidata key's as `wikidataValue()` does, or each `|`/`+` segment of a
+ * country or `language` value converted to its code, a leading `!` and the operators kept. Any other
+ * key's value is returned as given.
  */
 function convertedValue(key: string, field: string, value: string): string {
   const scheme = IDENTIFIER_FILTER_KEYS.get(field);
-  if (scheme !== undefined) return identifierValue(field, scheme, value);
+  if (scheme !== undefined) {
+    const identifiers = identifierValue(field, scheme, value);
+    return field === 'doi_starts_with' ? doiPrefixValue(key, identifiers) : identifiers;
+  }
+  const spellings = WIKIDATA_FILTER_KEYS.get(field);
+  if (spellings !== undefined) return wikidataValue(key, spellings, value);
   if (NUMERIC_FILTER_KEYS.has(field)) {
     return value
       .split('|')
@@ -646,15 +854,18 @@ function convertedValue(key: string, field: string, value: string): string {
  * `numericAlternative()` writes it, or fails as `invalid_range_in_filter_value`.
  * On an ORCID, ROR, DOI, or PMID key (`IDENTIFIER_FILTER_KEYS`), each identifier URL goes out in
  * the spelling the key matches, inside the caller's quotes too, as `identifierValue()` writes it.
+ * A `doi_starts_with` list of prefixes fails as `doi_prefix_list_in_filter_value`. On a Wikidata key
+ * (`WIKIDATA_FILTER_KEYS`), each item goes out in every spelling the key stores, or the list fails
+ * as `too_many_wikidata_ids`.
  * On a country key or `language`, each `|`/`+` segment is trimmed and converted on its own, a
  * leading `!` and the operators kept, so a multi-word name is one value (`South Korea|Japan` →
  * `KR|JP`); upstream accepts a hyphenated key spelling, so `country-code` reads as
- * `country_code`. A phrase key's multi-word value goes out as `quotedPhrase()` writes it. A value
+ * `country_code`. A phrase key's value goes out as `quotedPhrase()` writes it. A value
  * the caller wrapped in quotes goes out as written, its `+` a literal character. Otherwise, unless
  * `keepsPlusLiteral()`, each `+` becomes a space: OpenAlex reads AND only from a decoded space — a
  * raw `+` in the query string, which is what `URLSearchParams` sends for a space — and reads a
- * `%2B` as a literal plus. Any value sent double-quoted is checked for a `"` of its own
- * (`assertNoInteriorQuote()`).
+ * `%2B` as a literal plus. Any value sent double-quoted is checked for a `"` of its own that would
+ * end it early (`assertNoInteriorQuote()`, `assertPhraseHoldsQuotes()`).
  */
 export function upstreamFilterValue(key: string, given: string): string {
   const field = key.replaceAll('-', '_');
@@ -662,11 +873,8 @@ export function upstreamFilterValue(key: string, given: string): string {
   if (mixesOrWithPlus(field, value)) throw mixedAndOrError(key);
   const converted = convertedValue(key, field, value);
   if (mixesOrWithSpace(field, converted)) throw mixedAndOrError(key);
-  const phrase = quotedPhrase(field, converted);
-  if (phrase !== undefined) {
-    assertNoInteriorQuote(key, phrase);
-    return phrase;
-  }
+  const phrase = quotedPhrase(key, field, converted);
+  if (phrase !== undefined) return phrase;
   /**
    * A value the caller wrapped in quotes goes out as written, its `+` a literal character, and
    * carries no `"` beyond that pair. Free-text search values are the exception: OpenAlex reads a

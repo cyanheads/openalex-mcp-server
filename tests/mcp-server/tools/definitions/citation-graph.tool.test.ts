@@ -14,6 +14,10 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
 import type { EntityRecord, SearchParams, SearchResult } from '@/services/openalex/types.js';
 import {
+  expectFilterPreflightFailure,
+  FILTER_PREFLIGHT_CASES,
+} from '../../../helpers/filter-preflight.js';
+import {
   nodeTypes,
   nonAutolinks,
   renderedText as readMarkdown,
@@ -1326,6 +1330,16 @@ describe('getCitationGraphTool', () => {
       const entry = getCitationGraphTool.errors?.find((e) => e.reason === 'quote_in_filter_value');
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
+
+    it.each(FILTER_PREFLIGHT_CASES)(
+      'fails $reason before any request, with its declared recovery (gh #178, #179)',
+      async (testCase) => {
+        const outcome = await run(testCase.filters);
+        expectFilterPreflightFailure(outcome, getCitationGraphTool, testCase, (result) =>
+          readMarkdown(textOf(result)),
+        );
+      },
+    );
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {

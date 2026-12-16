@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 06:35:49
+Generated on: 2026-12-16 07:35:09
 
 ```text
 openalex-mcp-server/
@@ -196,6 +196,7 @@ openalex-mcp-server/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── helpers/
+│   │   ├── filter-preflight.ts
 │   │   ├── markdown.ts
 │   │   ├── openalex-records.ts
 │   │   └── tool-result.ts

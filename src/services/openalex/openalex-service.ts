@@ -39,7 +39,12 @@ import {
 import { mergeUpstreamBudget, parseUpstreamBudget, type UpstreamBudget } from './budget.js';
 import fieldCatalog from './field-catalog.json' with { type: 'json' };
 import { rankFields } from './field-ranker.js';
-import { quoteCallerText, quotedCommaValue, upstreamFilterValue } from './filter-values.js';
+import {
+  quoteCallerText,
+  quotedCommaValue,
+  trimmedWholeText,
+  upstreamFilterValue,
+} from './filter-values.js';
 import { isGroupableField } from './groupable-fields.js';
 import { readIdentifierUrl } from './identifier-url.js';
 import { normalizeProviderText, normalizeProviderValue } from './provider-text.js';
@@ -242,17 +247,19 @@ type FilterClause = [key: string, value: string];
  *
  * Every other value goes out as `upstreamFilterValue()` writes it: country and `language` values
  * converted to the codes OpenAlex stores (a country segment that cannot be a code throws
- * `invalid_country_code`), an ORCID, ROR, DOI, or PubMed URL in the spelling its key matches, a
- * multi-word value on a key matched as whole text (`geo.city`, `awards.funder_display_name`, …)
- * double-quoted so OpenAlex reads it as one phrase, and the AND
+ * `invalid_country_code`), an ORCID, ROR, DOI, PubMed, or Wikidata URL in the spelling its key
+ * matches, a multi-word value on a key matched as whole text (`geo.city`,
+ * `awards.funder_display_name`, …) double-quoted so OpenAlex reads it as one phrase, and the AND
  * operator — a `+`, or a space on a key where words mean AND — sent as the AND it spells. A value
  * that puts that operator beside a `|` throws `mixed_and_or_in_filter_value`, since OpenAlex drops
  * every `|` alternative that ANDs more than one value; a value sent double-quoted that carries a
- * `"` of its own throws `quote_in_filter_value`. A value left unquoted with an unmatched `"`
- * throws `unmatched_quote_in_filter_value`. On a numeric key, `>=N`, `<=N`, and `a..b` go out as
- * OpenAlex's hyphen ranges, and a range it cannot read (a negative bound, a reversed range, a
- * negated comparison or open range where the key takes none) throws
- * `invalid_range_in_filter_value`. Every throw runs before any request.
+ * `"` of its own OpenAlex would end it at throws `quote_in_filter_value`. A value left unquoted
+ * with an unmatched `"` throws `unmatched_quote_in_filter_value`. A `doi_starts_with` list of
+ * prefixes, which matches nothing, throws `doi_prefix_list_in_filter_value`, and more Wikidata IDs
+ * than one value holds in every stored spelling throw `too_many_wikidata_ids`. On a numeric key,
+ * `>=N`, `<=N`, and `a..b` go out as OpenAlex's hyphen ranges, and a range it cannot read (a
+ * negative bound, a reversed range, a negated comparison or open range where the key takes none)
+ * throws `invalid_range_in_filter_value`. Every throw runs before any request.
  *
  * Exported for the timing suite, which runs it on caller-sized keys and values.
  */
@@ -351,26 +358,12 @@ const ENTITY_TYPES_BY_ID_PREFIX: Record<string, readonly EntityType[]> = {
 };
 
 /**
- * The Crossref Funder Registry's DOI prefix. Funders are keyed by these DOIs, which
- * `funderByDoi()` looks up on the `ids.doi` filter. A few thousand works carry one too, by
- * mis-attribution, so a funder DOI still reaches a work when the caller asks for works.
+ * The Crossref Funder Registry's DOI prefix, which every DOI OpenAlex holds for a funder carries. A
+ * few thousand works carry one too, by mis-attribution, so a funder DOI still reaches a work when
+ * the caller asks for works. Any other DOI is a work's, which is why `ENTITY_TYPES_BY_ID_PREFIX`
+ * lists no funder under `doi`.
  */
 const FUNDER_REGISTRY_DOI_PREFIX = '10.13039/';
-
-/**
- * A DOI the funder `ids.doi` filter can match as one literal value: a DOI shape with nothing in
- * it that filter syntax reads as structure — `|` (OR), `+` (AND), `,` (clause separator), or
- * whitespace. A leading `!`, `<`, or `>` fails the `10.` anchor.
- */
-const FUNDER_DOI_FILTER_VALUE = /^10\.\d{4,}\/[^\s,|+]+$/;
-
-/**
- * The filter clause that matches a funder by its bare DOI, or undefined for a value that clause
- * would read as more than one literal DOI — it could only match some other funder, or every one.
- */
-export function funderDoiFilter(doi: string): string | undefined {
-  return FUNDER_DOI_FILTER_VALUE.test(doi) ? `ids.doi:${doi}` : undefined;
-}
 
 /**
  * Detect ID format and return the API path segment. A DOI, ORCID, ROR, PubMed, or PubMed Central
@@ -1294,9 +1287,9 @@ function translateFilters(
 /**
  * The `filter` parameter a search, group_by, or name search over `filters` sends: keys
  * translated, then each clause built by `buildFilterString()`, whose pre-flight throws
- * (`comma_in_filter_value`, `invalid_country_code`, `invalid_range_in_filter_value`,
- * `mixed_and_or_in_filter_value`, `quote_in_filter_value`, `unmatched_quote_in_filter_value`) it
- * shares.
+ * (`comma_in_filter_value`, `doi_prefix_list_in_filter_value`, `invalid_country_code`,
+ * `invalid_range_in_filter_value`, `mixed_and_or_in_filter_value`, `quote_in_filter_value`,
+ * `too_many_wikidata_ids`, `unmatched_quote_in_filter_value`) it shares.
  * Exported so a tool that spends a request before its search — the citation graph's seed lookup —
  * can run those checks first and fail without one.
  */
@@ -1306,6 +1299,12 @@ export function buildSearchFilter(
 ): string {
   return buildFilterString(translateFilters(entityType, filters));
 }
+
+/**
+ * The longest URL `fitFilter()` leaves as built. OpenAlex answers a request line (method, path,
+ * query, and HTTP version) over 8,190 bytes with HTTP 400.
+ */
+const MAX_REQUEST_URL_LENGTH = 8_190;
 
 const MAX_ATTEMPTS = 3;
 const BASE_BACKOFF_MS = 1000;
@@ -1833,11 +1832,11 @@ function inferContext(
 /**
  * What a request path addresses: the entity type it reads, and its `route` — the path with a
  * by-ID segment written as `{id}`, so a log record names the endpoint without the caller's DOI,
- * ID, or slug. The service builds four shapes: `/<entity_type>` (a list, filter, group_by,
- * sample, or funder-DOI request) and `/<entity_type>/<id>` (an ID that may hold `/`, as a DOI
- * does) read the first segment, `/autocomplete/<entity_type>` reads the one after it, and
- * cross-entity `/autocomplete` names no entity type. Exported for the timing suite, which runs it
- * on a caller-sized by-ID path.
+ * ID, or slug. The service builds four shapes: `/<entity_type>` (a list, filter, group_by, or
+ * sample request) and `/<entity_type>/<id>` (an ID that may hold `/`, as a DOI does) read the
+ * first segment, `/autocomplete/<entity_type>` reads the one after it, and cross-entity
+ * `/autocomplete` names no entity type. Exported for the timing suite, which runs it on a
+ * caller-sized by-ID path.
  */
 export function parseRequestPath(path: string): {
   entityType: EntityType | undefined;
@@ -1997,6 +1996,28 @@ class OpenAlexService {
       if (value) url.searchParams.set(key, value);
     }
     return url;
+  }
+
+  /**
+   * Shorten `queryParams.filter` when the request it belongs to is longer than OpenAlex reads: a
+   * whole-text value with whitespace at its ends goes out both trimmed and as given, which can take
+   * a list that fits past the limit, so every such value then goes out trimmed alone. Called once
+   * every other parameter is set. A request still too long is left to OpenAlex's own refusal.
+   */
+  private fitFilter(
+    path: string,
+    queryParams: Record<string, string>,
+    entityType: EntityType,
+    filters: Record<string, string> | undefined,
+  ): void {
+    if (!hasEntries(filters)) return;
+    if (this.buildRequestUrl(path, queryParams).href.length <= MAX_REQUEST_URL_LENGTH) return;
+    queryParams.filter = buildFilterString(
+      translateFilters(entityType, filters).map(([key, value]) => [
+        key,
+        trimmedWholeText(key, value),
+      ]),
+    );
   }
 
   /**
@@ -2382,10 +2403,6 @@ class OpenAlexService {
       assertIdMatchesEntityType(normalizedId, params.entityType);
       const select = resolveSelect(params.entityType, params.select);
 
-      if (params.entityType === 'funders' && normalizedId.startsWith('doi:')) {
-        return this.funderByDoi(normalizedId.slice('doi:'.length), select, ctx);
-      }
-
       const data = (await this.requestWithin(
         byIdPath(params.entityType, normalizedId, params.id),
         select ? { select: select.join(',') } : {},
@@ -2443,6 +2460,7 @@ class OpenAlexService {
       queryParams.cursor = params.cursor ?? '*';
     }
 
+    this.fitFilter(`/${params.entityType}`, queryParams, params.entityType, params.filters);
     const searchRequest = this.requestWithin(
       `/${params.entityType}`,
       queryParams,
@@ -2482,38 +2500,6 @@ class OpenAlexService {
         data.results,
         authorListShape(params.entityType, params.select),
       ),
-    };
-  }
-
-  /**
-   * Look a funder up by its Crossref Funder Registry DOI: a one-result list request on the
-   * `ids.doi` filter, which OpenAlex bills like any list request. A value the filter would read as
-   * more than one literal DOI fails as not found without a request (see `funderDoiFilter`).
-   */
-  private async funderByDoi(
-    doi: string,
-    select: string[] | undefined,
-    ctx: Context,
-  ): Promise<SearchResult> {
-    const missing = () =>
-      notFound(`No funder in OpenAlex carries the DOI ${doi}.`, {
-        reason: 'entity_not_found',
-        path: '/funders',
-      });
-    const filter = funderDoiFilter(doi);
-    if (!filter) throw missing();
-
-    const data = (await this.request(
-      '/funders',
-      { filter, per_page: '1', ...(select ? { select: select.join(',') } : {}) },
-      ctx,
-    )) as { results: EntityRecord[] };
-    const [record] = data.results;
-    if (!record) throw missing();
-
-    return {
-      meta: { count: 1, per_page: 1, next_cursor: null },
-      results: normalizeEntityRecords([record]),
     };
   }
 
@@ -2695,6 +2681,7 @@ class OpenAlexService {
     const metricName = order.kind === 'rank' ? order.metricName : undefined;
 
     const path = `/${params.entityType}`;
+    this.fitFilter(path, queryParams, params.entityType, params.filters);
     const data = (await this.request(path, queryParams, ctx)) as {
       meta: {
         count: number;
@@ -2869,6 +2856,7 @@ class OpenAlexService {
     // Filters come only with an entity type (`AutocompleteParams`), translated as a search's are.
     if (params.entityType && hasEntries(params.filters)) {
       queryParams.filter = buildSearchFilter(params.entityType, params.filters);
+      this.fitFilter(path, queryParams, params.entityType, params.filters);
     }
 
     const data = (await this.request(path, queryParams, ctx, deadlineMs)) as {

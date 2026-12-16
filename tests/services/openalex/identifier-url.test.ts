@@ -1,12 +1,12 @@
 /**
- * @fileoverview Tests for the identifier-URL reader: every host, scheme, and case a DOI, ORCID,
- * ROR, PubMed, or PubMed Central URL is written in, and the look-alikes that are none of them.
- * Its timing shapes live in `security.test.ts`.
+ * @fileoverview Tests for the identifier-URL readers: every host, scheme, and case a DOI, ORCID,
+ * ROR, PubMed, PubMed Central, or Wikidata URL is written in, and the look-alikes that are none of
+ * them. Their timing shapes live in `security.test.ts`.
  * @module services/openalex/identifier-url.test
  */
 
 import { describe, expect, it } from 'vitest';
-import { readIdentifierUrl } from '@/services/openalex/identifier-url.js';
+import { readIdentifierUrl, readWikidataId } from '@/services/openalex/identifier-url.js';
 
 const DOI = {
   scheme: 'doi',
@@ -169,5 +169,51 @@ describe('readIdentifierUrl (gh #172)', () => {
     'https://pmc.ncbi.nlm.nih.gov/articles/PMC/',
   ])('leaves %j unread', (value) => {
     expect(readIdentifierUrl(value)).toBeUndefined();
+  });
+});
+
+describe('readWikidataId (gh #178)', () => {
+  it.each([
+    'Q390551',
+    'q390551',
+    // the four spellings OpenAlex stores on funders and publishers
+    'https://www.wikidata.org/entity/Q390551',
+    'https://www.wikidata.org/wiki/Q390551',
+    'https://wikidata.org/entity/Q390551',
+    'wikidata.org/wiki/Q390551',
+    // and the others one is written in
+    'http://www.wikidata.org/entity/Q390551',
+    'https://m.wikidata.org/wiki/Q390551',
+    'www.wikidata.org/wiki/q390551',
+    'HTTPS://WWW.WIKIDATA.ORG/WIKI/Q390551',
+    'https://www.wikidata.org/wiki/Q390551/',
+    'https://www.wikidata.org/wiki/Q390551#P31',
+    'https://www.wikidata.org/wiki/Q390551?uselang=de',
+    'https://www.wikidata.org/wiki/Q390551/?uselang=de#P31',
+  ])('reads %s', (value) => {
+    expect(readWikidataId(value)).toBe('Q390551');
+  });
+
+  it.each([
+    '',
+    'Q',
+    'P31',
+    'Q390551x',
+    'Q390551 Q42',
+    'National Science Foundation',
+    'https://www.wikidata.org/wiki/Property:P31',
+    'https://www.wikidata.org/wiki/Special:EntityData/Q390551.json',
+    'https://www.wikidata.org/wiki/Q390551.json',
+    'https://www.wikidata.org/w/index.php?title=Q390551',
+    'https://www.wikidata.org/Q390551',
+    'https://en.wikipedia.org/wiki/Q390551',
+    'https://www.wikidata.org.example/wiki/Q390551',
+    'https://notwikidata.org/wiki/Q390551',
+    'https://wikidata.org@example.com/wiki/Q390551',
+    'https://www.wikidata.org:8443/wiki/Q390551',
+    'https://example.com/?u=https://www.wikidata.org/wiki/Q390551',
+    'ftp://www.wikidata.org/wiki/Q390551',
+  ])('leaves %j unread', (value) => {
+    expect(readWikidataId(value)).toBeUndefined();
   });
 });

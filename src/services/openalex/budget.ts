@@ -47,8 +47,7 @@ function readNumericHeader(headers: Headers, name: string): number | undefined {
  * `cost_usd` (present and identical on the other shapes) is unavailable exactly where
  * `costUsd: 0` is the most interesting signal — fetching by an OpenAlex ID, DOI, other external
  * identifier, or keyword slug is free. (An ID with characters past it, such as `W2741809807#x`,
- * bills like a list request, as does a funder looked up by its Funder Registry DOI, which is an
- * `ids.doi` list request; measured 2026-11-10.)
+ * bills like a list request; measured 2026-11-10.)
  *
  * Returns `undefined` unless the full set parses. A partial read would report a cost with no
  * budget to weigh it against, which is worse than reporting nothing. The prepaid balance sits

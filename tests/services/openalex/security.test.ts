@@ -1219,22 +1219,6 @@ describe('Security — OpenAlex URL parsing runs in linear time (gh #99)', () =>
   });
 
   /**
-   * A funder's DOI is checked against filter syntax before it becomes an `ids.doi` filter value
-   * — the same caller-sized `id`, timed the same way. Each shape but the line-break ones fails or
-   * matches the check at its far end, so the whole value is scanned; the check refuses any
-   * whitespace, so a line-break shape fails at its first blank. (gh #98)
-   */
-  const FUNDER_DOI_SHAPES: [string, (size: number) => string, number][] = [
-    ['a registrant code that never reaches its slash', (n) => `10.${'1'.repeat(n)}`, 5_000],
-    ['a long suffix ending in a comma', (n) => `10.13039/${'1'.repeat(n)},`, 5_000],
-    ['a long suffix ending in whitespace', (n) => `10.13039/${build('a-1.', n)} `, 1_250],
-    ['repeated DOI prefixes', (n) => build('10.13039/', n), 1_250],
-    ['repeated registrant openers', (n) => `${build('10.', n)}/x`, 1_250],
-    ['interleaved line breaks', (n) => `10.13039/${build('§1 x', n)}\ny`, 1_250],
-    ['blank and CRLF runs', (n) => `10.13039/${build('  \r\n', n)}`, 1_250],
-  ];
-
-  /**
    * Every by-ID `id` is encoded and split into path segments before the request — none of these
    * shapes is refused, so each is scanned end to end. (gh #109)
    */
@@ -1258,15 +1242,6 @@ describe('Security — OpenAlex URL parsing runs in linear time (gh #99)', () =>
       expectLinearCpuTime(from, (size) => cpuMsPerCall(pathFor, make(size)));
     },
   );
-
-  it.each(FUNDER_DOI_SHAPES)(
-    'funderDoiFilter: %s (gh #98)',
-    { timeout: 60_000 },
-    async (_label, make, from) => {
-      const { funderDoiFilter } = await import('@/services/openalex/openalex-service.js');
-      expectLinearCpuTime(from, (size) => cpuMsPerCall(funderDoiFilter, make(size)));
-    },
-  );
 });
 
 /**
@@ -1275,21 +1250,23 @@ describe('Security — OpenAlex URL parsing runs in linear time (gh #99)', () =>
  * or language value split into `|`/`+` segments that are trimmed and looked up, a multi-word
  * exact-match value or one holding a comma trimmed and quoted, the value checked for a `|` beside
  * an AND operator (`+` or a space in a `|` alternative) and, when it is sent quoted, for a stray
- * double quote, and the value's `+` turned into the AND upstream reads — so both are caller-sized
- * text. Timed the same way as the URL parse above (`expectLinearCpuTime`); only the digit run
- * passes 80k characters. Each shape's outcome — the clause sent, or refused as
- * `comma_in_filter_value`, `invalid_country_code`, `mixed_and_or_in_filter_value`, or
- * `quote_in_filter_value` — is checked at every size, so the path a shape is named for is the
- * one timed; a refused one is timed through the throw, message included. (gh #107, #101, #115)
+ * double quote, a Wikidata ID written in each stored spelling, a `doi_starts_with` prefix list
+ * refused, and the value's `+` turned into the AND upstream reads — so both are caller-sized
+ * text. Timed the same way as the URL parse above (`expectLinearCpuTime`); only the digit runs
+ * pass 80k characters. Each shape's outcome — the clause sent, or the reason it is refused for —
+ * is checked at every size, so the path a shape is named for is the one timed; a refused one is
+ * timed through the throw, message included. (gh #107, #101, #115, #178, #179, #180)
  */
 describe('Security — filter clauses are rewritten in linear time (gh #107, #101, #115)', () => {
   /** What `buildFilterString()` does with a clause: send it, or refuse it for this reason. */
   type ClauseOutcome =
     | 'sent'
     | 'comma_in_filter_value'
+    | 'doi_prefix_list_in_filter_value'
     | 'invalid_country_code'
     | 'mixed_and_or_in_filter_value'
-    | 'quote_in_filter_value';
+    | 'quote_in_filter_value'
+    | 'too_many_wikidata_ids';
 
   /**
    * [label, the clause for an input of a given size, smallest size, its outcome] — six doublings
@@ -1534,16 +1511,109 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       'quote_in_filter_value',
     ],
     [
-      'a stray quote in a multi-word phrase',
-      (n) => ['geo.city', build('a b" ', n)],
+      'a stray quote at the end of a multi-word phrase',
+      (n) => ['geo.city', `${build('a b ', n)}" c`],
       1_250,
       'quote_in_filter_value',
     ],
     [
-      'a stray quote in a phrase with line breaks',
-      (n) => ['raw_affiliation_strings', `${build('§1 x" ', n)}\ny`],
+      'a stray quote after one long line of a phrase',
+      (n) => ['raw_affiliation_strings', `${build('§1 x ', n)}"\ny`],
       1_250,
       'quote_in_filter_value',
+    ],
+    // Whole-text values with quotes of their own or edge whitespace (gh #180).
+    [
+      'paired quotes in a phrase',
+      (n) => ['funder_scheme', `x ${'"a" '.repeat(Math.ceil(n / 4))}`],
+      1_250,
+      'sent',
+    ],
+    [
+      'commas outside the quote pairs of a phrase',
+      (n) => ['funder_scheme', `x ${'"a", '.repeat(Math.ceil(n / 5))}y`],
+      1_250,
+      'sent',
+    ],
+    [
+      'quote pairs refused for the comma in the last one',
+      (n) => ['funder_scheme', `${'"a" '.repeat(Math.ceil(n / 4))}"b, c" d`],
+      1_250,
+      'quote_in_filter_value',
+    ],
+    ['padded alternatives', (n) => ['geo.city', build('a b |', n)], 1_250, 'sent'],
+    [
+      'blank and CRLF runs before a "|"',
+      (n) => ['geo.city', `a b${build('  \r\n', n)}|c`],
+      1_250,
+      'sent',
+    ],
+    // Wikidata IDs, each written in every spelling its key stores (gh #178).
+    [
+      'a Wikidata digit run that never ends',
+      (n) => ['ids.wikidata', `https://www.wikidata.org/wiki/Q${'1'.repeat(n)}x`],
+      5_000,
+      'sent',
+    ],
+    ['one Wikidata ID repeated', (n) => ['wikidata', build('Q1|', n)], 1_250, 'sent'],
+    [
+      'distinct Wikidata IDs past the limit',
+      (n) => [
+        'ids.wikidata',
+        Array.from({ length: Math.ceil(n / 9) }, (_, i) => `Q${1_000_000 + i}`).join('|'),
+      ],
+      1_250,
+      'too_many_wikidata_ids',
+    ],
+    [
+      'distinct Wikidata URLs past the limit, each as stored',
+      (n) => [
+        'wikidata',
+        Array.from(
+          { length: Math.ceil(n / 41) },
+          (_, i) => `https://www.wikidata.org/entity/Q${1_000_000 + i}`,
+        ).join('|'),
+      ],
+      1_250,
+      'sent',
+    ],
+    ['AND-joined Wikidata IDs', (n) => ['concepts.wikidata', build('Q1 ', n)], 1_250, 'sent'],
+    [
+      'blank and CRLF runs after a Wikidata URL',
+      (n) => ['wikidata', `wikidata.org/wiki/Q1?${build('  \r\n', n)}x`],
+      1_250,
+      'sent',
+    ],
+    // DOI prefixes, lowercased, a list refused and a lone negation paired (gh #179).
+    [
+      'a DOI prefix list',
+      (n) => ['doi_starts_with', build('10.1|10.2|', n)],
+      1_250,
+      'doi_prefix_list_in_filter_value',
+    ],
+    [
+      'a negated DOI prefix list',
+      (n) => ['doi_starts_with', `!${build('10.1|', n)}`],
+      1_250,
+      'sent',
+    ],
+    [
+      'a digit run in a negated DOI prefix',
+      (n) => ['doi_starts_with', `!10.${'1'.repeat(n)}`],
+      5_000,
+      'sent',
+    ],
+    [
+      'one DOI prefix among empty alternatives',
+      (n) => ['doi_starts_with', `10.1038${build(' |', n)}`],
+      1_250,
+      'sent',
+    ],
+    [
+      'blank and CRLF runs around a negated DOI prefix',
+      (n) => ['doi_starts_with', `!${build('  \r\n', n)}10.1038${build('  \r\n', n)}`],
+      1_250,
+      'sent',
     ],
   ];
 
@@ -1567,6 +1637,20 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       });
     },
   );
+});
+
+describe('Security — a whole-text value is trimmed in linear time (gh #180)', () => {
+  it.each([
+    ['padded alternatives', (n: number) => build('a b | ', n)],
+    ['blank and CRLF runs before a "|"', (n: number) => `a b${build('  \r\n', n)}|c`],
+    ['separators alone', (n: number) => build('|', n)],
+  ])('trimmedWholeText: %s', { timeout: 60_000 }, async (_label, make) => {
+    const { trimmedWholeText } = await import('@/services/openalex/filter-values.js');
+    expectLinearCpuTime(1_250, (size) => {
+      const value = make(size);
+      return cpuMsPerCall(() => trimmedWholeText('geo.city', value), value);
+    });
+  });
 });
 
 describe('Filter grammar scanners use linear CPU time', () => {
@@ -2160,6 +2244,49 @@ describe('Security — identifier URLs are read in linear time (gh #172)', () =>
     expect(readIdentifierUrl(make(from)) ? 'read' : 'unread').toBe(outcome);
     expectLinearCpuTime(from, (size) => cpuMsPerCall(readIdentifierUrl, make(size)));
   });
+
+  /** The Wikidata read, one shape per alternative of its grammar that a long run can extend. */
+  const WIKIDATA_SHAPES: typeof SHAPES = [
+    ['a bare digit run', (n) => `Q${'1'.repeat(n)}`, 5_000, 'read'],
+    ['a bare digit run that never ends', (n) => `Q${'1'.repeat(n)}x`, 5_000, 'unread'],
+    [
+      'a URL digit run that never ends',
+      (n) => `https://www.wikidata.org/wiki/Q${'1'.repeat(n)}x`,
+      5_000,
+      'unread',
+    ],
+    ['repeated hosts', (n) => build('wikidata.org/', n), 1_250, 'unread'],
+    ['repeated www. labels', (n) => build('www.', n), 1_250, 'unread'],
+    ['slash runs after an item', (n) => `wikidata.org/wiki/Q1${'/'.repeat(n)}`, 1_250, 'unread'],
+    [
+      'query and fragment openers after an item',
+      (n) => `wikidata.org/wiki/Q1${build('?#/', n)}`,
+      1_250,
+      'read',
+    ],
+    [
+      'one long query line ending in a break',
+      (n) => `wikidata.org/wiki/Q1?${build('§1 x', n)}\ny`,
+      1_250,
+      'read',
+    ],
+    [
+      'blank and CRLF runs in a query',
+      (n) => `wikidata.org/wiki/Q1?${build('  \r\n', n)}`,
+      1_250,
+      'read',
+    ],
+  ];
+
+  it.each(WIKIDATA_SHAPES)(
+    'readWikidataId: %s (gh #178)',
+    { timeout: 0 },
+    async (_label, make, from, outcome) => {
+      const { readWikidataId } = await import('@/services/openalex/identifier-url.js');
+      expect(readWikidataId(make(from)) ? 'read' : 'unread').toBe(outcome);
+      expectLinearCpuTime(from, (size) => cpuMsPerCall(readWikidataId, make(size)));
+    },
+  );
 });
 
 /**

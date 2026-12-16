@@ -12,6 +12,10 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AutocompleteEntityType, AutocompleteResult } from '@/services/openalex/types.js';
+import {
+  expectFilterPreflightFailure,
+  FILTER_PREFLIGHT_CASES,
+} from '../../../helpers/filter-preflight.js';
 import { nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
 import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
@@ -684,7 +688,7 @@ describe('resolveNameTool', () => {
       [
         'dx.doi.org funder DOI URL',
         'https://dx.doi.org/10.13039/100000001',
-        ['/funders?filter=ids.doi%3A10.13039%2F100000001&per_page=1'],
+        ['/funders/doi:10.13039/100000001'],
         'No funder in OpenAlex for DOI',
       ],
       [
@@ -702,7 +706,7 @@ describe('resolveNameTool', () => {
       [
         'funder DOI',
         '10.13039/100000001',
-        ['/funders?filter=ids.doi%3A10.13039%2F100000001&per_page=1'],
+        ['/funders/doi:10.13039/100000001'],
         'No funder in OpenAlex for DOI',
       ],
       ['bare PMID', '23903748', ['/works/pmid:23903748'], 'No work in OpenAlex for PMID'],
@@ -734,7 +738,6 @@ describe('resolveNameTool', () => {
         const paths = new Set(expected.map((request) => request.split('?')[0]));
         const { requests } = await routeToRealService((url) => {
           if (!paths.has(url.pathname)) return;
-          if (url.pathname === '/funders') return jsonResponse({ meta: { count: 0 }, results: [] });
           if (url.pathname === '/autocomplete') return jsonResponse({ results: [] });
           return new Response('<!doctype html><title>404</title>', { status: 404 });
         });
@@ -1142,6 +1145,7 @@ describe('resolveNameTool', () => {
       },
       '/funders/ror:021nxhr62': nsfFunder,
       '/funders/ror:https://ror.org/021nxhr62': nsfFunder,
+      '/funders/doi:10.13039/100000001': nsfFunder,
       '/publishers/ror:021nxhr62': {
         id: 'https://openalex.org/P4365365866',
         display_name: 'National Science Foundation',
@@ -1176,6 +1180,7 @@ describe('resolveNameTool', () => {
       '/institutions/ror:0zzzzzz99',
       '/funders/ror:0zzzzzz99',
       '/publishers/ror:0zzzzzz99',
+      '/funders/doi:10.13039/999999999',
       // The line break keeps this path from being a ROR alone, so it is sent whole, percent-encoded.
       // (gh #109)
       ...['institutions', 'funders', 'publishers'].map(
@@ -1199,13 +1204,6 @@ describe('resolveNameTool', () => {
           return Promise.resolve(
             new Response('<!doctype html><title>404</title>', { status: 404 }),
           );
-        }
-        if (path === '/funders') {
-          const hit = url.searchParams.get('filter') === 'ids.doi:10.13039/100000001';
-          return json({
-            meta: { count: hit ? 1 : 0, per_page: 1, next_cursor: null },
-            results: hit ? [nsfFunder] : [],
-          });
         }
         return Promise.reject(new Error(`unmocked fetch: ${path}`));
       });
@@ -1339,9 +1337,10 @@ describe('resolveNameTool', () => {
       });
 
       expect(ids).toEqual(['https://openalex.org/F4320306076']);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
       const url = new URL(String(fetchMock.mock.calls[0]?.[0]));
-      expect(url.pathname).toBe('/funders');
-      expect(url.searchParams.get('filter')).toBe('ids.doi:10.13039/100000001');
+      expect(url.pathname).toBe('/funders/doi:10.13039/100000001');
+      expect(url.searchParams.has('filter')).toBe(false);
     });
 
     it('notices an entity_type a funder DOI does not apply to', async () => {
@@ -1838,7 +1837,7 @@ describe('resolveNameTool', () => {
       vi.unstubAllGlobals();
     });
 
-    async function run(filters: Record<string, string>) {
+    async function run(filters: Record<string, string>, entityType: 'works' | 'funders' = 'works') {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         return url.hostname === 'api.openalex.org' && url.pathname === '/autocomplete/works'
@@ -1856,7 +1855,7 @@ describe('resolveNameTool', () => {
       );
 
       const result = await runToolContract(resolveNameTool, {
-        entity_type: 'works',
+        entity_type: entityType,
         query: 'groundwater recharge',
         filters,
       });
@@ -1983,6 +1982,16 @@ describe('resolveNameTool', () => {
       const entry = resolveNameTool.errors?.find((e) => e.reason === 'quote_in_filter_value');
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
+
+    it.each(FILTER_PREFLIGHT_CASES)(
+      'fails $reason before any request, with its declared recovery (gh #178, #179)',
+      async (testCase) => {
+        const outcome = await run(testCase.filters, testCase.entityType);
+        expectFilterPreflightFailure(outcome, resolveNameTool, testCase, (result) =>
+          renderedText(textOf(result)),
+        );
+      },
+    );
 
     /** The rewrite table lives in the service suite; these prove autocomplete reaches it. */
     describe('numeric ranges (gh #133)', () => {
