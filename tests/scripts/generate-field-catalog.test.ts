@@ -1,16 +1,18 @@
 /**
- * @fileoverview Tests for the field-catalog generator's parsing, fetching, and drift report, run
- * against a stubbed `fetch`. Importing the script runs nothing: its entry point is gated on
- * `import.meta.main`.
+ * @fileoverview Tests for the field-catalog generator's parsing, fetching, drift report, and filter
+ * key check, run against a stubbed `fetch`. Importing the script runs nothing: its entry point is
+ * gated on `import.meta.main`.
  * @module tests/scripts/generate-field-catalog
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   type Catalog,
+  checkFilterKeys,
   diffCatalog,
   fetchCatalog,
   parseValidFields,
+  readKeyAnswer,
 } from '../../scripts/generate-field-catalog.js';
 
 const ENTITY_TYPES = [
@@ -197,5 +199,188 @@ describe('diffCatalog', () => {
       'institutions/filter: 0 missing, 1 extra',
       '  extra    concepts.id',
     ]);
+  });
+});
+
+/** OpenAlex's JSON error body for `message`. */
+function errorBody(message: string): string {
+  return JSON.stringify({ error: 'Invalid query parameters error.', message });
+}
+
+const PLAN_GATED =
+  'The "from_created_date:1" filter is part of daily sync, which comes with the Member+ and Partner plans. See https://help.openalex.org/access/sync/ for details.';
+
+describe('readKeyAnswer (gh #177)', () => {
+  /** The wordings OpenAlex answers with, as read off every listed filter key. */
+  it.each([
+    [200, '{"meta":{"count":0},"results":[]}', 'usable'],
+    [400, errorBody("scopus can't be used as a filter: authors carry no Scopus IDs."), 'refused'],
+    [
+      400,
+      errorBody(
+        'semantic.search is not a filter. For semantic search use the search.semantic parameter.',
+      ),
+      'refused',
+    ],
+    [400, errorBody('Value for is_pulled must be true or false, not 1.'), 'usable'],
+    [400, errorBody('Value for param publication_date is an invalid date.'), 'usable'],
+    [
+      400,
+      errorBody("'1' is not a country code: country_code takes two-letter ISO 3166-1 codes."),
+      'usable',
+    ],
+    [400, errorBody("'1' is not a valid OpenAlex ID."), 'usable'],
+    [400, errorBody('1 is not an arXiv id for arxiv; use e.g. 2305.18290'), 'usable'],
+    [400, errorBody('Enter more than 3 characters to search this field.'), 'usable'],
+    [403, errorBody(PLAN_GATED), 'unchecked'],
+    [403, errorBody('Forbidden.'), 'unrecognized'],
+    [400, errorBody('scopus is not a valid field.'), 'unrecognized'],
+    [400, '<html>Bad Request</html>', 'unrecognized'],
+    [500, '<html>Internal Server Error</html>', 'unrecognized'],
+  ])('reads HTTP %i %s as %s', (status, body, expected) => {
+    expect(readKeyAnswer(status, body, 'works/filter key')).toBe(expected);
+  });
+
+  it('throws on an HTTP 429, naming the key, rather than reporting every later key', () => {
+    expect(() => readKeyAnswer(429, errorBody('Rate limit exceeded'), 'works/filter doi')).toThrow(
+      /^works\/filter doi: HTTP 429, .*Rate limit exceeded/,
+    );
+  });
+});
+
+describe('checkFilterKeys (gh #177)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const REFUSED = new Response(errorBody("key can't be used as a filter: it is empty."), {
+    status: 400,
+  });
+
+  /**
+   * Answer each list request from `listResponse()` and each key request from `answers`, by
+   * `<entity type>/<key>` — a call's answer, an array one per attempt — or with a match.
+   */
+  function stubKeys(answers: Record<string, Response | Response[]>) {
+    const asked: string[] = [];
+    let inFlight = 0;
+    let mostInFlight = 0;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) => {
+      const url = new URL(String(input));
+      const entityType = url.pathname.slice(1);
+      const filter = url.searchParams.get('filter') ?? '';
+      mostInFlight = Math.max(mostInFlight, ++inFlight);
+      await Promise.resolve();
+      inFlight--;
+      if (filter.startsWith('_generate_catalog_bogus_field')) {
+        return listResponse(entityType, 'filter');
+      }
+      asked.push(`${entityType}?${url.search.slice(1)}`);
+      const answer = answers[`${entityType}/${filter.slice(0, filter.lastIndexOf(':'))}`];
+      const response = Array.isArray(answer) ? (answer.shift() ?? answer[0]) : answer;
+      return response?.clone() ?? new Response('{"results":[]}');
+    });
+    return { asked, mostInFlight: () => mostInFlight };
+  }
+
+  /** Every key `UPSTREAM_LISTS` lists that the script records as unusable, refused as it says. */
+  const STILL_REFUSED: Record<string, Response> = Object.fromEntries(
+    Object.entries(UPSTREAM_LISTS).flatMap(([entityType, { filter }]) =>
+      filter
+        .filter((key) => !['is_pulled', 'is_claimed', 'issn', 'ror'].includes(key))
+        .map((key) => [`${entityType}/${key}`, REFUSED]),
+    ),
+  );
+  const KEY_COUNT =
+    Object.values(UPSTREAM_LISTS).reduce((sum, { filter }) => sum + filter.length, 0) + 5;
+
+  async function check() {
+    const report = checkFilterKeys();
+    report.catch(() => {});
+    await vi.runAllTimersAsync();
+    return report;
+  }
+
+  it('reports nothing when OpenAlex refuses the recorded keys alone', async () => {
+    const { asked, mostInFlight } = stubKeys(STILL_REFUSED);
+
+    expect(await check()).toEqual({
+      checked: KEY_COUNT,
+      refused: [],
+      restored: [],
+      unchecked: [],
+      unrecognized: [],
+    });
+    expect(asked).toHaveLength(KEY_COUNT);
+    expect(asked[0]).toBe('works?filter=apc_list.provenance:1&per_page=1&select=id');
+    expect(mostInFlight()).toBe(1);
+  });
+
+  it('reports a catalogued key refused and a recorded key usable again', async () => {
+    const { 'authors/scopus': _restored, ...rest } = STILL_REFUSED;
+    stubKeys({ ...rest, 'works/is_pulled': REFUSED });
+
+    expect(await check()).toMatchObject({
+      refused: ['works/is_pulled'],
+      restored: ['authors/scopus'],
+      unrecognized: [],
+    });
+  });
+
+  it('keeps a plan-gated key and an answer it cannot read apart from both', async () => {
+    stubKeys({
+      ...STILL_REFUSED,
+      'authors/is_claimed': new Response(errorBody(PLAN_GATED), { status: 403 }),
+      'sources/issn': new Response(errorBody('issn is under maintenance.'), { status: 400 }),
+    });
+
+    expect(await check()).toMatchObject({
+      refused: [],
+      restored: [],
+      unchecked: ['authors/is_claimed'],
+      unrecognized: ['sources/issn: HTTP 400 issn is under maintenance.'],
+    });
+  });
+
+  it('asks again after a throttle and a server error, and reads the answer that follows', async () => {
+    const { asked } = stubKeys({
+      ...STILL_REFUSED,
+      'institutions/ror': [
+        new Response(errorBody('Rate limit exceeded'), { status: 429 }),
+        new Response('Bad Gateway', { status: 502 }),
+        REFUSED,
+      ],
+    });
+
+    expect(await check()).toMatchObject({ checked: KEY_COUNT, refused: ['institutions/ror'] });
+    expect(asked.filter((request) => request.includes('=ror:1'))).toHaveLength(3);
+  });
+
+  it('gives up on a server error after three attempts and goes on to the next key', async () => {
+    const { asked } = stubKeys({
+      ...STILL_REFUSED,
+      'sources/issn': new Response('Internal Server Error', { status: 500 }),
+    });
+
+    expect(await check()).toMatchObject({
+      checked: KEY_COUNT,
+      unrecognized: ['sources/issn: HTTP 500 Internal Server Error'],
+    });
+    expect(asked.filter((request) => request.includes('=issn:1'))).toHaveLength(3);
+  });
+
+  it('stops the run on a key still throttled after three attempts', async () => {
+    const { asked } = stubKeys({
+      ...STILL_REFUSED,
+      'sources/issn': new Response(errorBody('Rate limit exceeded'), { status: 429 }),
+    });
+
+    await expect(check()).rejects.toThrow(/^sources\/filter issn: HTTP 429/);
+    expect(asked.at(-1)).toContain('=issn:1');
+    expect(asked.some((request) => request.startsWith('institutions'))).toBe(false);
   });
 });
