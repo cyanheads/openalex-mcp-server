@@ -210,7 +210,8 @@ const KEY_REFUSAL = / can't be used as a filter| is not a filter\b/;
 
 /**
  * OpenAlex's refusals of a value, which it sends only for a key it filters by: each opens with
- * `Value for <key>`, or with the `1` `askKey()` sends (`'1' is not a country code`).
+ * `Value for <key>` or with the `1` `askKey()` sends (`'1' is not a country code`), or asks for a
+ * longer search term.
  */
 const VALUE_REFUSAL = /^Value for |^'?1'? is not an? |^Enter more than \d+ characters/;
 
