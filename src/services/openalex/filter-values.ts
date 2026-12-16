@@ -759,9 +759,9 @@ const WIKIDATA_FILTER_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
  * them all; any other alternative (`null`) stays as given.
  *
  * A list whose spellings pass `MAX_ALTERNATIVES` goes out as given when each item is already
- * written as OpenAlex stores one, and fails otherwise. On a key with more than one spelling, a value
- * that ANDs items goes out as given: a record holds one Wikidata URL, so it matches nothing in any
- * spelling.
+ * written as OpenAlex stores one, its `Q` in either case since OpenAlex matches both, and fails
+ * otherwise. On a key with more than one spelling, a value that ANDs items goes out as given: a
+ * record holds one Wikidata URL, so it matches nothing in any spelling.
  */
 function wikidataValue(key: string, spellings: readonly string[], value: string): string {
   if (spellings.length === 1) {
@@ -785,7 +785,7 @@ function wikidataValue(key: string, spellings: readonly string[], value: string)
       continue;
     }
     items.add(item);
-    asStored &&= spellings.some((spelling) => text === `${spelling}${text.slice(-item.length)}`);
+    asStored &&= spellings.includes(text.slice(0, -item.length));
     for (const spelling of spellings) sent.add(`${spelling}${item}`);
   }
   if (items.size === 0) return value;
