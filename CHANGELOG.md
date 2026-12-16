@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.11.6](changelog/0.11.x/0.11.6.md) — 2026-12-16
 
-Finds a funder by Funder Registry DOI at no cost, matches Wikidata IDs in every spelling OpenAlex stores, refuses doi_starts_with prefix lists, matches awards funder_scheme and other whole-text values with a +, edge whitespace, or double quotes, and adds a field-catalog check for filter keys OpenAlex lists but refuses.
+Finds a funder by Funder Registry DOI at no cost, matches Wikidata IDs in every spelling OpenAlex stores, refuses doi_starts_with prefix lists, matches awards funder_scheme values with a + and whole-text values with edge whitespace or double quotes, and adds a field-catalog check for filter keys OpenAlex lists but refuses.
 
 ## [0.11.5](changelog/0.11.x/0.11.5.md) — 2026-12-14
 
