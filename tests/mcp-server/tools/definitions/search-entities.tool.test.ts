@@ -13,7 +13,6 @@ import {
 import {
   createMockContext as createCoreMockContext,
   getEnrichment,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clampPageSize } from '@/mcp-server/tools/page-size.js';
@@ -22,6 +21,8 @@ import type { EntityRecord, SearchParams, SearchResult } from '@/services/openal
 import {
   expectFilterPreflightFailure,
   FILTER_PREFLIGHT_CASES,
+  STORED_WIKIDATA_LIST_NOTICE,
+  wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import {
   nodeTypes,
@@ -37,6 +38,7 @@ import {
   utf8Bytes,
   workWithAuthorships,
 } from '../../../helpers/openalex-records.js';
+import { runToolContract } from '../../../helpers/run-tool-contract.js';
 import { queryOf, quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
@@ -1474,6 +1476,20 @@ describe('searchEntitiesTool', () => {
       expect(() => searchEntitiesTool.input.parse(raw)).toThrow();
     });
 
+    /** The framework reads a refused `""` as unset unless the server says otherwise. (gh #183) */
+    it.each([
+      ['cursor', { cursor: '' }],
+      ['query', { query: '' }],
+      ['id', { id: '' }],
+    ])('rejects a blank %s through the deployed argument handling', async (_label, blank) => {
+      mockSearch.mockResolvedValue(sampleResult);
+      const result = await runToolContract(searchEntitiesTool, { entity_type: 'works', ...blank });
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'invalid_arguments' } },
+      });
+      expect(mockSearch).not.toHaveBeenCalled();
+    });
+
     it('rejects semantic search with no query, which never ran a semantic search', async () => {
       const result = await runToolContract(searchEntitiesTool, {
         entity_type: 'works',
@@ -2807,6 +2823,19 @@ describe('searchEntitiesTool', () => {
         );
       },
     );
+
+    it('says a Wikidata list too long for every spelling went out in one (gh #182)', async () => {
+      const { result } = await run({ 'ids.wikidata': wikidataPages(26) }, 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(STORED_WIKIDATA_LIST_NOTICE),
+      });
+      expect(contentText(result)).toContain(STORED_WIKIDATA_LIST_NOTICE);
+
+      const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(contentText(short.result)).not.toContain('every spelling');
+    });
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {

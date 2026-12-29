@@ -190,6 +190,8 @@ describe('readWikidataId (gh #178)', () => {
     'https://www.wikidata.org/wiki/Q390551#P31',
     'https://www.wikidata.org/wiki/Q390551?uselang=de',
     'https://www.wikidata.org/wiki/Q390551/?uselang=de#P31',
+    // the "Wikidata item" link in a Wikipedia sidebar
+    'https://www.wikidata.org/wiki/Special:EntityPage/Q390551#sitelinks-wikipedia',
   ])('reads %s', (value) => {
     expect(readWikidataId(value)).toBe('Q390551');
   });
@@ -203,6 +205,8 @@ describe('readWikidataId (gh #178)', () => {
     'National Science Foundation',
     'https://www.wikidata.org/wiki/Property:P31',
     'https://www.wikidata.org/wiki/Special:EntityData/Q390551.json',
+    'https://www.wikidata.org/entity/Special:EntityPage/Q390551',
+    'https://www.wikidata.org/wiki/Special:EntityPage/Property:P31',
     'https://www.wikidata.org/wiki/Q390551.json',
     'https://www.wikidata.org/w/index.php?title=Q390551',
     'https://www.wikidata.org/Q390551',

@@ -8,7 +8,6 @@ import { invalidParams, JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-cor
 import {
   createMockContext as createCoreMockContext,
   getEnrichment,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
@@ -29,6 +28,7 @@ import {
   utf8Bytes,
   workWithAuthorships,
 } from '../../../helpers/openalex-records.js';
+import { runToolContract } from '../../../helpers/run-tool-contract.js';
 import { queryOf, quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();

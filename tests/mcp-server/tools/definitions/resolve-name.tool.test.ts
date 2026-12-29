@@ -8,19 +8,22 @@ import { invalidParams, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createCoreMockContext,
   getEnrichment,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { IdentifierResolution } from '@/services/openalex/openalex-service.js';
 import type { AutocompleteEntityType, AutocompleteResult } from '@/services/openalex/types.js';
 import {
   expectFilterPreflightFailure,
   FILTER_PREFLIGHT_CASES,
+  STORED_WIKIDATA_LIST_NOTICE,
+  wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import { nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
+import { runToolContract } from '../../../helpers/run-tool-contract.js';
 import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockAutocomplete = vi.fn<() => Promise<AutocompleteResult>>();
-const mockResolveIdentifier = vi.fn<() => Promise<AutocompleteResult>>();
+const mockResolveIdentifier = vi.fn<() => Promise<IdentifierResolution>>();
 
 /** A keyless server, for the cases that run the real service against a routed `fetch`. */
 const mockConfig = vi.hoisted(() => ({
@@ -1840,7 +1843,7 @@ describe('resolveNameTool', () => {
     async function run(filters: Record<string, string>, entityType: 'works' | 'funders' = 'works') {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
-        return url.hostname === 'api.openalex.org' && url.pathname === '/autocomplete/works'
+        return url.hostname === 'api.openalex.org' && url.pathname === `/autocomplete/${entityType}`
           ? Promise.resolve(new Response(JSON.stringify({ results: [] })))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
@@ -1992,6 +1995,49 @@ describe('resolveNameTool', () => {
         );
       },
     );
+
+    it('says a Wikidata list too long for every spelling went out in one (gh #182)', async () => {
+      const { result } = await run({ 'ids.wikidata': wikidataPages(26) }, 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(STORED_WIKIDATA_LIST_NOTICE),
+      });
+      expect(textOf(result)).toContain(STORED_WIKIDATA_LIST_NOTICE);
+
+      const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(textOf(short.result)).not.toContain('every spelling');
+    });
+
+    it('says so beside matches and after a missed ID, but not when no filter ran (gh #182)', async () => {
+      const match = {
+        id: 'https://openalex.org/F4320332161',
+        display_name: 'National Institutes of Health',
+        entity_type: 'funder',
+        external_id: null,
+        cited_by_count: 1,
+        works_count: 1,
+        hint: null,
+      };
+      const filters = { 'ids.wikidata': wikidataPages(26) };
+      const noticeFor = async (query: string) => {
+        const { structuredContent } = await runToolContract(resolveNameTool, {
+          entity_type: 'funders',
+          query,
+          filters,
+        });
+        return (structuredContent as { notice?: string }).notice;
+      };
+
+      mockAutocomplete.mockResolvedValue({ results: [match] });
+      expect(await noticeFor('health')).toBe(STORED_WIKIDATA_LIST_NOTICE);
+
+      mockResolveIdentifier.mockResolvedValue({ results: [match], nameFallback: {} });
+      expect(await noticeFor('F1')).toMatch(/every spelling\. No funder .* searched as a name/);
+
+      mockResolveIdentifier.mockResolvedValue({ results: [match] });
+      expect(await noticeFor('F4320332161')).toMatch(/^Resolved .* filters did not apply\.$/);
+    });
 
     /** The rewrite table lives in the service suite; these prove autocomplete reaches it. */
     describe('numeric ranges (gh #133)', () => {

@@ -2,9 +2,9 @@
 
 **Server:** openalex-mcp-server
 **Version:** 0.11.6
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -50,6 +50,8 @@ No hand-written resources — entity lookups need `select` for payload control, 
 | `OPENALEX_BLANK_OPTIONAL_ENUM` | No | Default: `true`; read exact `""` sent by form clients for optional enum tool inputs (`order`, `corpus`, `search_mode`, `entity_type`) and the `scope` argument of the `openalex_literature_review` prompt as unset, logged and counted in `openalex.optional_enum.blanks` with no response `notice`; `false` rejects `""` as an invalid option. Strict boolean parsing. |
 
 **Session mode:** `createApp({ sessionMode: 'stateless' })` in `src/index.ts` — no tool gates on `ctx.requestInput`, so every call completes in one round trip. An explicit `MCP_SESSION_MODE` still overrides it; `.env.example` and the `Dockerfile` set the same value. No service holds a watcher, socket, or ref'd timer, so there is no `teardown` hook.
+
+**Blank inputs:** `createApp({ input: INPUT_HANDLING })` in `src/index.ts` sets `blankAsUnset: false`, so a `""` that an optional input refuses stays refused. The framework's default reads one as unset on a `readOnlyHint` tool, which would restart a cursor walk at page one on a blank `cursor` and return the whole catalog on a blank `query` or `id`. An input where a blank safely means unset accepts it in its own schema (`optionalEnum()`). Contract tests call `runToolContract()` from `tests/helpers/run-tool-contract.ts`, which passes the same `INPUT_HANDLING`.
 
 **Usage reports:** `createApp({ usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' } })` in `src/index.ts` opts the server in; nothing is sent unless the user sets `MCP_USAGE_REPORTING=true`, and `DO_NOT_TRACK` keeps reports off. The README documents it (the `MCP_USAGE_REPORTING` row and the Usage reports section) and `.env.example` carries the framework's usage-reports block. The `Dockerfile` never sets `MCP_USAGE_REPORTING`: the hosted container sends no reports.
 
@@ -199,7 +201,7 @@ async handler(input, ctx) {
 
 Native-filter parser failures raised during schema preprocessing carry explicit recovery guidance: the handler boundary has not run yet, so handler-contract hint filling cannot supply it.
 
-The OpenAlex service throws factory errors (`notFound`, `rateLimited`, etc.) based on upstream status codes, carrying the contract `reason` on `data.reason` and nothing else of the contract; the framework fills the calling tool's `recovery` for that reason at the handler boundary, and the errors bubble through and are auto-classified. Five service throws set their own `recovery: { hint }`, which wins over the fill: `upstream_budget_exhausted` on a server with no `OPENALEX_API_KEY`, whose hint adds the free-key advice to the contract's key-neutral midnight-UTC recovery (a keyed server's budget is already the larger one, so it gets the contract text alone); `upstream_unavailable` on a semantic search — including the HTTP 400 `Failed to embed query:` and `Semantic search is not configured` bodies, relabelled from caller errors to that outage — whose hint adds the keyword-search fallback the generic outage recovery cannot name; `upstream_unavailable` for a redirect `fetchWithTimeout` refused to follow (a loop past its hop limit, or a `Location` that is not http(s)), which arrives as a statusless `ValidationError` and is thrown with `retryable: false` — the redirect repeats on every attempt, and the flag overrides the contract's `retryable: true` — under a hint to reach the entity by another identifier or a search; `entity_not_found` for an arXiv ID whose landing-page lookup found several works (`data.candidates`) or was refused or failed upstream (`data.fallbackFailedReason`), whose hint names the retry that fits; and `too_many_wikidata_ids`, whose hint gives the number of IDs the filter has room for and, on a negated list, names the second key to put the rest under, since separate calls cannot exclude together. One body is read ahead of its status: a refusal whose `error` is `Plan upgrade required` — a filter or sort OpenAlex serves only on a paid plan, sent as HTTP 403 since November 2026 and as 429 before — is thrown as `Forbidden` with `upstream_plan_required` and `retryable: false` under a message of the server's own, so it fails on its first request and never reads as a throttle or a key without access (`upstream_forbidden`, every other 403). Every service-thrown entry carries `thrownBy: 'service'` — lint-only metadata that tells `error-contract-unthrown`, whose scan reads the handler body alone, to skip a reason produced a layer below it. Handler-local precondition throws stay inline and unmarked so the rule keeps checking them: `semantic_without_query`, `semantic_per_page_cap`, `semantic_with_cursor`, `page_without_semantic`, `sample_with_cursor`, `sample_page_without_seed`, `sample_page_too_deep`, `sample_with_semantic`, `sample_with_sort`, `seed_without_sample`, `slice_without_id`, `slice_field_not_array`, `works_only_input`, and `response_too_large` on `openalex_search_entities`; `rank_by_with_order`, `rank_by_with_cursor`, and `works_only_input` on `openalex_analyze_trends`; `reserved_filter_key`, the seed-lookup `entity_not_found`, and `response_too_large` on `openalex_get_citation_graph`; `filters_without_entity_type` on `openalex_resolve_name`. Recovery assertions belong on the contract path (`runToolContract`), where the fill applies — a direct `definition.handler(...)` or service throw carries only what the throw site wrote.
+The OpenAlex service throws factory errors (`notFound`, `rateLimited`, etc.) based on upstream status codes, carrying the contract `reason` on `data.reason` and nothing else of the contract; the framework fills the calling tool's `recovery` for that reason at the handler boundary, and the errors bubble through and are auto-classified. Five service throws set their own `recovery: { hint }`, which wins over the fill: `upstream_budget_exhausted` on a server with no `OPENALEX_API_KEY`, whose hint adds the free-key advice to the contract's key-neutral midnight-UTC recovery (a keyed server's budget is already the larger one, so it gets the contract text alone); `upstream_unavailable` on a semantic search — including the HTTP 400 `Failed to embed query:` and `Semantic search is not configured` bodies, relabelled from caller errors to that outage — whose hint adds the keyword-search fallback the generic outage recovery cannot name; `upstream_unavailable` for a redirect `fetchWithTimeout` refused to follow (a loop past its hop limit, or a `Location` that is not http(s)), which arrives as a statusless `ValidationError` and is thrown with `retryable: false` — the redirect repeats on every attempt, and the flag overrides the contract's `retryable: true` — under a hint to reach the entity by another identifier or a search; `entity_not_found` for an arXiv ID whose landing-page lookup found several works (`data.candidates`) or was refused or failed upstream (`data.fallbackFailedReason`), whose hint names the retry that fits; and `too_many_wikidata_ids`, whose hint gives the number of IDs the filter has room for and, on a negated list, how many to put under each of the two keys that exclude together (18, which keeps the request inside the 8,190-byte line OpenAlex reads), since separate calls cannot, and past 36 the `openalex` key instead. One body is read ahead of its status: a refusal whose `error` is `Plan upgrade required` — a filter or sort OpenAlex serves only on a paid plan, sent as HTTP 403 since November 2026 and as 429 before — is thrown as `Forbidden` with `upstream_plan_required` and `retryable: false` under a message of the server's own, so it fails on its first request and never reads as a throttle or a key without access (`upstream_forbidden`, every other 403). Every service-thrown entry carries `thrownBy: 'service'` — lint-only metadata that tells `error-contract-unthrown`, whose scan reads the handler body alone, to skip a reason produced a layer below it. Handler-local precondition throws stay inline and unmarked so the rule keeps checking them: `semantic_without_query`, `semantic_per_page_cap`, `semantic_with_cursor`, `page_without_semantic`, `sample_with_cursor`, `sample_page_without_seed`, `sample_page_too_deep`, `sample_with_semantic`, `sample_with_sort`, `seed_without_sample`, `slice_without_id`, `slice_field_not_array`, `works_only_input`, and `response_too_large` on `openalex_search_entities`; `rank_by_with_order`, `rank_by_with_cursor`, and `works_only_input` on `openalex_analyze_trends`; `reserved_filter_key`, the seed-lookup `entity_not_found`, and `response_too_large` on `openalex_get_citation_graph`; `filters_without_entity_type` on `openalex_resolve_name`. Recovery assertions belong on the contract path (`runToolContract`), where the fill applies — a direct `definition.handler(...)` or service throw carries only what the throw site wrote.
 
 The upstream error body `fetchWithTimeout` captures (`data.body` and `data.responseBody`, capped at 500 bytes) stays on the server: the service parses it and the failure log records it, but no client envelope carries it. OpenAlex's `error` and `message` fields reach the caller as `data.upstreamError` and `data.upstreamMessage`, and as the error message wherever the service does not write its own, so no call sets `exposeErrorBody`.
 
@@ -227,7 +229,7 @@ src/
     openalex/
       openalex-service.ts               # API client (init/accessor pattern)
       types.ts                          # Domain types
-      filter-values.ts                  # Native filter-string parsing and filter values: country/language codes, numeric ranges, identifier and Wikidata spellings, DOI prefixes, quoted phrases, `+` as AND
+      filter-values.ts                  # Native filter-string parsing and filter values: country/language codes, numeric ranges, identifier and Wikidata spellings (and the notice for a list sent in one), DOI prefixes, quoted phrases, `+` as AND
       groupable-fields.ts               # Filter fields OpenAlex accepts as group_by targets (describe-fields view, rejected-group_by suggestions)
       identifier-url.ts                 # The one reader of DOI, ORCID, ROR, PubMed, PubMed Central, and Wikidata URLs, in any spelling
       arxiv-id.ts                       # arXiv ID grammar, its 10.48550 DOI and landing-page URLs, and the resolution notice
@@ -245,6 +247,7 @@ src/
       render-budget.ts                  # The budget trailer line
       record-page.ts                    # Record pages: author-cap and slice windows, the 8,000,000-byte response_too_large ceiling
       page-size.ts                      # Count-input validation (per_page, sample, slice.limit) and disclosed clamping
+      input-handling.ts                 # INPUT_HANDLING: the argument-handling switches createApp() and the contract tests share
       filters-input.ts                  # The shared filters input: canonical record schema, native strings on search, record normalization and its notice
       select-input.ts                   # The select input seam: field arrays or comma-joined strings, and the split/widening notices
       optional-enum.ts                  # Optional enum inputs: exact "" read as unset behind OPENALEX_BLANK_OPTIONAL_ENUM, canonical JSON Schema projection, log and counter
@@ -353,7 +356,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run lint:mcp` | Validate MCP tool/prompt definitions (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, README version badge, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, README version badge, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills` | List available skills |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
 | `bun run start:stdio` | Production mode (stdio, after `rebuild`) |
@@ -397,6 +400,8 @@ bun publish --access public
 
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg APP_VERSION=<version> \
+  --build-arg BUILD_DATE=<RFC 3339 time> \
+  --build-arg VCS_REF=<commit SHA> \
   -t ghcr.io/cyanheads/openalex-mcp-server:<version> \
   -t ghcr.io/cyanheads/openalex-mcp-server:latest \
   --push .
@@ -420,7 +425,7 @@ import { getOpenAlexService } from '@/services/openalex/openalex-service.js';
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Regex/length constraints: this server keeps a refused `""` rejected (Blank inputs, above), so an optional field where a blank safely means unset accepts it in its schema, `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] `format()` renders every terminal field in `output` — enforced by `format-parity` linter via sentinel injection (locale-aware: digit-group separators stripped before matching)
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage

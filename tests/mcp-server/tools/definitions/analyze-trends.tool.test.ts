@@ -8,15 +8,17 @@ import { invalidParams, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   createMockContext as createCoreMockContext,
   getEnrichment,
-  runToolContract,
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyzeResult } from '@/services/openalex/types.js';
 import {
   expectFilterPreflightFailure,
   FILTER_PREFLIGHT_CASES,
+  STORED_WIKIDATA_LIST_NOTICE,
+  wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import { bulletTree, nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
+import { runToolContract } from '../../../helpers/run-tool-contract.js';
 import { quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockAnalyze = vi.fn<() => Promise<AnalyzeResult>>();
@@ -3406,7 +3408,7 @@ describe('analyzeTrendsTool', () => {
     async function run(filters: Record<string, string>, entityType: 'works' | 'funders' = 'works') {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
-        return url.hostname === 'api.openalex.org' && url.pathname === '/works'
+        return url.hostname === 'api.openalex.org' && url.pathname === `/${entityType}`
           ? Promise.resolve(new Response(JSON.stringify({ meta: { count: 0 }, group_by: [] })))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
@@ -3581,6 +3583,19 @@ describe('analyzeTrendsTool', () => {
         );
       },
     );
+
+    it('says a Wikidata list too long for every spelling went out in one (gh #182)', async () => {
+      const { result } = await run({ 'ids.wikidata': wikidataPages(26) }, 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(STORED_WIKIDATA_LIST_NOTICE),
+      });
+      expect(textOf(result)).toContain(STORED_WIKIDATA_LIST_NOTICE);
+
+      const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(textOf(short.result)).not.toContain('every spelling');
+    });
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
     describe('numeric ranges (gh #133)', () => {

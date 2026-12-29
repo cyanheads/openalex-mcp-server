@@ -13,6 +13,7 @@ import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-en
 import { codeSpan, joinNotices } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
+import { storedWikidataListNotice } from '@/services/openalex/filter-values.js';
 import {
   getOpenAlexService,
   type IdentifierResolution,
@@ -281,7 +282,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     {
       reason: 'too_many_wikidata_ids',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A `filters` value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL as OpenAlex stores it. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads.',
+      when: 'A `filters` value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL in a spelling OpenAlex stores. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads. A longer list of URLs in those spellings goes out, each matching only records stored in the spelling given.',
       recovery: 'Split the list into calls of at most 25 IDs.',
       thrownBy: 'service',
     },
@@ -413,7 +414,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
+        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
       ),
     budget: z
       .object({
@@ -505,16 +506,20 @@ export const resolveNameTool = tool('openalex_resolve_name', {
         resolvedVia: 'autocomplete',
         matchCount: result.results.length,
       });
+      const wikidataNotice = storedWikidataListNotice(nameSearch.filters);
       if (result.results.length === 0) {
         const award =
           awardId === undefined
             ? ''
             : ` ${query} is also shaped like an OpenAlex award ID — open the award with ${openAwardCall(awardId)}.`;
         setNotice(
-          `No matches for ${query}${nameSearchScope(input)}. ${nameMissAdvice(input)}${award}`,
+          joinNotices([
+            wikidataNotice,
+            `No matches for ${query}${nameSearchScope(input)}. ${nameMissAdvice(input)}${award}`,
+          ]),
         );
       } else {
-        setNotice();
+        setNotice(wikidataNotice);
       }
       return result;
     }
@@ -541,7 +546,12 @@ export const resolveNameTool = tool('openalex_resolve_name', {
 
     // A bare ID that missed was read as a name next, so its notice covers both readings.
     if (identifier.mayBeName && (nameFallback || results.length === 0)) {
-      setNotice(idMissNotice(missed, nameFallback, results.length, input));
+      setNotice(
+        joinNotices([
+          nameFallback && storedWikidataListNotice(nameSearch?.filters),
+          idMissNotice(missed, nameFallback, results.length, input),
+        ]),
+      );
       return { results };
     }
 

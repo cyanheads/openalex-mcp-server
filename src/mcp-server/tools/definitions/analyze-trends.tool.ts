@@ -18,6 +18,7 @@ import {
   worksView,
   worksViewParts,
 } from '@/mcp-server/tools/works-view-input.js';
+import { storedWikidataListNotice } from '@/services/openalex/filter-values.js';
 import {
   type GroupByField,
   getOpenAlexService,
@@ -247,7 +248,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     {
       reason: 'too_many_wikidata_ids',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL as OpenAlex stores it. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads.',
+      when: 'A filter value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL in a spelling OpenAlex stores. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads. A longer list of URLs in those spellings goes out, each matching only records stored in the spelling given.',
       recovery: 'Split the list into calls of at most 25 IDs.',
       thrownBy: 'service',
     },
@@ -449,7 +450,7 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a `cursor` was not applied because the group_by has no further page (continent fields, works version and best_open_version), when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order, or true then false on a boolean field) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (its groups are then in count order), when OpenAlex ignored per_page and returned all groups on a fixed-bucket field (naming both counts, with none omitted; such a field never carries a truncation signal), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
+        'Guidance notice. Set when per_page was clamped (requested and applied sizes), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), on every effective key-order call (upstream wrap warning and stopping conditions), on a key-ordered multi-field page (no further page exists, and groups past per_page at any level are not returned), when a first call returns no groups (recovery suggestions), when a cursor continuation returns none because the traversal is already finished, when a `cursor` was not applied because the group_by has no further page (continent fields, works version and best_open_version), when a count-order page is full or a nested level of a multi-field page holds per_page groups and more groups likely exist (truncation signal with narrowing advice), when a rank_by page is full or one of its nested levels holds per_page groups (the same signal, naming the metric: lower-ranked groups are not returned), when the statistic does not order a rank_by page (no group has a value, or every group ties — the page is in key order, or true then false on a boolean field) or leads it with groups that have no value, when a nested list of a rank_by page holds only such groups, when OpenAlex returned no statistic for the group_by (its groups are then in count order), when OpenAlex ignored per_page and returned all groups on a fixed-bucket field (naming both counts, with none omitted; such a field never carries a truncation signal), or when works are grouped by authorships.countries, which OpenAlex counts from only the first 100 authorships of each work. Absent otherwise.',
       ),
     budget: z
       .object({
@@ -550,6 +551,8 @@ export const analyzeTrendsTool = tool('openalex_analyze_trends', {
     const notices: string[] = [];
     if (pageSize.notice) notices.push(pageSize.notice);
     if (filterRepairs) notices.push(filterRepairs);
+    const wikidataNotice = storedWikidataListNotice(input.filters);
+    if (wikidataNotice) notices.push(wikidataNotice);
 
     // An empty page on a `cursor` continuation means the key-ascending traversal already
     // enumerated every group, so there is nothing left to remove or regroup. On a first call (`*`

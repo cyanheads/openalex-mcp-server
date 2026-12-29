@@ -12,6 +12,7 @@ import { getCitationGraphTool } from '@/mcp-server/tools/definitions/citation-gr
 import { describeFieldsTool } from '@/mcp-server/tools/definitions/describe-fields.tool.js';
 import { resolveNameTool } from '@/mcp-server/tools/definitions/resolve-name.tool.js';
 import { searchEntitiesTool } from '@/mcp-server/tools/definitions/search-entities.tool.js';
+import { INPUT_HANDLING } from '@/mcp-server/tools/input-handling.js';
 import { initOpenAlexService } from '@/services/openalex/openalex-service.js';
 
 await createApp({
@@ -19,6 +20,7 @@ await createApp({
   title: 'openalex-mcp-server',
   // No tool gates on ctx.requestInput, so every call completes in a single round trip.
   sessionMode: 'stateless',
+  input: INPUT_HANDLING,
   // Sends nothing unless the user sets MCP_USAGE_REPORTING=true.
   usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: [

@@ -15,8 +15,8 @@
  * written `>=N`, `<=N`, or `a..b` goes out as the hyphen range OpenAlex reads (`N-`, `-N`, `a-b`),
  * and a range it cannot read — a negative bound, a reversed range, a negated comparison or open
  * range on a key that takes none — fails. A Wikidata ID goes out in every spelling its key stores,
- * and a `doi_starts_with` value in the one form OpenAlex reads as a prefix, a list of prefixes
- * failing. A leading `!` is sent against the text it negates.
+ * unless a list is too long for that, and a `doi_starts_with` value in the one form OpenAlex reads
+ * as a prefix, a list of prefixes failing. A leading `!` is sent against the text it negates.
  * @module services/openalex/filter-values
  */
 
@@ -103,12 +103,16 @@ export function parseNativeFilters(input: string): Record<string, string> {
   return filters;
 }
 
-/** Reject an unpaired quote only on values that remain unquoted on the upstream wire. */
-function assertPairedQuotes(key: string, value: string): void {
+function hasUnpairedQuote(value: string): boolean {
   let quoted = false;
   for (let index = value.indexOf('"'); index !== -1; index = value.indexOf('"', index + 1))
     quoted = !quoted;
-  if (quoted) {
+  return quoted;
+}
+
+/** Reject an unpaired quote only on values that remain unquoted on the upstream wire. */
+function assertPairedQuotes(key: string, value: string): void {
+  if (hasUnpairedQuote(value)) {
     throw validationError(
       `Filter ${quoteCallerText(key)} value has an unmatched double quote. Pair double quotes used for a search phrase, or remove the stray quote.`,
       { reason: 'unmatched_quote_in_filter_value', filterKey: key },
@@ -663,6 +667,48 @@ const IDENTIFIER_FILTER_KEYS: ReadonlyMap<string, IdentifierUrl['scheme']> = new
 const IDENTIFIER_SEGMENT = /[^|+\s"]+/g;
 const DOI_SEGMENT = /[^|\s"]+/g;
 
+/** A word a caller joins two values with in place of an operator. */
+const BOOLEAN_WORD = /^(?:and|not|or)$/i;
+
+/**
+ * One `|` alternative without what follows a `+` or whitespace inside an identifier URL's query
+ * string or fragment (`…/wiki/Q390551#See also`, `…/33301246/?term=covid+vaccine`), which no
+ * operator there separates from it. `readsUrl` says whether a word is such a URL, and `isValue`
+ * whether one is a value of its own, given whether a `+` alone joins it to the word before, as one
+ * joins the words of a search: that value ends the URL, as a double quote does. So does a boolean
+ * word right before a value (`… OR …/wiki/Q42`), or a `!` that a quote parts from one: dropped,
+ * either would leave an AND the caller never asked for.
+ */
+function withoutUrlTails(
+  alternative: string,
+  readsUrl: (text: string) => boolean,
+  isValue: (text: string, joined: boolean) => boolean,
+): string {
+  // Words at the even indexes, each separator at the odd one before its word.
+  const parts = alternative.split(/([+\s"]+)/);
+  const wordAt = (index: number) => {
+    const word = parts[index] ?? '';
+    return word.startsWith('!') ? word.slice(1) : word;
+  };
+  const valueAt = (index: number) =>
+    isValue(wordAt(index), !parts[index]?.startsWith('!') && !!parts[index - 1]?.includes('+'));
+  let kept = '';
+  let insideUrl = false;
+  for (let index = 0; index < parts.length; index += 2) {
+    const word = wordAt(index);
+    const separator = parts[index - 1] ?? '';
+    const endsUrl =
+      separator.includes('"') ||
+      parts[index] === '!' ||
+      valueAt(index) ||
+      (BOOLEAN_WORD.test(word) && valueAt(index + 2));
+    if (insideUrl && !endsUrl) continue;
+    kept += separator + (parts[index] ?? '');
+    insideUrl = /[?#]/.test(word) && readsUrl(word);
+  }
+  return kept;
+}
+
 /**
  * An identifier key's value with each URL of the key's own `scheme` in the spelling OpenAlex
  * matches: its canonical `https://` URL, or on `doi_starts_with` the bare DOI prefix. A leading
@@ -679,6 +725,29 @@ function identifierValue(field: string, scheme: IdentifierUrl['scheme'], value: 
     if (link?.scheme !== scheme) return segment;
     return `${negation}${field === 'doi_starts_with' ? link.id : link.url}`;
   });
+}
+
+const PREFIXED_PMID = /^PMID:\d+$/i;
+/** The space PubMed prints after its prefix (`PMID: 33264556`), which OpenAlex reads as an AND. */
+const SPACED_PMID_PREFIX = /\b(PMID:)\s+(?=\d)/gi;
+/** A bare PMID, too long to be a year or a small number in a search. */
+const BARE_PMID = /^\d{5,}$/;
+
+/**
+ * A PMID key's value with each `PMID:` prefix against its number, and each PubMed URL cut at the
+ * search it was opened from (`…/33301246/?term=covid+vaccine`). A number a `+` joins to that search
+ * is part of it (`?term=covid+19`), while a PMID after whitespace, which a copied URL never holds,
+ * or after a `!` is the caller's next one.
+ */
+function pmidValue(value: string): string {
+  const readsUrl = (text: string) => readIdentifierUrl(text)?.scheme === 'pmid';
+  const isValue = (text: string, joined: boolean) =>
+    readsUrl(text) || PREFIXED_PMID.test(text) || (!joined && BARE_PMID.test(text));
+  return value
+    .replace(SPACED_PMID_PREFIX, '$1')
+    .split('|')
+    .map((alternative) => withoutUrlTails(alternative, readsUrl, isValue))
+    .join('|');
 }
 
 /**
@@ -754,53 +823,156 @@ const WIKIDATA_FILTER_KEYS: ReadonlyMap<string, readonly string[]> = new Map([
 ]);
 
 /**
- * A Wikidata key's value with each item — a bare `Q…` or any Wikidata URL for one — in the
- * spellings the key stores, joined with `|` where it stores more than one. A leading `!` negates
- * them all; any other alternative (`null`) stays as given.
- *
- * A list whose spellings pass `MAX_ALTERNATIVES` goes out as given when each item is already
- * written as OpenAlex stores one, its `Q` in either case since OpenAlex matches both, and fails
- * otherwise. On a key with more than one spelling, a value that ANDs items goes out as given: a
- * record holds one Wikidata URL, so it matches nothing in any spelling.
+ * The most Wikidata IDs a negated list is told to put under each of `wikidata` and `ids.wikidata`.
+ * With both keys full, 36 nine-digit IDs in four spellings take about 7,000 of the 8,190 bytes
+ * OpenAlex reads in a request line, which leaves room for the rest of the call.
  */
-function wikidataValue(key: string, spellings: readonly string[], value: string): string {
+const MAX_EXCLUDED_PER_KEY = 18;
+
+/** One term of a Wikidata key's `|` alternative, which ANDs them. */
+interface WikidataTerm {
+  /** The Q-ID the term names, or undefined when it names none (`null`). */
+  item: string | undefined;
+  negation: '' | '!';
+  /** What stands between the term and the one before it. */
+  separator: string;
+  /** The term as given, its `!` aside. */
+  text: string;
+}
+
+/**
+ * The terms of one alternative, which a `+`, whitespace, or a double quote separates. A word holding
+ * a Q-ID in a form no key reads (`wd:Q42`) is a value all the same, never the text of a URL before it.
+ */
+function wikidataTerms(alternative: string): WikidataTerm[] {
+  // Words at the even indexes, each separator at the odd one before its word.
+  const parts = withoutUrlTails(
+    alternative,
+    (text) => readWikidataId(text) !== undefined,
+    (text) => /\bQ\d/i.test(text),
+  )
+    .replaceAll('"', ' ')
+    .split(/([+\s]+)/);
+  return parts.flatMap((word, index) => {
+    if (index % 2 === 1 || word === '') return [];
+    const negation = word.startsWith('!') ? '!' : '';
+    const text = word.slice(negation.length);
+    return [{ item: readWikidataId(text), negation, separator: parts[index - 1] ?? '', text }];
+  });
+}
+
+/** A Wikidata key's value, read: what its clause sends, or why no clause can hold it. */
+type WikidataRead =
+  | { kind: 'sent'; value: string }
+  /** Each item in the one spelling given, since the list is too long to carry the others. */
+  | { kind: 'sent_as_stored'; value: string; items: number; most: number; negated: boolean }
+  | { kind: 'too_many'; items: number; most: number; negated: boolean };
+
+/**
+ * Read a Wikidata key's value, each item — a bare `Q…` or any Wikidata URL for one, in the caller's
+ * quotes or not — in the spellings the key stores, joined with `|` where it stores more than one. A
+ * leading `!` negates them all; an empty alternative adds nothing, as OpenAlex reads it, and any
+ * other (`null`) stays as given.
+ *
+ * A list whose spellings pass `MAX_ALTERNATIVES` goes out with each item as given when each is
+ * already written as OpenAlex stores one, its `Q` in either case since OpenAlex matches both, and is
+ * too many otherwise. On a key with more than one spelling, a value that ANDs items goes out as
+ * given: a record holds one Wikidata URL, so it matches nothing in any spelling. So does a value
+ * that names no item, or whose quotes do not pair, which `upstreamFilterValue()` then refuses.
+ */
+function readWikidataValue(spellings: readonly string[], value: string): WikidataRead {
+  const asGiven: WikidataRead = { kind: 'sent', value };
+  if (hasUnpairedQuote(value)) return asGiven;
+  const alternatives = value
+    // One "!" against the ID it negates, wherever a quote or a second "!" stands between them.
+    .replace(/(^|[|+\s"])![!\s"]*/g, '$1!')
+    .split('|')
+    .map(wikidataTerms)
+    .filter((terms) => terms.length > 0);
+  if (!alternatives.some((terms) => terms.some(({ item }) => item !== undefined))) return asGiven;
+
   if (spellings.length === 1) {
-    return value.replace(IDENTIFIER_SEGMENT, (segment) => {
-      const negation = segment.startsWith('!') ? '!' : '';
-      const item = readWikidataId(segment.slice(negation.length));
-      return item === undefined ? segment : `${negation}${spellings[0]}${item}`;
-    });
+    const [spelling = ''] = spellings;
+    /**
+     * A tab or line break between lone IDs is a pasted column, which no operator joins: OpenAlex
+     * reads only a space as AND, so it goes out as given and matches nothing.
+     */
+    const joiner = (separator: string) =>
+      alternatives.length === 1 && /[^+ ]/.test(separator) ? separator : '+';
+    const sent = alternatives.map((terms) =>
+      terms
+        .map(({ item, negation, separator, text }, index) => {
+          const term = `${negation}${item ? `${spelling}${item}` : text}`;
+          return index === 0 ? term : `${joiner(separator)}${term}`;
+        })
+        .join(''),
+    );
+    return { kind: 'sent', value: sent.join('|') };
   }
 
-  const { alternatives, negated } = readAlternatives(value);
-  if (alternatives.some((alternative) => /[+\s]/.test(alternative))) return value;
+  if (alternatives.some((terms) => terms.length > 1)) return asGiven;
+  const terms = alternatives.flat();
+  const negated = terms[0]?.negation === '!';
   const items = new Set<string>();
   const sent = new Set<string>();
   let asStored = true;
-  for (const alternative of alternatives) {
-    const text = negated && alternative.startsWith('!') ? alternative.slice(1) : alternative;
-    const item = readWikidataId(text);
-    if (item === undefined) {
-      sent.add(alternative);
+  for (const { item, text, negation } of terms) {
+    // Only a list's first `!` negates it; OpenAlex refuses one after an alternative without it.
+    if (item === undefined || (negation && !negated)) {
+      sent.add(negated ? text : `${negation}${text}`);
       continue;
     }
     items.add(item);
     asStored &&= spellings.includes(text.slice(0, -item.length));
     for (const spelling of spellings) sent.add(`${spelling}${item}`);
   }
-  if (items.size === 0) return value;
-  if (sent.size <= MAX_ALTERNATIVES) return `${negated ? '!' : ''}${[...sent].join('|')}`;
-  if (asStored) return value;
+  if (sent.size <= MAX_ALTERNATIVES) {
+    return { kind: 'sent', value: `${negated ? '!' : ''}${[...sent].join('|')}` };
+  }
   const others = sent.size - items.size * spellings.length;
   const most = Math.max(0, Math.floor((MAX_ALTERNATIVES - others) / spellings.length));
+  return asStored
+    ? {
+        kind: 'sent_as_stored',
+        value: terms
+          .map(({ text, negation }, index) => (negated && index > 0 ? text : `${negation}${text}`))
+          .join('|'),
+        items: items.size,
+        most,
+        negated,
+      }
+    : { kind: 'too_many', items: items.size, most, negated };
+}
+
+/**
+ * How to exclude `items` Wikidata IDs, more than one key holds, where separate calls cannot: under
+ * both Wikidata keys, and past what those hold, by OpenAlex ID, which takes one `|` value each.
+ */
+function excludeAcrossKeys(items: number, most: number): string {
+  const perKey = Math.min(most, MAX_EXCLUDED_PER_KEY);
+  const rest =
+    items > perKey * 2
+      ? ` The two keys hold ${perKey * 2} of these ${items}: to exclude all ${items}, first match them in calls of at most ${most} IDs, then list the OpenAlex IDs those return under \`openalex\` ("!F1|F2"), up to ${MAX_ALTERNATIVES}.`
+      : '';
+  return `at most ${perKey} of the IDs under each of \`wikidata\` and \`ids.wikidata\`, which exclude together in one call; separate calls each exclude only their own.${rest}`;
+}
+
+/**
+ * What a Wikidata key's clause sends, as `readWikidataValue()` reads the value; a `too_many` read
+ * fails.
+ */
+function wikidataValue(key: string, spellings: readonly string[], value: string): string {
+  const read = readWikidataValue(spellings, value);
+  if (read.kind !== 'too_many') return read.value;
+  const { items, most, negated } = read;
   throw validationError(
-    `Filter ${quoteCallerText(key)} lists ${items.size} Wikidata IDs, more than one call can match. OpenAlex stores these URLs in ${spellings.length} spellings and reads at most ${MAX_ALTERNATIVES} "|" values, so this filter takes at most ${most} IDs.`,
+    `Filter ${quoteCallerText(key)} lists ${items} Wikidata IDs, more than one call can match. OpenAlex stores these URLs in ${spellings.length} spellings and reads at most ${MAX_ALTERNATIVES} "|" values, so this filter takes at most ${most} IDs.`,
     {
       reason: 'too_many_wikidata_ids',
       filterKey: key,
       recovery: {
         hint: negated
-          ? `Put at most ${most} of the IDs under each of \`wikidata\` and \`ids.wikidata\`, which exclude together in one call; separate calls each exclude only their own.`
+          ? `Put ${excludeAcrossKeys(items, most)}`
           : `Split the list into calls of at most ${most} IDs.`,
       },
     },
@@ -808,12 +980,31 @@ function wikidataValue(key: string, spellings: readonly string[], value: string)
 }
 
 /**
+ * What a response says of each Wikidata list in `filters` that went out in the spellings given
+ * alone, or undefined when none did. OpenAlex answers it like a complete one, and even a list read
+ * off OpenAlex records can miss some: two funders can store one ID in two spellings.
+ */
+export function storedWikidataListNotice(
+  filters: Readonly<Record<string, string>> | undefined,
+): string | undefined {
+  const notices = Object.entries(filters ?? {}).flatMap(([key, value]) => {
+    const spellings = WIKIDATA_FILTER_KEYS.get(key);
+    const read = spellings && readWikidataValue(spellings, value);
+    if (read?.kind !== 'sent_as_stored') return [];
+    const { items, most, negated } = read;
+    const verb = negated ? 'excludes' : 'matches';
+    return `\`${key}\` lists too many Wikidata URLs to send each in every spelling OpenAlex stores, so it ${verb} only records stored in the spelling given. A URL read off an OpenAlex record ${verb} that record, but not another that stores the same ID in another spelling. ${negated ? `To exclude every spelling, put ${excludeAcrossKeys(items, most)}` : `Calls of at most ${most} IDs match every spelling.`}`;
+  });
+  return notices.length > 0 ? notices.join(' ') : undefined;
+}
+
+/**
  * The value with its key's own conversion applied, before any quoting: each `|` alternative of a
  * numeric key's value as `numericAlternative()` writes it, each identifier URL of an ORCID, ROR,
  * DOI, or PMID key's value as `identifierValue()` writes it, a `doi_starts_with` value as
- * `doiPrefixValue()` does, a Wikidata key's as `wikidataValue()` does, or each `|`/`+` segment of a
- * country or `language` value converted to its code, a leading `!` and the operators kept. Any other
- * key's value is returned as given.
+ * `doiPrefixValue()` does, or each `|`/`+` segment of a country or `language` value converted to its
+ * code, a leading `!` and the operators kept. Any other key's value is returned as given, a Wikidata
+ * key's included, which `upstreamFilterValue()` has converted by then.
  */
 function convertedValue(key: string, field: string, value: string): string {
   const scheme = IDENTIFIER_FILTER_KEYS.get(field);
@@ -821,8 +1012,6 @@ function convertedValue(key: string, field: string, value: string): string {
     const identifiers = identifierValue(field, scheme, value);
     return field === 'doi_starts_with' ? doiPrefixValue(key, identifiers) : identifiers;
   }
-  const spellings = WIKIDATA_FILTER_KEYS.get(field);
-  if (spellings !== undefined) return wikidataValue(key, spellings, value);
   if (NUMERIC_FILTER_KEYS.has(field)) {
     return value
       .split('|')
@@ -855,8 +1044,10 @@ function convertedValue(key: string, field: string, value: string): string {
  * On an ORCID, ROR, DOI, or PMID key (`IDENTIFIER_FILTER_KEYS`), each identifier URL goes out in
  * the spelling the key matches, inside the caller's quotes too, as `identifierValue()` writes it.
  * A `doi_starts_with` list of prefixes fails as `doi_prefix_list_in_filter_value`. On a Wikidata key
- * (`WIKIDATA_FILTER_KEYS`), each item goes out in every spelling the key stores, or the list fails
- * as `too_many_wikidata_ids`.
+ * (`WIKIDATA_FILTER_KEYS`), each item goes out in every spelling the key stores; a list too long
+ * for that goes out in the spellings given alone, or fails as `too_many_wikidata_ids`. That, and
+ * reading a PMID key's value (`pmidValue()`), runs before the operators are checked, since a `+` or
+ * a space in a URL's query string or fragment, or after a `PMID:` prefix, is no operator.
  * On a country key or `language`, each `|`/`+` segment is trimmed and converted on its own, a
  * leading `!` and the operators kept, so a multi-word name is one value (`South Korea|Japan` →
  * `KR|JP`); upstream accepts a hyphenated key spelling, so `country-code` reads as
@@ -869,7 +1060,10 @@ function convertedValue(key: string, field: string, value: string): string {
  */
 export function upstreamFilterValue(key: string, given: string): string {
   const field = key.replaceAll('-', '_');
-  const value = isFreeTextSearchKey(field) ? given : closedNegation(given);
+  const spellings = WIKIDATA_FILTER_KEYS.get(field);
+  let value = isFreeTextSearchKey(field) ? given : closedNegation(given);
+  if (spellings !== undefined) value = wikidataValue(key, spellings, value);
+  else if (IDENTIFIER_FILTER_KEYS.get(field) === 'pmid') value = pmidValue(value);
   if (mixesOrWithPlus(field, value)) throw mixedAndOrError(key);
   const converted = convertedValue(key, field, value);
   if (mixesOrWithSpace(field, converted)) throw mixedAndOrError(key);

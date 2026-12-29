@@ -8,7 +8,6 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BUDGET_FIELD_ALLOWANCE_BYTES,
@@ -33,6 +32,7 @@ import {
   workWithAuthorList,
   workWithAuthorships,
 } from '../../helpers/openalex-records.js';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
 

@@ -76,10 +76,10 @@ export function readIdentifierUrl(value: string): IdentifierUrl | undefined {
 
 /**
  * A Wikidata item: a bare Q-ID, or an item page or entity URL on `wikidata.org`, ending and anchored
- * as `PUBMED_URL` is.
+ * as `PUBMED_URL` is. `wiki/Special:EntityPage/Q…` is the item page as a Wikipedia sidebar links it.
  */
 const WIKIDATA_ITEM =
-  /^(?:(Q\d+)|(?:https?:\/\/)?(?:www\.|m\.)?wikidata\.org\/(?:entity|wiki)\/(Q\d+)\/?(?:[?#].*)?)$/is;
+  /^(?:(Q\d+)|(?:https?:\/\/)?(?:www\.|m\.)?wikidata\.org\/(?:entity|wiki(?:\/Special:EntityPage)?)\/(Q\d+)\/?(?:[?#].*)?)$/is;
 
 /**
  * The Q-ID, in upper case, of `value`, already trimmed, or undefined when it names no Wikidata item.

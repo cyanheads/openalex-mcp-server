@@ -10,10 +10,11 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseNativeFilters } from '@/services/openalex/filter-values.js';
 import { nodeTypes, nonAutolinks, renderedText } from '../../helpers/markdown.js';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 const API_KEY = 'operator@example.com';
 
@@ -1584,6 +1585,28 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       1_250,
       'sent',
     ],
+    // The words after a URL's "?" or "#", dropped, and the quotes around an ID (gh #182).
+    [
+      'words after a Wikidata URL fragment',
+      (n) => ['ids.wikidata', `wikidata.org/wiki/Q1#${build('a +', n)}`],
+      1_250,
+      'sent',
+    ],
+    [
+      'digits and words after a PubMed URL search',
+      (n) => ['pmid', `https://pubmed.ncbi.nlm.nih.gov/1/?term=${build('1+a\r\n', n)}`],
+      1_250,
+      'sent',
+    ],
+    [
+      'spaces after PMID prefixes',
+      (n) => ['pmid', build(`PMID:${' '.repeat(99)}`, n)],
+      1_250,
+      'sent',
+    ],
+    ['one space run after a PMID prefix', (n) => ['pmid', `PMID:${' '.repeat(n)}x`], 1_250, 'sent'],
+    ['quoted Wikidata IDs', (n) => ['wikidata', build('"Q1"|', n)], 1_250, 'sent'],
+    ['negations of nothing', (n) => ['wikidata', `Q1|${build('! ! |', n)}`], 1_250, 'sent'],
     // DOI prefixes, lowercased, a list refused and a lone negation paired (gh #179).
     [
       'a DOI prefix list',

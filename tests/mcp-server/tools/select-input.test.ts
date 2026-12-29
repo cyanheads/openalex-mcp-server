@@ -8,9 +8,10 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseMarkdown, renderedText } from '../../helpers/markdown.js';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 const mockConfig = vi.hoisted(() => ({
   apiKey: '',

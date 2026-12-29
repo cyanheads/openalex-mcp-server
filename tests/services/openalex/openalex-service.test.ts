@@ -5,16 +5,18 @@
  */
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
-import { type ErrorContract, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { type ErrorContract, JsonRpcErrorCode, type McpError } from '@cyanheads/mcp-ts-core/errors';
+import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { parseNativeFilters } from '@/services/openalex/filter-values.js';
+import { parseNativeFilters, storedWikidataListNotice } from '@/services/openalex/filter-values.js';
 import {
   type AutocompleteEntityType,
   DEFAULT_SELECT,
   type EntityType,
 } from '@/services/openalex/types.js';
+import { STORED_WIKIDATA_LIST_NOTICE, wikidataPages } from '../../helpers/filter-preflight.js';
 import { renderedText } from '../../helpers/markdown.js';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 /** The `structuredContent.error` a failed tool call returns. */
 interface ErrorEnvelope {
@@ -4051,6 +4053,51 @@ describe('OpenAlexService', () => {
       }
     });
 
+    /** PubMed's page URL carries the search it was opened from, whose words are no operator. */
+    describe('a PubMed URL with a search in it (gh #182)', () => {
+      const article = (pmid: number) => `https://pubmed.ncbi.nlm.nih.gov/${pmid}`;
+      const opened = (pmid: number) => `${article(pmid)}/?term=covid+19 vaccine`;
+
+      it.each([
+        ['pmid', opened(33301246), article(33301246)],
+        ['ids.pmid', `!${opened(33301246)}`, `!${article(33301246)}`],
+        ['pmid', `${opened(33301246)}|7717779`, `${article(33301246)}|7717779`],
+        ['pmid', `"${opened(33301246)}"|7717779`, `"${article(33301246)}"|7717779`],
+        ['pmid', `${opened(33301246)} ${article(5)}`, `${article(33301246)} AND ${article(5)}`],
+        // a PMID on the next line is a second value, not the search's text
+        ['pmid', `${opened(33301246)}\n7717779`, `${article(33301246)}\n7717779`],
+        ['pmid', `${opened(33301246)} PMID:7717779`, `${article(33301246)} AND PMID:7717779`],
+        [
+          'pmid',
+          `${opened(33301246)} OR ${article(5)}`,
+          `${article(33301246)} AND OR AND ${article(5)}`,
+        ],
+        ['pmid', `!${article(33301246)}/#abstract+!7717779`, `!${article(33301246)} AND !7717779`],
+        [
+          'pmid',
+          `${opened(33301246)}+!"${article(5)}"`,
+          `${article(33301246)} AND !"${article(5)}"`,
+        ],
+        ['pmid', `${article(33301246)}/?term=covid+AND+12345678+vaccine`, article(33301246)],
+        // no "?" or "#", so the word after it is a value to AND
+        ['pmid', `${article(33301246)} 5`, `${article(33301246)} AND 5`],
+      ])('sends %s %j as %s', async (key, value, sent) => {
+        expect(await searchWith('works', { [key]: value })).toBe(`${key}:${sent}`);
+      });
+    });
+
+    /** OpenAlex finds 1 work for `PMID:33264556` and 0 for the same with the space (2026-12-28). */
+    it.each([
+      ['pmid', 'PMID: 33264556', 'PMID:33264556'],
+      ['ids.pmid', '!pmid:  33264556', '!pmid:33264556'],
+      ['pmid', 'PMID: 33264556|PMID: 7717779', 'PMID:33264556|PMID:7717779'],
+      ['pmid', 'PMID: 33264556 PMID: 7717779', 'PMID:33264556 AND PMID:7717779'],
+      // no number for the prefix to hold
+      ['pmid', 'PMID: null', 'PMID: AND null'],
+    ])('reads the space PubMed prints in a PMID: %s %j as %s', async (key, value, sent) => {
+      expect(await searchWith('works', { [key]: value })).toBe(`${key}:${sent}`);
+    });
+
     /**
      * The four spellings funders and publishers store a Wikidata URL in, counted over every record
      * (2026-12-15): `www…/entity/` 26,122, `www…/wiki/` 3,866, `wikidata.org/entity/` 261, and
@@ -4067,6 +4114,7 @@ describe('OpenAlexService', () => {
       const items = (count: number, write: (id: string) => string) =>
         Array.from({ length: count }, (_, index) => write(`Q${index + 1}`)).join('|');
       const asStored = (id: string) => `https://www.wikidata.org/entity/${id}`;
+      const page = (id: string) => `https://www.wikidata.org/wiki/${id}`;
 
       it.each([
         ['funders', 'ids.wikidata', 'Q390551', spellings('Q390551')],
@@ -4095,6 +4143,9 @@ describe('OpenAlexService', () => {
           'Q21198+Q11862829',
           'https://www.wikidata.org/wiki/Q21198 AND https://www.wikidata.org/wiki/Q11862829',
         ],
+        // a pasted column is no AND: OpenAlex reads only a space as one (gh #182)
+        ['works', 'concepts.wikidata', 'Q1\nQ2', `${page('Q1')}\n${page('Q2')}`],
+        ['works', 'concepts.wikidata', 'Q1\t!Q2', `${page('Q1')}\t!${page('Q2')}`],
         // nothing to rewrite
         ['funders', 'ids.wikidata', 'null', 'null'],
         ['funders', 'ids.wikidata', '!null', '!null'],
@@ -4107,6 +4158,88 @@ describe('OpenAlexService', () => {
         ],
         // a record holds one URL, so an AND of two matches nothing in any spelling
         ['funders', 'ids.wikidata', 'Q1+Q2', 'Q1 AND Q2'],
+        // an empty alternative adds nothing, as OpenAlex reads it (gh #182)
+        ['funders', 'ids.wikidata', `${items(25, (id) => id)}|`, items(25, spellings)],
+        ['publishers', 'wikidata', '|Q1||Q2| ', `${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '|!Q1', `!${spellings('Q1')}`],
+        // a quoted item is the ID inside it, wherever the quotes and the "!" sit (gh #182)
+        ['funders', 'ids.wikidata', '"Q1"|Q2', `${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '"Q1"|"Q2"', `${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '!"Q1"|"Q2"', `!${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '"!Q1"|Q2', `!${spellings('Q1')}|${spellings('Q2')}`],
+        ['funders', 'ids.wikidata', '"Q1|Q2"|"null"', `${spellings('Q1')}|${spellings('Q2')}|null`],
+        // a "!" negates the ID after it across a quote, and a second "!" adds nothing (gh #182)
+        ['works', 'concepts.wikidata', 'Q1+!"Q2"', `${page('Q1')} AND !${page('Q2')}`],
+        ['works', 'concepts.wikidata', '"Q1" ! "Q2"', `${page('Q1')} AND !${page('Q2')}`],
+        [
+          'works',
+          'concepts.wikidata',
+          `${page('Q1')}#See also+!"Q2"`,
+          `${page('Q1')} AND !${page('Q2')}`,
+        ],
+        ['works', 'concepts.wikidata', '!!Q1', `!${page('Q1')}`],
+        ['funders', 'ids.wikidata', '!!Q1|Q2', `!${spellings('Q1')}|${spellings('Q2')}`],
+        ['publishers', 'wikidata', '!"!Q1"', `!${spellings('Q1')}`],
+        // a URL is read up to its "#" or "?", whatever follows (gh #182)
+        ['funders', 'ids.wikidata', `${page('Q1')}#See also`, spellings('Q1')],
+        ['funders', 'ids.wikidata', `!${page('Q1')}#See also`, `!${spellings('Q1')}`],
+        [
+          'funders',
+          'ids.wikidata',
+          `"${page('Q1')}#See also"|Q2`,
+          `${spellings('Q1')}|${spellings('Q2')}`,
+        ],
+        [
+          'publishers',
+          'wikidata',
+          `${page('Q1')}?search=a+b|Q2`,
+          `${spellings('Q1')}|${spellings('Q2')}`,
+        ],
+        ['works', 'concepts.wikidata', `${page('Q1')}#See also`, page('Q1')],
+        [
+          'works',
+          'concepts.wikidata',
+          `${page('Q1')}#See also|"Q2"|`,
+          `${page('Q1')}|${page('Q2')}`,
+        ],
+        // the next ID after that is one to AND, not the URL's text
+        [
+          'works',
+          'concepts.wikidata',
+          `${page('Q1')}#See also+Q2`,
+          `${page('Q1')} AND ${page('Q2')}`,
+        ],
+        ['works', 'concepts.wikidata', 'Q1 !Q2', `${page('Q1')} AND !${page('Q2')}`],
+        // nor is a word that joins the two, an ID in a form no key reads, or text past a quote
+        [
+          'works',
+          'concepts.wikidata',
+          `${page('Q1')}?a=b OR ${page('Q2')}`,
+          `${page('Q1')} AND OR AND ${page('Q2')}`,
+        ],
+        [
+          'works',
+          'concepts.wikidata',
+          `${page('Q1')}?a=b not Q2`,
+          `${page('Q1')} AND not AND ${page('Q2')}`,
+        ],
+        ['works', 'concepts.wikidata', `${page('Q1')}?a=b+wd:Q2`, `${page('Q1')} AND wd:Q2`],
+        [
+          'works',
+          'concepts.wikidata',
+          `"${page('Q1')}#See also" Narnia`,
+          `${page('Q1')} AND Narnia`,
+        ],
+        [
+          'funders',
+          'ids.wikidata',
+          `${page('Q1')}#See also ${page('Q2')}`,
+          `${page('Q1')}#See AND also AND ${page('Q2')}`,
+        ],
+        // words after a bare ID are no part of it
+        ['funders', 'ids.wikidata', 'Q1 See also', 'Q1 AND See AND also'],
+        // OpenAlex itself refuses a "!" after an alternative without one
+        ['funders', 'ids.wikidata', 'Q1|!Q2', `${spellings('Q1')}|!Q2`],
       ] as const)('on %s, sends %s %j as %s', async (entityType, key, value, sent) => {
         expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${sent}`);
       });
@@ -4114,7 +4247,7 @@ describe('OpenAlexService', () => {
       /** OpenAlex refuses more than 100 `|` values, so 25 IDs are the most four spellings fit. */
       it.each([
         [26, asStored],
-        [100, (id: string) => `https://www.wikidata.org/wiki/${id.toLowerCase()}`],
+        [100, (id: string) => page(id.toLowerCase())],
       ])(
         'sends %i IDs already spelled as OpenAlex stores them as written',
         async (count, write) => {
@@ -4125,9 +4258,31 @@ describe('OpenAlexService', () => {
         },
       );
 
+      it('refuses a line break between two IDs of a list, which "|" would drop (gh #182)', async () => {
+        await expect(
+          searchWith('works', { 'concepts.wikidata': 'Q1\nQ2|Q3' }),
+        ).rejects.toMatchObject({ data: { reason: 'mixed_and_or_in_filter_value' } });
+      });
+
+      /** OpenAlex refuses this list by name; without the `!` it would match the record excluded. */
+      it('keeps a "!" past the first of a long list of stored URLs (gh #182)', async () => {
+        const value = `${items(26, asStored)}|!${asStored('Q99')}`;
+        expect(await searchWith('funders', { 'ids.wikidata': value })).toBe(
+          `ids.wikidata:${value}`,
+        );
+      });
+
+      it('sends a long list of stored URLs without the quotes around each (gh #182)', async () => {
+        const quoted = `!${items(26, (id) => `"${page(id)}"`)}`;
+        expect(await searchWith('funders', { 'ids.wikidata': quoted })).toBe(
+          `ids.wikidata:!${items(26, page)}`,
+        );
+      });
+
       it.each([
         ['bare IDs', items(26, (id) => id)],
         ['one bare ID among stored URLs', `${items(25, asStored)}|Q26`],
+        ['page URLs with a fragment', items(26, (id) => `${page(id)}#See also`)],
       ])('refuses 26 IDs with %s before any request', async (_label, value) => {
         routeFetch({});
         const service = await getService();
@@ -4171,6 +4326,74 @@ describe('OpenAlexService', () => {
             reason: 'too_many_wikidata_ids',
             recovery: { hint: expect.stringMatching(/`wikidata` and `ids\.wikidata`/) },
           },
+        });
+      });
+
+      it('names a way to exclude more IDs than both keys hold (gh #182)', async () => {
+        await expect(
+          searchWith('funders', { 'ids.wikidata': `!${items(50, (id) => id)}` }),
+        ).rejects.toMatchObject({
+          data: {
+            recovery: {
+              hint: expect.stringMatching(/The two keys hold 36 of these 50: .* under `openalex`/),
+            },
+          },
+        });
+      });
+
+      /** OpenAlex refuses a request line over 8,190 bytes, whichever keys carry the list. */
+      it('names a count for a negated list that fits with both keys full (gh #182)', async () => {
+        const list = (count: number, from: number) =>
+          `!${Array.from({ length: count }, (_, i) => `Q${100_000_000 + from + i}`).join('|')}`;
+        const failure = await searchWith('funders', { wikidata: list(26, 0) }).catch(
+          (error: unknown) => error,
+        );
+        const hint = JSON.stringify((failure as McpError).data?.recovery);
+        const count = Number(/Put at most (\d+) of the IDs under each/.exec(hint)?.[1]);
+        expect(count).toBe(18);
+
+        const filters = { wikidata: list(count, 0), 'ids.wikidata': list(count, 500) };
+        expect(await searchWith('funders', filters)).toContain(',ids.wikidata:!');
+        const url = String(vi.mocked(globalThis.fetch).mock.calls.at(-1)?.[0]);
+        // The rest of the call gets the 900 bytes left: a key, a cursor, a sort, more fields.
+        expect(url.length).toBeLessThan(8_190 - 900);
+      });
+
+      it('counts an empty alternative for nothing in the number it names (gh #182)', async () => {
+        await expect(
+          searchWith('funders', { 'ids.wikidata': `${items(26, (id) => id)}|` }),
+        ).rejects.toMatchObject({ message: expect.stringMatching(/takes at most 25 IDs/) });
+      });
+
+      describe('storedWikidataListNotice (gh #182)', () => {
+        it.each([
+          ['25 page URLs', { 'ids.wikidata': items(25, page) }],
+          ['an unrelated key', { display_name: items(26, page) }],
+          ['the one-spelling works key', { 'concepts.wikidata': items(26, page) }],
+          ['no filters', undefined],
+        ])('says nothing of %s', (_label, filters) => {
+          expect(storedWikidataListNotice(filters)).toBeUndefined();
+        });
+
+        it('says what a longer list matches, and how to match every spelling', () => {
+          expect(storedWikidataListNotice({ 'ids.wikidata': wikidataPages(26) })).toBe(
+            STORED_WIKIDATA_LIST_NOTICE,
+          );
+        });
+
+        it('says what a longer negated list excludes, which separate calls cannot', () => {
+          expect(storedWikidataListNotice({ wikidata: `!${wikidataPages(26)}` })).toBe(
+            '`wikidata` lists too many Wikidata URLs to send each in every spelling OpenAlex stores, so it excludes only records stored in the spelling given. A URL read off an OpenAlex record excludes that record, but not another that stores the same ID in another spelling. To exclude every spelling, put at most 18 of the IDs under each of `wikidata` and `ids.wikidata`, which exclude together in one call; separate calls each exclude only their own.',
+          );
+        });
+
+        it('names a way to exclude more than both keys hold', () => {
+          expect(storedWikidataListNotice({ wikidata: `!${wikidataPages(36)}` })).not.toContain(
+            '`openalex`',
+          );
+          expect(storedWikidataListNotice({ wikidata: `!${wikidataPages(37)}` })).toMatch(
+            /The two keys hold 36 of these 37: .* under `openalex` \("!F1\|F2"\), up to 100\.$/,
+          );
         });
       });
     });

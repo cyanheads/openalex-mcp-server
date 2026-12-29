@@ -78,4 +78,12 @@ describe('src/index.ts createApp options', () => {
       }),
     );
   });
+
+  it('keeps a blank optional input rejected on its read-only tools (gh #183)', async () => {
+    const createApp = await importEntryWithStubbedCreateApp();
+
+    expect(createApp).toHaveBeenCalledWith(
+      expect.objectContaining({ input: { blankAsUnset: false } }),
+    );
+  });
 });

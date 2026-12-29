@@ -6,8 +6,9 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 const mockConfig = vi.hoisted(() => ({
   apiKey: '',

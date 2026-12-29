@@ -1,6 +1,7 @@
 /**
  * @fileoverview The `doi_starts_with` prefix-list and Wikidata-ID-count pre-flight failures, shared
- * by the four filter-taking tool suites: the cases, and the assertions on how each surfaces.
+ * by the four filter-taking tool suites: the cases, and the assertions on how each surfaces. Also the
+ * long Wikidata URL list that goes out with a notice instead.
  * @module tests/helpers/filter-preflight
  */
 
@@ -31,6 +32,14 @@ export const FILTER_PREFLIGHT_CASES: FilterPreflightCase[] = [
     recovery: 'Split the list into calls of at most 25 IDs.',
   },
 ];
+
+/** `count` Wikidata page URLs joined with `|`, one of the spellings funders and publishers store. */
+export const wikidataPages = (count: number): string =>
+  Array.from({ length: count }, (_, i) => `https://www.wikidata.org/wiki/Q${i + 1}`).join('|');
+
+/** What a response says of `wikidataPages(26)` on `ids.wikidata`. */
+export const STORED_WIKIDATA_LIST_NOTICE =
+  '`ids.wikidata` lists too many Wikidata URLs to send each in every spelling OpenAlex stores, so it matches only records stored in the spelling given. A URL read off an OpenAlex record matches that record, but not another that stores the same ID in another spelling. Calls of at most 25 IDs match every spelling.';
 
 /**
  * Assert that `outcome` failed as `testCase` says before any request, on both surfaces, under a

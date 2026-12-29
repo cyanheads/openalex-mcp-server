@@ -325,7 +325,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'too_many_wikidata_ids',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A filter value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL as OpenAlex stores it. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads.',
+      when: 'A filter value on wikidata or ids.wikidata lists more than 25 Wikidata IDs, and not every one is a URL in a spelling OpenAlex stores. Funders and publishers store that URL in four spellings, so each ID takes four of the 100 "|" values OpenAlex reads.',
       recovery: 'Split the list into calls of at most 25 IDs.',
       thrownBy: 'service',
     },

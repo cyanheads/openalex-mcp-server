@@ -8,14 +8,11 @@
 
 import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import {
-  createMockContext,
-  type MockContextLogger,
-  runToolContract,
-} from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { logger } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTOCOMPLETE_ENTITY_TYPES, CORPUS_VALUES } from '@/services/openalex/types.js';
+import { runToolContract } from '../../helpers/run-tool-contract.js';
 
 const mockConfig = vi.hoisted(() => ({
   apiKey: '',
