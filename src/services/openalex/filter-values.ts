@@ -691,7 +691,7 @@ function withoutUrlTails(
     return word.startsWith('!') ? word.slice(1) : word;
   };
   const valueAt = (index: number) =>
-    isValue(wordAt(index), !parts[index]?.startsWith('!') && !!parts[index - 1]?.includes('+'));
+    isValue(wordAt(index), !parts[index]?.startsWith('!') && /^\++$/.test(parts[index - 1] ?? ''));
   let kept = '';
   let insideUrl = false;
   for (let index = 0; index < parts.length; index += 2) {

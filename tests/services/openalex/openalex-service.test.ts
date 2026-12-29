@@ -4066,6 +4066,8 @@ describe('OpenAlexService', () => {
         ['pmid', `${opened(33301246)} ${article(5)}`, `${article(33301246)} AND ${article(5)}`],
         // a PMID on the next line is a second value, not the search's text
         ['pmid', `${opened(33301246)}\n7717779`, `${article(33301246)}\n7717779`],
+        // so is one after a "+" with whitespace beside it, which no copied URL holds
+        ['pmid', `!${opened(33301246)} + 7717779`, `!${article(33301246)} AND  AND  AND 7717779`],
         ['pmid', `${opened(33301246)} PMID:7717779`, `${article(33301246)} AND PMID:7717779`],
         [
           'pmid',

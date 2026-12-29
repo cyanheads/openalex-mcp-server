@@ -1599,6 +1599,12 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       'sent',
     ],
     [
+      'one "+" run ending in a space after a PubMed URL search',
+      (n) => ['pmid', `https://pubmed.ncbi.nlm.nih.gov/1/?term=a${'+'.repeat(n)} 12345`],
+      1_250,
+      'sent',
+    ],
+    [
       'spaces after PMID prefixes',
       (n) => ['pmid', build(`PMID:${' '.repeat(99)}`, n)],
       1_250,
