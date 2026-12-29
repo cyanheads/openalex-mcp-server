@@ -55,6 +55,8 @@ const NON_GROUPABLE_DATE_FIELDS: ReadonlySet<string> = new Set([
  * `ids.isbn` answered HTTP 400 ("Cannot group by isbn."), and works `has_ai_disclosure`, sources
  * `ids.nlm`, and awards `has_proposal` grouped. Eleven works names OpenAlex still lists but refuses
  * as filters left the catalog with it, so none needs an entry here.
+ *
+ * The 2026-12-28 regeneration added authors `ror` and `ids.ror`, each grouped once; both group.
  */
 const GROUP_BY_REJECTED_FIELDS: Record<EntityType, ReadonlySet<string>> = {
   works: new Set([

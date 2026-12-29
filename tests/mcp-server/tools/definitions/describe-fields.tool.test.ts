@@ -3,12 +3,12 @@
  * @module mcp-server/tools/definitions/describe-fields.tool.test
  */
 
-import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-
 // The tool reads the real catalog through the service's getFieldCatalog(), which needs no
 // OpenAlex connection: the generated JSON plus the fields the server derives itself.
 import fieldCatalog from '@/services/openalex/field-catalog.json' with { type: 'json' };
+import { runToolContract } from '../../../helpers/run-tool-contract.js';
 
 const { describeFieldsTool } = await import(
   '@/mcp-server/tools/definitions/describe-fields.tool.js'
@@ -341,11 +341,11 @@ describe('describeFieldsTool', () => {
      * which the view listed: works `type_crossref` and `volume.id`, authors `scopus`, and
      * institutions' three concept keys. (gh #152) The 2026-12-15 regeneration added one groupable
      * field each to works, sources, and awards, and dropped the ten works fields the view listed
-     * that OpenAlex refuses as filters. (gh #163)
+     * that OpenAlex refuses as filters. (gh #163) The 2026-12-28 regeneration added two to authors.
      */
     const GROUP_BY_TOTALS: Record<string, number> = {
       works: 167,
-      authors: 38,
+      authors: 40,
       sources: 37,
       institutions: 31,
       topics: 9,
@@ -467,7 +467,8 @@ describe('describeFieldsTool', () => {
 
     /**
      * The 2026-12-15 regeneration, each filter field grouped live once: `isbn` and `ids.isbn`
-     * answered HTTP 400 ("Cannot group by isbn."), the other three HTTP 200. (gh #163)
+     * answered HTTP 400 ("Cannot group by isbn."), the other three HTTP 200 (gh #163). The authors
+     * fields came with the 2026-12-28 one, and both answered HTTP 200.
      */
     it.each([
       [
@@ -485,8 +486,9 @@ describe('describeFieldsTool', () => {
         { filter: ['has_proposal'], group_by: ['has_proposal'], select: ['proposals'] },
         [],
       ],
+      ['authors', { filter: ['ror', 'ids.ror'], group_by: ['ror', 'ids.ror'], select: [] }, []],
     ] as const)(
-      'lists the fields the 2026-12-15 regeneration added to %s, on both surfaces (gh #163)',
+      'lists the fields the December 2026 regenerations added to %s, on both surfaces (gh #163)',
       async (entityType, listed, ungroupable) => {
         for (const context of ['filter', 'group_by', 'select'] as const) {
           const result = await runToolContract(describeFieldsTool, {
