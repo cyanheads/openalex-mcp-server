@@ -4075,6 +4075,9 @@ describe('OpenAlexService', () => {
           `${article(33301246)} AND OR AND ${article(5)}`,
         ],
         ['pmid', `!${article(33301246)}/#abstract+!7717779`, `!${article(33301246)} AND !7717779`],
+        // a number after a "#" is no word of a search
+        ['pmid', `!${article(33301246)}/#abstract+7717779`, `!${article(33301246)} AND 7717779`],
+        ['pmid', `!${opened(33301246)}#abstract+7717779`, `!${article(33301246)} AND 7717779`],
         [
           'pmid',
           `${opened(33301246)}+!"${article(5)}"`,

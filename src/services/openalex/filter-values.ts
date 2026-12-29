@@ -674,10 +674,10 @@ const BOOLEAN_WORD = /^(?:and|not|or)$/i;
  * One `|` alternative without what follows a `+` or whitespace inside an identifier URL's query
  * string or fragment (`…/wiki/Q390551#See also`, `…/33301246/?term=covid+vaccine`), which no
  * operator there separates from it. `readsUrl` says whether a word is such a URL, and `isValue`
- * whether one is a value of its own, given whether a `+` alone joins it to the word before, as one
- * joins the words of a search: that value ends the URL, as a double quote does. So does a boolean
- * word right before a value (`… OR …/wiki/Q42`), or a `!` that a quote parts from one: dropped,
- * either would leave an AND the caller never asked for.
+ * whether one is a value of its own, given whether a `+` alone joins it to the URL's search, the
+ * part before any `#`: that value ends the URL, as a double quote does. So does a boolean word right
+ * before a value (`… OR …/wiki/Q42`), or a `!` that a quote parts from one: dropped, either would
+ * leave an AND the caller never asked for.
  */
 function withoutUrlTails(
   alternative: string,
@@ -690,10 +690,14 @@ function withoutUrlTails(
     const word = parts[index] ?? '';
     return word.startsWith('!') ? word.slice(1) : word;
   };
-  const valueAt = (index: number) =>
-    isValue(wordAt(index), !parts[index]?.startsWith('!') && /^\++$/.test(parts[index - 1] ?? ''));
   let kept = '';
   let insideUrl = false;
+  let insideSearch = false;
+  const valueAt = (index: number) =>
+    isValue(
+      wordAt(index),
+      insideSearch && !parts[index]?.startsWith('!') && /^\++$/.test(parts[index - 1] ?? ''),
+    );
   for (let index = 0; index < parts.length; index += 2) {
     const word = wordAt(index);
     const separator = parts[index - 1] ?? '';
@@ -702,9 +706,12 @@ function withoutUrlTails(
       parts[index] === '!' ||
       valueAt(index) ||
       (BOOLEAN_WORD.test(word) && valueAt(index + 2));
-    if (insideUrl && !endsUrl) continue;
-    kept += separator + (parts[index] ?? '');
-    insideUrl = /[?#]/.test(word) && readsUrl(word);
+    if (!insideUrl || endsUrl) {
+      kept += separator + (parts[index] ?? '');
+      insideUrl = /[?#]/.test(word) && readsUrl(word);
+      insideSearch = insideUrl;
+    }
+    if (word.includes('#')) insideSearch = false;
   }
   return kept;
 }
@@ -737,7 +744,7 @@ const BARE_PMID = /^\d{5,}$/;
  * A PMID key's value with each `PMID:` prefix against its number, and each PubMed URL cut at the
  * search it was opened from (`…/33301246/?term=covid+vaccine`). A number a `+` joins to that search
  * is part of it (`?term=covid+19`), while a PMID after whitespace, which a copied URL never holds,
- * or after a `!` is the caller's next one.
+ * after a `#`, or after a `!` is the caller's next one.
  */
 function pmidValue(value: string): string {
   const readsUrl = (text: string) => readIdentifierUrl(text)?.scheme === 'pmid';
