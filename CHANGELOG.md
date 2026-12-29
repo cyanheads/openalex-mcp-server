@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.11.7](changelog/0.11.x/0.11.7.md) — 2026-12-28
+
+Reads more forms of Wikidata ID lists and PubMed IDs, keeps blank cursor, query, and id refused under mcp-ts-core 0.13.29, and notes when a long Wikidata URL list matches only the spelling given.
+
 ## [0.11.6](changelog/0.11.x/0.11.6.md) — 2026-12-16
 
 Finds a funder by Funder Registry DOI at no cost, matches Wikidata IDs in every spelling OpenAlex stores, refuses doi_starts_with prefix lists, matches awards funder_scheme values with a + and whole-text values with edge whitespace or double quotes, and adds a field-catalog check for filter keys OpenAlex lists but refuses.

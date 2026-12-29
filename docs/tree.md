@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-12-16 07:35:09
+Generated on: 2026-12-28 23:08:12
 
 ```text
 openalex-mcp-server/
@@ -144,7 +144,6 @@ openalex-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   ├── split-changelog.ts
 │   └── tree.ts
@@ -168,6 +167,7 @@ openalex-mcp-server/
 │   │       │   └── search-entities.tool.ts
 │   │       ├── escape-markdown.ts
 │   │       ├── filters-input.ts
+│   │       ├── input-handling.ts
 │   │       ├── merged-ids.ts
 │   │       ├── optional-enum.ts
 │   │       ├── page-size.ts
@@ -199,6 +199,7 @@ openalex-mcp-server/
 │   │   ├── filter-preflight.ts
 │   │   ├── markdown.ts
 │   │   ├── openalex-records.ts
+│   │   ├── run-tool-contract.ts
 │   │   └── tool-result.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
