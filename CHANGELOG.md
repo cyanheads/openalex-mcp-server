@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.12.0](changelog/0.12.x/0.12.0.md) — 2026-12-29
+
+Adds openalex_check_references, which checks a bibliography as printed, and per-group medians, percentages, and sums on openalex_analyze_trends. Works searches can be reranked, the citation graph lists a work's reviews, and a result OpenAlex cut short is marked partial.
+
 ## [0.11.7](changelog/0.11.x/0.11.7.md) — 2026-12-28
 
 Reads more forms of Wikidata ID lists and PubMed IDs, keeps blank cursor, query, and id refused under mcp-ts-core 0.13.29, and notes when a long Wikidata URL list matches only the spelling given.

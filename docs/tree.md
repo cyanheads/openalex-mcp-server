@@ -1,6 +1,6 @@
 # openalex-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 23:08:12
+Generated on: 2026-12-30 02:22:31
 
 ```text
 openalex-mcp-server/
@@ -27,6 +27,7 @@ openalex-mcp-server/
 │   ├── 0.1.x/
 │   ├── 0.10.x/
 │   ├── 0.11.x/
+│   ├── 0.12.x/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
@@ -161,44 +162,62 @@ openalex-mcp-server/
 │   │   └── tools/
 │   │       ├── definitions/
 │   │       │   ├── analyze-trends.tool.ts
+│   │       │   ├── check-references.tool.ts
 │   │       │   ├── citation-graph.tool.ts
 │   │       │   ├── describe-fields.tool.ts
 │   │       │   ├── resolve-name.tool.ts
 │   │       │   └── search-entities.tool.ts
 │   │       ├── escape-markdown.ts
 │   │       ├── filters-input.ts
+│   │       ├── group-notices.ts
 │   │       ├── input-handling.ts
 │   │       ├── merged-ids.ts
 │   │       ├── optional-enum.ts
 │   │       ├── page-size.ts
+│   │       ├── partial-result.ts
+│   │       ├── query-input.ts
 │   │       ├── record-page.ts
 │   │       ├── render-budget.ts
 │   │       ├── render-entity-record.ts
+│   │       ├── rerank.ts
+│   │       ├── search-texts.ts
 │   │       ├── select-input.ts
+│   │       ├── unmatched-references.ts
 │   │       └── works-view-input.ts
 │   ├── services/
 │   │   └── openalex/
 │   │       ├── arxiv-id.ts
 │   │       ├── budget.ts
 │   │       ├── field-catalog.json
+│   │       ├── field-catalog.ts
 │   │       ├── field-ranker.ts
 │   │       ├── filter-values.ts
+│   │       ├── group-by.ts
 │   │       ├── groupable-fields.ts
+│   │       ├── grouped-measures.ts
 │   │       ├── html-entities.json
 │   │       ├── identifier-url.ts
 │   │       ├── iso-codes.json
+│   │       ├── name-search.ts
+│   │       ├── openalex-client.ts
 │   │       ├── openalex-service.ts
 │   │       ├── provider-text.ts
+│   │       ├── query-object.ts
+│   │       ├── reference-check.ts
+│   │       ├── request-errors.ts
 │   │       ├── types.ts
-│   │       └── url-redaction.ts
+│   │       ├── url-redaction.ts
+│   │       └── work-links.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
 │   │   └── server-config.test.ts
 │   ├── helpers/
 │   │   ├── filter-preflight.ts
+│   │   ├── grouped-parity.json
 │   │   ├── markdown.ts
 │   │   ├── openalex-records.ts
+│   │   ├── reference-list.ts
 │   │   ├── run-tool-contract.ts
 │   │   └── tool-result.ts
 │   ├── mcp-server/
@@ -208,18 +227,26 @@ openalex-mcp-server/
 │   │   │       └── research-landscape.prompt.test.ts
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── analyze-trends-measures.test.ts
 │   │       │   ├── analyze-trends.tool.test.ts
+│   │       │   ├── check-references.tool.test.ts
 │   │       │   ├── citation-graph.tool.test.ts
 │   │       │   ├── describe-fields.tool.test.ts
 │   │       │   ├── resolve-name.tool.test.ts
 │   │       │   └── search-entities.tool.test.ts
 │   │       ├── escape-markdown.test.ts
 │   │       ├── filters-input.test.ts
+│   │       ├── input-handling.test.ts
 │   │       ├── merged-ids.test.ts
 │   │       ├── optional-enum.test.ts
+│   │       ├── partial-result.test.ts
+│   │       ├── query-input.test.ts
 │   │       ├── record-page.test.ts
 │   │       ├── render-budget.test.ts
 │   │       ├── render-entity-record.test.ts
+│   │       ├── rerank.test.ts
+│   │       ├── search-guidance.test.ts
+│   │       ├── search-texts.test.ts
 │   │       └── select-input.test.ts
 │   ├── scripts/
 │   │   └── generate-field-catalog.test.ts
@@ -229,11 +256,17 @@ openalex-mcp-server/
 │   │       ├── budget.test.ts
 │   │       ├── field-ranker.test.ts
 │   │       ├── groupable-fields.test.ts
+│   │       ├── grouped-measures.test.ts
 │   │       ├── identifier-url.test.ts
+│   │       ├── name-search.test.ts
 │   │       ├── openalex-service.test.ts
 │   │       ├── provider-text.test.ts
+│   │       ├── query-object.test.ts
+│   │       ├── reference-check.test.ts
+│   │       ├── request-errors.test.ts
 │   │       ├── security.test.ts
-│   │       └── url-redaction.test.ts
+│   │       ├── url-redaction.test.ts
+│   │       └── work-links.test.ts
 │   └── index.test.ts
 ├── .dockerignore
 ├── .env.example
