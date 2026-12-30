@@ -27,17 +27,18 @@ export const INPUT_HANDLING: InputHandlingOptions = {
 const isUnset = (value: unknown): boolean => value === undefined || value === null || value === '';
 
 /**
- * An optional object input, read as a form client fills it in: with no part set the whole object is
- * absent, and otherwise an empty part the object can go without is dropped. The framework deletes
- * an empty optional part itself, but not a required one, and not one inside an object sent as JSON
- * text, which it repairs one level deep. An empty required part beside a filled one stays, for the
- * schema to refuse. `tools/list` shows `schema` as it is.
+ * An optional object input, read as a form client fills it in: with nothing set in it the whole
+ * object is absent, and otherwise an empty part the object can go without is dropped. A value under
+ * a name the object doesn't have counts as set, so the schema refuses the call for the parts it
+ * lacks. The framework deletes an empty optional part itself, but not a required one, and not one
+ * inside an object sent as JSON text, which it repairs one level deep. An empty required part
+ * beside a filled one stays, for the schema to refuse. `tools/list` shows `schema` as it is.
  */
 export function blankableObject<S extends z.ZodObject>(schema: S) {
   const parts = new Map<string, z.core.$ZodType>(Object.entries(schema.shape));
   return z.preprocess((raw) => {
     if (!getServerConfig().blankOptionalEnum || !isRecord(raw)) return raw;
-    if ([...parts.keys()].every((part) => isUnset(raw[part]))) return;
+    if (Object.values(raw).every(isUnset)) return;
     return Object.fromEntries(
       Object.entries(raw).filter(([part, value]) => {
         const declared = parts.get(part);

@@ -278,6 +278,16 @@ describe('a blank inside an object input (gh #199)', () => {
     expect(await outcome(searchEntitiesTool, { ...LOOKUP, slice })).toEqual(without);
   });
 
+  it('refuses a slice whose only part is misnamed, never answering without the window', async () => {
+    const slice = { array: 'authorships' };
+    const { isError, requests, result } = await run(searchEntitiesTool, { ...LOOKUP, slice });
+    expect(isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: JsonRpcErrorCode.InvalidParams, data: { reason: 'invalid_arguments' } },
+    });
+    expect(requests).toEqual([]);
+  });
+
   it.each<[label: string, rank_by: unknown]>([
     ['both parts blank', { field: '', stat: '' }],
     ['both parts blank, as JSON text', '{"field":"","stat":""}'],
@@ -302,6 +312,8 @@ describe('a blank inside an object input (gh #199)', () => {
     ['a blank field', { field: '', stat: 'sum' }],
     ['a field of spaces', { field: '  ', stat: '' }],
     ['a blank stat, as JSON text', '{"field":"cited_by_count","stat":""}'],
+    ['parts it does not have', { metric: 'cited_by_count', statistic: 'sum' }],
+    ['its parts in capitals', { Field: 'cited_by_count', Stat: 'sum' }],
     ['an empty list', []],
   ])('refuses rank_by with %s', async (_label, rank_by) => {
     const { isError, requests, result } = await run(analyzeTrendsTool, { ...GROUPS, rank_by });
