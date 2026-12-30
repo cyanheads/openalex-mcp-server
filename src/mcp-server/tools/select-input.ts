@@ -9,7 +9,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { codeSpan } from '@/mcp-server/tools/record-page.js';
+import { codeSpan } from '@/mcp-server/tools/escape-markdown.js';
 import { reportSelect, splitSelectEntry } from '@/services/openalex/openalex-service.js';
 import type { EntityType } from '@/services/openalex/types.js';
 

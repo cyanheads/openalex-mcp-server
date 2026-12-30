@@ -4,9 +4,9 @@
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
+import { getFieldCatalog } from '@/services/openalex/field-catalog.js';
 import { rankAllFields } from '@/services/openalex/field-ranker.js';
 import { isGroupableField } from '@/services/openalex/groupable-fields.js';
-import { getFieldCatalog } from '@/services/openalex/openalex-service.js';
 import { ENTITY_TYPES } from '@/services/openalex/types.js';
 
 /** Contexts the caller can query; group_by resolves to the filter set upstream. */

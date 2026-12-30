@@ -1,0 +1,2159 @@
+[
+  {
+    "label": "a negated lineage",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.lineage": "!I63966007",
+      "publication_year": "2024",
+      "primary_topic.id": "T10878"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.lineage:!I63966007,publication_year:2024,primary_topic.id:T10878",
+    "count": 4127,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "authorships.institutions.lineage",
+          "value": "I63966007",
+          "is_negated": true
+        },
+        {
+          "column_id": "primary_topic.id",
+          "value": "T10878"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 2146
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 458
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 428
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 4127,
+      "percent_has_doi": 93.9666
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 2146,
+        "percent_has_doi": 97.6701
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 458,
+        "percent_has_doi": 97.3799
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 428,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "a list of types",
+    "entityType": "works",
+    "filters": {
+      "type": "article|review",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "type:article|review,primary_location.source.id:S202381698",
+    "count": 329163,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "join": "or",
+          "filters": [
+            {
+              "column_id": "type",
+              "value": "article"
+            },
+            {
+              "column_id": "type",
+              "value": "review"
+            }
+          ]
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 318135
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 11028
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 329163,
+      "percent_has_doi": 99.9654
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 318135,
+        "percent_has_doi": 99.9654
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 11028,
+        "percent_has_doi": 99.9637
+      }
+    ]
+  },
+  {
+    "label": "a negated list of types",
+    "entityType": "works",
+    "filters": {
+      "type": "!article|review",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "type:!article|review,primary_location.source.id:S202381698",
+    "count": 15311,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "type",
+          "value": "article",
+          "is_negated": true
+        },
+        {
+          "column_id": "type",
+          "value": "review",
+          "is_negated": true
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 13540
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 1454
+      },
+      {
+        "key": "https://openalex.org/types/editorial",
+        "key_display_name": "editorial",
+        "count": 235
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 15311,
+      "percent_has_doi": 99.5755
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 13540,
+        "percent_has_doi": 99.6455
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 1454,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/editorial",
+        "key_display_name": "editorial",
+        "count": 235,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "count, year, and score ranges",
+    "entityType": "works",
+    "filters": {
+      "cited_by_count": "100..200",
+      "publication_year": ">=2020",
+      "fwci": "<50",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "cited_by_count:100-200,publication_year:2020-,fwci:<50,primary_location.source.id:S202381698",
+    "count": 1499,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "cited_by_count",
+          "value": 100,
+          "operator": ">="
+        },
+        {
+          "column_id": "cited_by_count",
+          "value": 200,
+          "operator": "<="
+        },
+        {
+          "column_id": "fwci",
+          "value": 50,
+          "operator": "<"
+        },
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2020,
+          "operator": ">="
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 1221
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 278
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 1499,
+      "percent_has_doi": 100
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 1221,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 278,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "a from and a to date",
+    "entityType": "works",
+    "filters": {
+      "from_publication_date": "2023-03-01",
+      "to_publication_date": "2023-03-31",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "from_publication_date:2023-03-01,to_publication_date:2023-03-31,primary_location.source.id:S202381698",
+    "count": 1465,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "from_publication_date",
+          "value": "2023-03-01"
+        },
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "to_publication_date",
+          "value": "2023-03-31"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 1363
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 67
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 25
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 1465,
+      "percent_has_doi": 100
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 1363,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 67,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 25,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "a date comparison",
+    "entityType": "works",
+    "filters": {
+      "publication_date": ">2023-05-01",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "publication_date:>2023-05-01,primary_location.source.id:S202381698",
+    "count": 63165,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "from_publication_date",
+          "value": "2023-05-02"
+        },
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 56363
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 3006
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 2696
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 63165,
+      "percent_has_doi": 99.9905
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 56363,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 3006,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 2696,
+        "percent_has_doi": 99.7774
+      }
+    ]
+  },
+  {
+    "label": "null and not null",
+    "entityType": "works",
+    "filters": {
+      "language": "null",
+      "primary_topic.id": "!null",
+      "publication_year": "2024"
+    },
+    "groupBy": "type",
+    "filter": "language:null,primary_topic.id:!null,publication_year:2024",
+    "count": 13498,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "language",
+          "value": null
+        },
+        {
+          "column_id": "primary_topic.id",
+          "value": null,
+          "is_negated": true
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/reference-entry",
+        "key_display_name": "reference-entry",
+        "count": 5478
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 3139
+      },
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 1304
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 13498,
+      "percent_has_doi": 82.8938
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/reference-entry",
+        "key_display_name": "reference-entry",
+        "count": 5478,
+        "percent_has_doi": 99.9817
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 3139,
+        "percent_has_doi": 69.863
+      },
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 1304,
+        "percent_has_doi": 96.6258
+      }
+    ]
+  },
+  {
+    "label": "quoted text holding a comma",
+    "entityType": "works",
+    "filters": {
+      "raw_affiliation_strings": "University of California, Berkeley",
+      "publication_year": "2020"
+    },
+    "groupBy": "type",
+    "filter": "raw_affiliation_strings:\"University of California, Berkeley\",publication_year:2020",
+    "count": 3949,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "publication_year",
+          "value": 2020
+        },
+        {
+          "column_id": "raw_affiliation_strings",
+          "value": "University of California, Berkeley"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 3296
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 231
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 111
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 3949,
+      "percent_has_doi": 99.6961
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 3296,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 231,
+        "percent_has_doi": 97.4026
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 111,
+        "percent_has_doi": 95.4955
+      }
+    ]
+  },
+  {
+    "label": "text holding an ampersand",
+    "entityType": "works",
+    "filters": {
+      "raw_affiliation_strings": "Johnson & Johnson",
+      "publication_year": "2010..2024"
+    },
+    "groupBy": "type",
+    "filter": "raw_affiliation_strings:\"Johnson & Johnson\",publication_year:2010-2024",
+    "count": 94,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "publication_year",
+          "value": 2010,
+          "operator": ">="
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024,
+          "operator": "<="
+        },
+        {
+          "column_id": "raw_affiliation_strings",
+          "value": "Johnson & Johnson"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 55
+      },
+      {
+        "key": "https://openalex.org/types/conference-abstract",
+        "key_display_name": "conference-abstract",
+        "count": 10
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 7
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 94,
+      "percent_has_doi": 65.9574
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 55,
+        "percent_has_doi": 61.8182
+      },
+      {
+        "key": "https://openalex.org/types/conference-abstract",
+        "key_display_name": "conference-abstract",
+        "count": 10,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 7,
+        "percent_has_doi": 14.2857
+      }
+    ]
+  },
+  {
+    "label": "two values ANDed with +",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.id": "I63966007+I136199984",
+      "publication_year": "2024"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.id:I63966007 I136199984,publication_year:2024",
+    "count": 1590,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "authorships.institutions.id",
+          "value": "I136199984"
+        },
+        {
+          "column_id": "authorships.institutions.id",
+          "value": "I63966007"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 996
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 161
+      },
+      {
+        "key": "https://openalex.org/types/preprint",
+        "key_display_name": "preprint",
+        "count": 155
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 1590,
+      "percent_has_doi": 98.8679
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 996,
+        "percent_has_doi": 99.3976
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 161,
+        "percent_has_doi": 94.4099
+      },
+      {
+        "key": "https://openalex.org/types/preprint",
+        "key_display_name": "preprint",
+        "count": 155,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "a country list beside a negated country",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.country_code": "Kenya|UG",
+      "authorships.countries": "!US",
+      "publication_year": "2024"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.country_code:KE|UG,authorships.countries:!US,publication_year:2024",
+    "count": 18730,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "authorships.countries",
+          "value": "US",
+          "is_negated": true
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        },
+        {
+          "join": "or",
+          "filters": [
+            {
+              "column_id": "authorships.institutions.country_code",
+              "value": "KE"
+            },
+            {
+              "column_id": "authorships.institutions.country_code",
+              "value": "UG"
+            }
+          ]
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 14425
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1317
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 714
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 18730,
+      "percent_has_doi": 88.0139
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 14425,
+        "percent_has_doi": 93.7539
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1317,
+        "percent_has_doi": 4.9355
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 714,
+        "percent_has_doi": 99.4398
+      }
+    ]
+  },
+  {
+    "label": "two stemmed searches",
+    "entityType": "works",
+    "filters": {
+      "title.search": "machine learning",
+      "abstract.search": "cancer",
+      "publication_year": "2021"
+    },
+    "groupBy": "type",
+    "filter": "title.search:machine learning,abstract.search:cancer,publication_year:2021",
+    "count": 1523,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "abstract.search",
+          "value": "cancer",
+          "operator": "has"
+        },
+        {
+          "column_id": "display_name.search",
+          "value": "machine learning",
+          "operator": "has"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2021
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 828
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 232
+      },
+      {
+        "key": "https://openalex.org/types/conference-abstract",
+        "key_display_name": "conference-abstract",
+        "count": 148
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 1523,
+      "percent_has_doi": 93.237
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 828,
+        "percent_has_doi": 90.5797
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 232,
+        "percent_has_doi": 99.1379
+      },
+      {
+        "key": "https://openalex.org/types/conference-abstract",
+        "key_display_name": "conference-abstract",
+        "count": 148,
+        "percent_has_doi": 99.3243
+      }
+    ]
+  },
+  {
+    "label": "an exact search with wildcards",
+    "entityType": "works",
+    "filters": {
+      "title_and_abstract.search.exact": "\"neural net*\" OR \"deep learn*\"",
+      "publication_year": "2024",
+      "type": "article"
+    },
+    "groupBy": "type",
+    "filter": "title_and_abstract.search.exact:\"neural net*\" OR \"deep learn*\",publication_year:2024,type:article",
+    "count": 134320,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        },
+        {
+          "column_id": "type",
+          "value": "article"
+        },
+        {
+          "join": "or",
+          "filters": [
+            {
+              "column_id": "title_and_abstract.search.exact",
+              "value": "\"deep learn*\"",
+              "operator": "has"
+            },
+            {
+              "column_id": "title_and_abstract.search.exact",
+              "value": "\"neural net*\"",
+              "operator": "has"
+            }
+          ]
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 134320
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 134320,
+      "percent_has_doi": 96.4361
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 134320,
+        "percent_has_doi": 96.4361
+      }
+    ]
+  },
+  {
+    "label": "a Boolean and proximity search",
+    "entityType": "works",
+    "filters": {
+      "default.search": "(kelp AND \"sea urchin\"~5) NOT otter"
+    },
+    "groupBy": "type",
+    "filter": "default.search:(kelp AND \"sea urchin\"~5) NOT otter",
+    "count": 7277,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "fulltext.search",
+          "value": "otter",
+          "operator": "has",
+          "is_negated": true
+        },
+        {
+          "column_id": "fulltext.search",
+          "value": "\"sea urchin\"~5",
+          "operator": "has"
+        },
+        {
+          "column_id": "fulltext.search",
+          "value": "kelp",
+          "operator": "has"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 4816
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1094
+      },
+      {
+        "key": "https://openalex.org/types/report",
+        "key_display_name": "report",
+        "count": 340
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 7277,
+      "percent_has_doi": 79.3459
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 4816,
+        "percent_has_doi": 91.3829
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1094,
+        "percent_has_doi": 33.638
+      },
+      {
+        "key": "https://openalex.org/types/report",
+        "key_display_name": "report",
+        "count": 340,
+        "percent_has_doi": 47.0588
+      }
+    ]
+  },
+  {
+    "label": "an affiliation search",
+    "entityType": "works",
+    "filters": {
+      "raw_affiliation_strings.search": "marine laboratories biology",
+      "publication_year": "2022"
+    },
+    "groupBy": "type",
+    "filter": "raw_affiliation_strings.search:marine laboratories biology,publication_year:2022",
+    "count": 108,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        },
+        {
+          "column_id": "raw_affiliation_strings.search.exact",
+          "value": "marine laboratories biology",
+          "operator": "has"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 85
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 10
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 4
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 108,
+      "percent_has_doi": 99.0741
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 85,
+        "percent_has_doi": 98.8235
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 10,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 4,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "deprecated keys",
+    "entityType": "works",
+    "filters": {
+      "concepts.id": "C41008148",
+      "best_open_version": "published",
+      "biblio.volume": "12",
+      "publication_year": "2022"
+    },
+    "groupBy": "type",
+    "filter": "concepts.id:C41008148,best_open_version:published,biblio.volume:12,publication_year:2022",
+    "count": 44210,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "best_open_version",
+          "value": "published"
+        },
+        {
+          "column_id": "biblio.volume",
+          "value": "12"
+        },
+        {
+          "column_id": "concepts.id",
+          "value": "C41008148"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 40598
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 1802
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 586
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 44210,
+      "percent_has_doi": 97.3264
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 40598,
+        "percent_has_doi": 97.2757
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 1802,
+        "percent_has_doi": 99.8335
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 586,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "two keys for one field",
+    "entityType": "works",
+    "filters": {
+      "year": "2020..2023",
+      "publication_year": "2022",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "publication_year:2020-2023,publication_year:2022,primary_location.source.id:S202381698",
+    "count": 15925,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2020,
+          "operator": ">="
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2023,
+          "operator": "<="
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 14674
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 840
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 203
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 15925,
+      "percent_has_doi": 99.9937
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 14674,
+        "percent_has_doi": 99.9932
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 840,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/retraction",
+        "key_display_name": "retraction",
+        "count": 203,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "the expansion corpus by its filter",
+    "entityType": "works",
+    "filters": {
+      "is_xpac": "true",
+      "publication_year": "2024"
+    },
+    "groupBy": "type",
+    "filter": "is_xpac:true,publication_year:2024",
+    "count": 6368346,
+    "oqo": {
+      "get_rows": "works",
+      "corpus": "expansion",
+      "filter_rows": [
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 3346370
+      },
+      {
+        "key": "https://openalex.org/types/other",
+        "key_display_name": "other",
+        "count": 1061455
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 868593
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 6368346,
+      "percent_has_doi": 85.5517
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/dataset",
+        "key_display_name": "dataset",
+        "count": 3346370,
+        "percent_has_doi": 99.8033
+      },
+      {
+        "key": "https://openalex.org/types/other",
+        "key_display_name": "other",
+        "count": 1061455,
+        "percent_has_doi": 94.415
+      },
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 868593,
+        "percent_has_doi": 68.1356
+      }
+    ]
+  },
+  {
+    "label": "every corpus, pulled works, and parts",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.lineage": "I63966007",
+      "publication_year": "2022"
+    },
+    "view": {
+      "corpus": "all",
+      "include_pulled": "true",
+      "include_parts": "true"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.lineage:I63966007,publication_year:2022",
+    "count": 15112,
+    "oqo": {
+      "get_rows": "works",
+      "corpus": "all",
+      "filter_rows": [
+        {
+          "column_id": "authorships.institutions.lineage",
+          "value": "I63966007"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 7113
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 2044
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1612
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 15112,
+      "percent_has_doi": 88.3536
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 7113,
+        "percent_has_doi": 99.1143
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 2044,
+        "percent_has_doi": 96.3307
+      },
+      {
+        "key": "https://openalex.org/types/dissertation",
+        "key_display_name": "dissertation",
+        "count": 1612,
+        "percent_has_doi": 1.5509
+      }
+    ]
+  },
+  {
+    "label": "retracted works",
+    "entityType": "works",
+    "filters": {
+      "is_retracted": "true",
+      "publication_year": "2022"
+    },
+    "groupBy": "type",
+    "filter": "is_retracted:true,publication_year:2022",
+    "count": 14860,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "is_retracted",
+          "value": true
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 13313
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 903
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 315
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 14860,
+      "percent_has_doi": 99.9125
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 13313,
+        "percent_has_doi": 99.9174
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 903,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 315,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "components of other works",
+    "entityType": "works",
+    "filters": {
+      "has_parent_work": "true",
+      "publication_year": "2022",
+      "authorships.institutions.lineage": "I63966007"
+    },
+    "groupBy": "type",
+    "filter": "has_parent_work:true,publication_year:2022,authorships.institutions.lineage:I63966007",
+    "count": 2647,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "authorships.institutions.lineage",
+          "value": "I63966007"
+        },
+        {
+          "column_id": "has_parent_work",
+          "value": true
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2022
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 1565
+      },
+      {
+        "key": "https://openalex.org/types/supplementary-materials",
+        "key_display_name": "supplementary-materials",
+        "count": 433
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 336
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 2647,
+      "percent_has_doi": 100
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 1565,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/supplementary-materials",
+        "key_display_name": "supplementary-materials",
+        "count": 433,
+        "percent_has_doi": 100
+      },
+      {
+        "key": "https://openalex.org/types/book-chapter",
+        "key_display_name": "book-chapter",
+        "count": 336,
+        "percent_has_doi": 100
+      }
+    ]
+  },
+  {
+    "label": "citing works in a list of fields",
+    "entityType": "works",
+    "filters": {
+      "cites": "W2626778328",
+      "primary_topic.field.id": "fields/17|22"
+    },
+    "groupBy": "type",
+    "filter": "cites:W2626778328,primary_topic.field.id:fields/17|22",
+    "count": 101745,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "referenced_works",
+          "value": "W2626778328"
+        },
+        {
+          "join": "or",
+          "filters": [
+            {
+              "column_id": "primary_topic.field.id",
+              "value": "17"
+            },
+            {
+              "column_id": "primary_topic.field.id",
+              "value": "22"
+            }
+          ]
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 47739
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 41524
+      },
+      {
+        "key": "https://openalex.org/types/preprint",
+        "key_display_name": "preprint",
+        "count": 6098
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "percent",
+        "column_id": "has_doi"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "percent_has_doi"
+      }
+    ],
+    "summary": {
+      "count": 101745,
+      "percent_has_doi": 96.33
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 47739,
+        "percent_has_doi": 98.9107
+      },
+      {
+        "key": "https://openalex.org/types/conference-paper",
+        "key_display_name": "conference-paper",
+        "count": 41524,
+        "percent_has_doi": 97.4738
+      },
+      {
+        "key": "https://openalex.org/types/preprint",
+        "key_display_name": "preprint",
+        "count": 6098,
+        "percent_has_doi": 98.8193
+      }
+    ]
+  },
+  {
+    "label": "awards by funder, amount, and year",
+    "entityType": "awards",
+    "filters": {
+      "funder.id": "F4320306076",
+      "amount_usd": ">=1000000",
+      "start_year": "2018..2022"
+    },
+    "groupBy": "start_year",
+    "filter": "funder.id:F4320306076,amount_usd:1000000-,start_year:2018-2022",
+    "count": 5711,
+    "oqo": {
+      "get_rows": "awards",
+      "filter_rows": [
+        {
+          "column_id": "amount_usd",
+          "value": "1000000",
+          "operator": ">="
+        },
+        {
+          "column_id": "funder.id",
+          "value": "F4320306076"
+        },
+        {
+          "column_id": "start_year",
+          "value": 2018,
+          "operator": ">="
+        },
+        {
+          "column_id": "start_year",
+          "value": 2022,
+          "operator": "<="
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "2022",
+        "key_display_name": "2022",
+        "count": 1267
+      },
+      {
+        "key": "2021",
+        "key_display_name": "2021",
+        "count": 1250
+      },
+      {
+        "key": "2019",
+        "key_display_name": "2019",
+        "count": 1083
+      }
+    ],
+    "calculate": [],
+    "measures": [
+      {
+        "key": "count"
+      }
+    ],
+    "summary": {
+      "count": 5711
+    },
+    "measured": [
+      {
+        "key": "2022",
+        "key_display_name": "2022",
+        "count": 1267
+      },
+      {
+        "key": "2021",
+        "key_display_name": "2021",
+        "count": 1250
+      },
+      {
+        "key": "2019",
+        "key_display_name": "2019",
+        "count": 1083
+      }
+    ]
+  },
+  {
+    "label": "authors by country, h-index, and ORCID",
+    "entityType": "authors",
+    "filters": {
+      "last_known_institutions.country_code": "Kenya",
+      "summary_stats.h_index": ">10",
+      "has_orcid": "true"
+    },
+    "groupBy": "last_known_institutions.id",
+    "filter": "last_known_institutions.country_code:KE,summary_stats.h_index:>10,has_orcid:true",
+    "count": 3096,
+    "oqo": {
+      "get_rows": "authors",
+      "filter_rows": [
+        {
+          "column_id": "has_orcid",
+          "value": true
+        },
+        {
+          "column_id": "last_known_institutions.country_code",
+          "value": "KE"
+        },
+        {
+          "column_id": "summary_stats.h_index",
+          "value": 10,
+          "operator": ">"
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/I2841861",
+        "key_display_name": "Kenya Medical Research Institute",
+        "count": 343
+      },
+      {
+        "key": "https://openalex.org/I12859529",
+        "key_display_name": "University of Nairobi",
+        "count": 331
+      },
+      {
+        "key": "https://openalex.org/I58422712",
+        "key_display_name": "International Livestock Research Institute",
+        "count": 208
+      }
+    ],
+    "calculate": [],
+    "measures": [
+      {
+        "key": "count"
+      }
+    ],
+    "summary": {
+      "count": 3096
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/I2841861",
+        "key_display_name": "Kenya Medical Research Institute",
+        "count": 343
+      },
+      {
+        "key": "https://openalex.org/I12859529",
+        "key_display_name": "University of Nairobi",
+        "count": 331
+      },
+      {
+        "key": "https://openalex.org/I58422712",
+        "key_display_name": "International Livestock Research Institute",
+        "count": 208
+      }
+    ]
+  },
+  {
+    "label": "a collection of countries",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.country_code": "col_LV29j8URoX",
+      "publication_year": "2024",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.country_code:col_LV29j8URoX,publication_year:2024,primary_location.source.id:S202381698",
+    "count": 3512,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "authorships.institutions.country_code",
+          "value": "col_LV29j8URoX",
+          "operator": "in collection"
+        },
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 3317
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 166
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 29
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "median",
+        "column_id": "fwci"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "median_fwci"
+      }
+    ],
+    "summary": {
+      "count": 3512,
+      "median_fwci": 1.2379
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 3317,
+        "median_fwci": 1.2633
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 166,
+        "median_fwci": 0.8349
+      },
+      {
+        "key": "https://openalex.org/types/erratum",
+        "key_display_name": "erratum",
+        "count": 29,
+        "median_fwci": null
+      }
+    ]
+  },
+  {
+    "label": "a list of bare RORs",
+    "entityType": "works",
+    "filters": {
+      "authorships.institutions.ror": "042nb2s44|05a28rw58",
+      "publication_year": "2024",
+      "primary_location.source.id": "S202381698"
+    },
+    "groupBy": "type",
+    "filter": "authorships.institutions.ror:https://ror.org/042nb2s44|https://ror.org/05a28rw58,publication_year:2024,primary_location.source.id:S202381698",
+    "count": 46,
+    "oqo": {
+      "get_rows": "works",
+      "filter_rows": [
+        {
+          "column_id": "primary_location.source.id",
+          "value": "S202381698"
+        },
+        {
+          "column_id": "publication_year",
+          "value": 2024
+        },
+        {
+          "join": "or",
+          "filters": [
+            {
+              "column_id": "authorships.institutions.ror",
+              "value": "https://ror.org/042nb2s44"
+            },
+            {
+              "column_id": "authorships.institutions.ror",
+              "value": "https://ror.org/05a28rw58"
+            }
+          ]
+        }
+      ]
+    },
+    "plain": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 44
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 2
+      }
+    ],
+    "calculate": [
+      {
+        "measure": "median",
+        "column_id": "fwci"
+      }
+    ],
+    "measures": [
+      {
+        "key": "count"
+      },
+      {
+        "key": "median_fwci"
+      }
+    ],
+    "summary": {
+      "count": 46,
+      "median_fwci": 1.8238
+    },
+    "measured": [
+      {
+        "key": "https://openalex.org/types/article",
+        "key_display_name": "article",
+        "count": 44,
+        "median_fwci": 1.8238
+      },
+      {
+        "key": "https://openalex.org/types/review",
+        "key_display_name": "review",
+        "count": 2,
+        "median_fwci": 4.8074
+      }
+    ]
+  }
+]

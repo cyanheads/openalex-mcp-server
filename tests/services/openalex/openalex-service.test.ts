@@ -195,7 +195,7 @@ describe('OpenAlexService', () => {
     ] as const;
 
     it('returns non-empty filter and select arrays for every entity type', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
 
       for (const entityType of ENTITY_TYPES_UNDER_TEST) {
@@ -207,7 +207,7 @@ describe('OpenAlexService', () => {
     });
 
     it('catalog works.filter contains expected common fields', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const { filter } = getFieldCatalog().works;
       expect(filter).toContain('publication_year');
       expect(filter).toContain('is_oa');
@@ -220,7 +220,7 @@ describe('OpenAlexService', () => {
      * gap in what `openalex_describe_fields` advertises.
      */
     it('carries the text.search filter on every non-works entity type (gh #56)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
       for (const entityType of ENTITY_TYPES_UNDER_TEST.filter((t) => t !== 'works')) {
         expect(catalog[entityType].filter, `${entityType} is missing text.search`).toContain(
@@ -230,7 +230,7 @@ describe('OpenAlexService', () => {
     });
 
     it('carries the recovered authors and sources fields (gh #56)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
       expect(catalog.authors.filter).toContain('last_known_authorships.institutions.lineage');
       expect(catalog.sources.filter).toContain('is_preprint_repository');
@@ -238,7 +238,7 @@ describe('OpenAlexService', () => {
     });
 
     it('carries the fields the 2026-10-18 regeneration recovered (gh #104)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
       expect(catalog.works.filter).toEqual(
         expect.arrayContaining([
@@ -260,7 +260,7 @@ describe('OpenAlexService', () => {
     });
 
     it('carries the awards field lists (gh #125)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const { awards } = getFieldCatalog();
       expect(awards.filter).toEqual(
         expect.arrayContaining([
@@ -281,7 +281,7 @@ describe('OpenAlexService', () => {
      * filter keys it answers "can't be used as a filter". (gh #152)
      */
     it('carries the fields the 2026-12-05 regeneration recovered, and none OpenAlex refuses (gh #152)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
       expect(catalog.works.filter).toEqual(
         expect.arrayContaining([
@@ -325,7 +325,7 @@ describe('OpenAlexService', () => {
     it.each(ENTITY_TYPES_UNDER_TEST)(
       'lists every %s DEFAULT_SELECT field among the catalog select fields (gh #152)',
       async (entityType) => {
-        const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+        const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
         const { select } = getFieldCatalog()[entityType];
         for (const field of DEFAULT_SELECT[entityType]) {
           expect(select, `${entityType} DEFAULT_SELECT names ${field}`).toContain(field);
@@ -334,7 +334,7 @@ describe('OpenAlexService', () => {
     );
 
     it('lists the select fields the pulled-work and institution-status defaults name (gh #152)', async () => {
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
       expect(catalog.works.select).toEqual(
         expect.arrayContaining(['is_pulled', 'pull_notice_works']),
@@ -388,7 +388,7 @@ describe('OpenAlexService', () => {
      */
     it('lists the derived author_list in works select only, beside the generated fields (gh #102)', async () => {
       const { default: generated } = await import('@/services/openalex/field-catalog.json');
-      const { getFieldCatalog } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const catalog = getFieldCatalog();
 
       expect(generated.works.select).not.toContain('author_list');
@@ -475,6 +475,11 @@ describe('OpenAlexService', () => {
     it('routes an all-digit ROR to ror, not the overlapping PMID shape (gh #62)', async () => {
       const url = await searchById('005781934');
       expect(url.pathname).toBe('/works/ror:005781934');
+    });
+
+    it('reads a bare ROR in upper case, which OpenAlex answers as it does lower case (gh #185)', async () => {
+      const url = await searchById('00F54P054');
+      expect(url.pathname).toBe('/works/ror:00F54P054');
     });
 
     it('keeps a PMID on the PMID branch — no leading zero', async () => {
@@ -899,6 +904,7 @@ describe('OpenAlexService', () => {
       ['ROR URL', 'https://ror.org/021nxhr62', 'ror:https://ror.org/021nxhr62'],
       ['bare ROR', '021nxhr62', 'ror:021nxhr62'],
       ['all-digit bare ROR', '005781934', 'ror:005781934'],
+      ['uppercase bare ROR', '00F54P054', 'ror:00F54P054'],
       ['uppercase-scheme ROR', 'ROR:013meh722', 'ror:013meh722'],
     ])('looks a %s up as all three organization types (gh #98)', async (_label, query, id) => {
       const all = ['institutions', 'funders', 'publishers'];
@@ -1123,6 +1129,26 @@ describe('OpenAlexService', () => {
         works_count: null,
         hint: '2013',
       });
+    });
+
+    // Live flags of W3010930696 (retracted), W2165249494 (withdrawn), and W2119057053 (retracted
+    // and still served). (gh #188)
+    it.each([
+      ['retracted and pulled', { is_retracted: true, is_pulled: true }, true],
+      ['withdrawn, not retracted', { is_retracted: false, is_pulled: true }, true],
+      ['retracted and not pulled', { is_retracted: true, is_pulled: false }, undefined],
+      ['without the flag', {}, undefined],
+      ['with a null flag', { is_pulled: null }, undefined],
+    ])('marks a work %s only by is_pulled', async (_label, flags, marked) => {
+      const result = await resolve('works', 'W3010930696', {
+        id: 'https://openalex.org/W3010930696',
+        display_name: 'A paper',
+        cited_by_count: 12,
+        ...flags,
+      });
+
+      expect(result.results[0]?.is_pulled).toBe(marked);
+      expect('is_pulled' in (result.results[0] ?? {})).toBe(marked === true);
     });
 
     it('leaves external_id and hint null when the record carries neither', async () => {
@@ -1480,7 +1506,7 @@ describe('OpenAlexService', () => {
         [
           'a spent daily budget',
           429,
-          { error: 'Rate limit exceeded', message: 'Insufficient budget. Resets at midnight UTC.' },
+          { error: 'Rate limit exceeded', message: 'Insufficient budget. Resets at 21:31 UTC.' },
           JsonRpcErrorCode.RateLimited,
         ],
         // gh #114: a filter the caller's name search carries that OpenAlex serves only on a paid plan.
@@ -3525,6 +3551,19 @@ describe('OpenAlexService', () => {
       ['institutions', 'country_code', 'DE|'],
       ['institutions', 'country_code', 'https://openalex.org/countries/DE'],
       ['sources', 'country_code', 'countries/DEU'],
+      // collections of countries, whose IDs are case-sensitive (gh #189)
+      ['works', 'authorships.institutions.country_code', 'col_LV29j8URoX'],
+      ['works', 'authorships.countries', '!col_LV29j8URoX'],
+      ['works', 'funders.country_code', 'col_LV29j8URoX|col_9efrGJ3bc9'],
+      ['authors', 'last_known_institutions.country_code', 'col_LV29j8URoX|GB'],
+      ['institutions', 'country_code', '!GB|col_WrLDEu2hj4'],
+      ['sources', 'country_code', 'col_lv29j8urox'],
+      ['sources', 'host_organization.country_code', 'col_x'],
+      ['awards', 'funder.country_code', 'https://openalex.org/collections/col_LV29j8URoX'],
+      // the three keys OpenAlex takes no collection on, which its own 400 says
+      ['publishers', 'country_codes', 'col_LV29j8URoX'],
+      ['funders', 'country_code', 'col_LV29j8URoX'],
+      ['awards', 'recipient_countries.country_code', 'col_LV29j8URoX'],
       ['works', 'language', 'ceb'],
       ['works', 'language', 'zh-cn'],
       ['works', 'language', 'EN-US'],
@@ -3556,6 +3595,13 @@ describe('OpenAlexService', () => {
       ['institutions', 'country_code', 'DEU|FRA', 'DE|FR'],
       ['institutions', 'country_code', 'DE| FR', 'DE|FR'],
       ['institutions', 'country_code', ' DE ', 'DE'],
+      // a collection ID keeps its case beside a code that is converted (gh #189)
+      ['institutions', 'country_code', 'col_LV29j8URoX|GBR', 'col_LV29j8URoX|GB'],
+      ['institutions', 'country_code', '! col_LV29j8URoX | UK ', '!col_LV29j8URoX|GB'],
+      ['institutions', 'country_code', 'South Korea|col_iHPNsaFk5D', 'KR|col_iHPNsaFk5D'],
+      ['institutions', 'country-code', 'Colombia|col_WzKmMjhM92', 'CO|col_WzKmMjhM92'],
+      ['institutions', 'country_code', 'COL', 'CO'],
+      ['institutions', 'country_code', 'col', 'CO'],
       ['institutions', 'country_code', '!null|DEU', '!null|DE'],
       ['institutions', 'country-code', 'DEU', 'DE'],
       ['works', 'authorships.institutions.country_code', 'USA', 'US'],
@@ -3670,6 +3716,17 @@ describe('OpenAlexService', () => {
       'DE US|FR',
       'South Koreaa|Japan',
       'Narnia Land|DE',
+      // near a collection ID, and refused by OpenAlex as no country code too (gh #189)
+      'COL_LV29j8URoX',
+      'Col_LV29j8URoX',
+      'col_',
+      'col_LV29-8URoX',
+      'col_LV29j8URoX_1',
+      'col_LV29j8URoé',
+      'xcol_LV29j8URoX',
+      'col_LV29j8URoX US',
+      '"col_LV29j8URoX"',
+      'col_LV29j8URoX|Narnia',
     ])('fails country segment %j as invalid_country_code before any request', async (value) => {
       routeFetch({});
       const service = await getService();
@@ -3684,6 +3741,20 @@ describe('OpenAlexService', () => {
         data: { reason: 'invalid_country_code', filterKey: 'country_code' },
       });
       expect(globalThis.fetch).not.toHaveBeenCalled();
+    });
+
+    it('says a collection ID is taken, and on which keys it is not (gh #189)', async () => {
+      routeFetch({});
+      const service = await getService();
+      await expect(
+        service.search(
+          { entityType: 'institutions', filters: { country_code: 'COL_LV29j8URoX' } },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        message:
+          'Filter "country_code" value "COL_LV29j8URoX" is not a country code. Country filters take ISO 3166-1 alpha-2 codes such as "DE"; an alpha-3 code ("DEU"), a numeric code ("276"), or an English country name ("Germany") is converted to one, and "null" matches records with no country. The ID of an OpenAlex collection of countries, its case kept ("col_LV29j8URoX" is the EU27), matches any country in it, except on publishers `country_codes`, funders `country_code`, and awards `recipient_countries.country_code`.',
+      });
     });
 
     it('names the segment it rejected, not the whole value', async () => {
@@ -3877,7 +3948,7 @@ describe('OpenAlexService', () => {
         'OR with a bare ID',
         'ror',
         '00hx57361|http://ror.org/021nxhr62',
-        '00hx57361|https://ror.org/021nxhr62',
+        'https://ror.org/00hx57361|https://ror.org/021nxhr62',
       ],
       ['NOT', 'ror', '!http://ror.org/021nxhr62', '!https://ror.org/021nxhr62'],
       [
@@ -3909,6 +3980,214 @@ describe('OpenAlexService', () => {
       expect(await searchWith('institutions', { [key]: value })).toBe(`${key}:${sent}`);
     });
 
+    /**
+     * OpenAlex compares `last_known_institutions.ror` and `ids.ror` with the whole stored URL, so a
+     * bare ID there matches nothing: authors last at Stanford are 0 for `00f54p054` and 72,721 for
+     * its URL. `recipients.ror` matches lower case alone (0 for `00F54P054`, 1,498 for `00f54p054`).
+     * Every other ROR key answers a bare ID and its URL alike, in lists and negated. (2026-12-29)
+     */
+    describe('bare ROR IDs (gh #185)', () => {
+      const A = 'https://ror.org/00f54p054';
+      const B = 'https://ror.org/021nxhr62';
+
+      it.each([
+        ['works', 'authorships.institutions.ror'],
+        ['works', 'institutions.ror'],
+        ['authors', 'affiliations.institution.ror'],
+        ['authors', 'last_known_institutions.ror'],
+        ['authors', 'last-known-institutions.ror'],
+        ['authors', 'ids.ror'],
+        ['authors', 'ror'],
+        ['institutions', 'ror'],
+        ['publishers', 'ids.ror'],
+        ['publishers', 'ror'],
+        ['funders', 'ids.ror'],
+        ['funders', 'ror'],
+        ['awards', 'recipients.ror'],
+      ] as const)('sends one on %s %s as its URL, negated too', async (entityType, key) => {
+        expect(await searchWith(entityType, { [key]: '00f54p054' })).toBe(`${key}:${A}`);
+        expect(await searchWith(entityType, { [key]: '!00f54p054' })).toBe(`${key}:!${A}`);
+      });
+
+      it.each([
+        ['an all-digit ID', '005781934', 'https://ror.org/005781934'],
+        ['upper case', '00F54P054', A],
+        ['upper case in a URL', 'HTTPS://ROR.ORG/00F54P054/', A],
+        ['a "|" list', '00f54p054|021nxhr62', `${A}|${B}`],
+        ['a bare ID before a URL', '00f54p054|http://ror.org/021nxhr62', `${A}|${B}`],
+        ['a URL before a bare ID', 'ror.org/00f54p054|021NXHR62', `${A}|${B}`],
+        ['a spaced list', ' 00f54p054 | 021nxhr62 ', ` AND ${A} AND | AND ${B} AND `],
+        ['a "|" list with "!" on the whole', '!00f54p054|021nxhr62', `!${A}|${B}`],
+        ['a "|" list with "!" on each', '!00f54p054|!021nxhr62', `!${A}|!${B}`],
+        ['a "|" list with "!" on a later item', '00f54p054|!021nxhr62', `${A}|!${B}`],
+        ['a "!" with a space after it', '! 00f54p054|021nxhr62', `!${A}|${B}`],
+        ['a "+" list', '00f54p054+021nxhr62', `${A} AND ${B}`],
+        ['a "+" list with "!" on a later item', '00f54p054+!021nxhr62', `${A} AND !${B}`],
+        ['a "+" list mixing forms', `!00f54p054+!${B}`, `!${A} AND !${B}`],
+        ['a space for AND', '00f54p054 021nxhr62', `${A} AND ${B}`],
+        ['quotes around one ID', '"00f54p054"', `"${A}"`],
+        ['quotes around a list', '"00f54p054|021NXHR62"', `"${A}|${B}"`],
+        ['quotes around a list mixing forms', `"${A}|021nxhr62"`, `"${A}|${B}"`],
+        ['quotes around the first item', '"00f54p054"|021nxhr62', `"${A}"|${B}`],
+        ['quotes around the last item', '00f54p054|"021nxhr62"', `${A}|"${B}"`],
+        ['"!" before the quotes', '!"00f54p054|021nxhr62"', `!"${A}|${B}"`],
+        ['"!" inside the quotes', '"!00f54p054|021nxhr62"', `"!${A}|${B}"`],
+        ['null beside an ID', '00f54p054|null', `${A}|null`],
+        ['an empty alternative', '00f54p054|', `${A}|`],
+        ['a line break', '00f54p054\n021nxhr62', `${A}\n${B}`],
+      ])('converts each ID on its own in %s', async (_label, value, sent) => {
+        expect(await searchWith('authors', { 'last_known_institutions.ror': value })).toBe(
+          `last_known_institutions.ror:${sent}`,
+        );
+      });
+
+      it.each([
+        // nine characters, or nearly, that are no ROR
+        ['authors', 'last_known_institutions.ror', '123456789'],
+        ['authors', 'last_known_institutions.ror', '00f54p05x'],
+        ['authors', 'last_known_institutions.ror', '00i54p054'],
+        ['authors', 'last_known_institutions.ror', '00f54p0540'],
+        ['authors', 'last_known_institutions.ror', '0f54p054'],
+        ['authors', 'last_known_institutions.ror', '00f54p05４'],
+        ['authors', 'last_known_institutions.ror', 'x00f54p054'],
+        ['authors', 'last_known_institutions.ror', 'null'],
+        ['authors', 'last_known_institutions.ror', '!null'],
+        ['authors', 'last_known_institutions.ror', 'https://ror.org/search?query=00F54P054'],
+        // a ROR's shape on a key that holds none, and the two keys that read every spelling
+        ['works', 'biblio.issue', '005781934'],
+        ['works', 'ids.pmid', '005781934'],
+        ['works', 'pmid', '005781934|7717779'],
+        ['works', 'awards.funder_award_id', '005781934'],
+        ['works', 'title.search', '00f54p054'],
+        ['awards', 'funder.ror', '021NXHR62'],
+        ['awards', 'institution_awarded.ror', '00f54p054'],
+      ] as const)('sends %s %s %j as given', async (entityType, key, value) => {
+        expect(await searchWith(entityType, { [key]: value })).toBe(`${key}:${value}`);
+      });
+
+      /**
+       * OpenAlex refuses a request line over 8,190 bytes, and a URL takes 24 more of them than the
+       * bare ID it stands for. A list that fits bare is still sent, and only the keys whose bare IDs
+       * then match nothing are reported.
+       */
+      describe('in a request with no room for every URL', () => {
+        const KEY = 'last_known_institutions.ror';
+        const bare = Array.from({ length: 100 }, (_, i) => `0abcde${100 + i}`);
+        const list = bare.join('|');
+        const urls = bare.map((id) => `https://ror.org/${id}`).join('|');
+        const body = { meta: { count: 0, per_page: 25 }, results: [], group_by: [] };
+
+        type Send = (filters: Record<string, string>, text: string) => Promise<object>;
+        const senders: [name: string, send: (service: Service) => Send][] = [
+          [
+            'search',
+            (service) => (filters, query) =>
+              service.search({ entityType: 'authors', query, filters }, createMockContext()),
+          ],
+          [
+            'analyze',
+            (service) => (filters, text) =>
+              service.analyze(
+                {
+                  entityType: 'authors',
+                  groupBy: 'has_orcid',
+                  filters: { ...filters, 'display_name.search': text },
+                },
+                createMockContext(),
+              ),
+          ],
+          [
+            'autocomplete',
+            (service) => (filters, query) =>
+              service.autocomplete({ entityType: 'authors', query, filters }, createMockContext()),
+          ],
+        ];
+
+        async function sender(send: (service: Service) => Send) {
+          routeFetch({
+            '/authors': () => jsonResponse(body),
+            '/autocomplete/authors': () => jsonResponse(body),
+          });
+          const run = send(await getService());
+          return async (filters: Record<string, string>, text: string) => {
+            const result = await run(filters, text);
+            const url = lastFetchUrl();
+            return {
+              filter: url.searchParams.get('filter') ?? '',
+              length: url.href.length,
+              unmatched: (result as { unmatchedRorKeys?: string[] }).unmatchedRorKeys,
+            };
+          };
+        }
+
+        it.each(senders)('%s keeps the URLs up to the last byte that fits', async (_name, send) => {
+          const run = await sender(send);
+          const { length } = await run({ [KEY]: list }, 'a');
+          const room = 8_190 - length;
+
+          const full = await run({ [KEY]: list }, 'a'.repeat(1 + room));
+          expect(full.length).toBe(8_190);
+          expect(full.filter).toContain(`${KEY}:${urls}`);
+          expect(full.unmatched).toBeUndefined();
+
+          const over = await run({ [KEY]: list }, 'a'.repeat(2 + room));
+          expect(over.length).toBe(8_191 - 24 * 100);
+          expect(over.filter).toContain(`${KEY}:${list}`);
+          expect(over.unmatched).toEqual([KEY]);
+        });
+
+        it.each(senders)('%s keeps IDs bare first where they match', async (_name, send) => {
+          const run = await sender(send);
+          const { filter, length, unmatched } = await run(
+            { [KEY]: list, 'affiliations.institution.ror': `!${list.toUpperCase()}` },
+            'a'.repeat(1_000),
+          );
+          expect(length).toBeLessThanOrEqual(8_190);
+          expect(filter).toContain(`${KEY}:${urls}`);
+          expect(filter).toContain(`affiliations.institution.ror:!${list}`);
+          expect(unmatched).toBeUndefined();
+        });
+
+        it('trims padded text before it leaves an ID to match nothing', async () => {
+          const [, send] = senders[0] as (typeof senders)[number];
+          const run = await sender(send);
+          const { filter, unmatched } = await run(
+            { [KEY]: list, display_name: `${'b'.repeat(500)} ` },
+            'a'.repeat(3_500),
+          );
+          expect(filter).toBe(`${KEY}:${urls},display_name:${'b'.repeat(500)}`);
+          expect(unmatched).toBeUndefined();
+        });
+
+        it('reports each key by the caller’s name for it, and only those that hold a bare ID', async () => {
+          const [, send] = senders[0] as (typeof senders)[number];
+          const run = await sender(send);
+          const { filter, unmatched } = await run(
+            { 'last-known-institutions.ror': `!"${list}"`, 'ids.ror': urls, ror: '00F54P054' },
+            'a'.repeat(4_000),
+          );
+          expect(filter).toBe(
+            `last-known-institutions.ror:!"${list}",ids.ror:${urls},ror:00f54p054`,
+          );
+          expect(unmatched).toEqual(['last-known-institutions.ror']);
+        });
+      });
+
+      it.each([
+        ['00f54p054 021nxhr62|005781934', 'mixed_and_or_in_filter_value'],
+        ['00f54p054|021nxhr62+005781934', 'mixed_and_or_in_filter_value'],
+        ['"00f54p054"|"021nxhr62"', 'quote_in_filter_value'],
+        ['"00f54p054', 'unmatched_quote_in_filter_value'],
+      ])('refuses %j as it does the same list of URLs', async (value, reason) => {
+        const urls = value.replace(/0\w{8}/g, 'https://ror.org/$&');
+        for (const given of [value, urls]) {
+          await expect(
+            searchWith('authors', { 'last_known_institutions.ror': given }),
+          ).rejects.toMatchObject({ data: { reason } });
+        }
+      });
+    });
+
     /** Every one of these is a DOI's own character, so none splits a segment or is cut. */
     it('converts a DOI OR list, SICI DOIs with a "+" whole', async () => {
       const sici = '10.1002/1097-0142(19940801)74:3+<1030::aid-cncr2820741510>3.0.co;2-q';
@@ -3923,7 +4202,7 @@ describe('OpenAlexService', () => {
       // already in a spelling OpenAlex matches
       ['works', 'authorships.author.orcid', ORCID],
       ['works', 'authorships.author.orcid', '0000-0002-1825-0097'],
-      ['works', 'authorships.institutions.ror', 'https://ror.org/021NXHR62'],
+      ['works', 'authorships.institutions.ror', 'https://ror.org/021nxhr62'],
       ['works', 'pmid', '21491125|https://pubmed.ncbi.nlm.nih.gov/7717779'],
       ['works', 'doi', 'https://doi.org/10.1038/NATURE12373|10.1136/bmj.f5137'],
       ['works', 'doi', 'http://doi.org/10.1038/nature12373'],
@@ -3954,9 +4233,8 @@ describe('OpenAlexService', () => {
      * fails here until it is probed.
      */
     it('rewrites every identifier key in the catalog but the ones that read any spelling', async () => {
-      const { buildFilterString, getFieldCatalog } = await import(
-        '@/services/openalex/openalex-service.js'
-      );
+      const { buildFilterString } = await import('@/services/openalex/openalex-service.js');
+      const { getFieldCatalog } = await import('@/services/openalex/field-catalog.js');
       const urls: Record<string, string> = {
         doi: 'http://doi.org/10.1038/a|http://doi.org/10.1038/b',
         doi_starts_with: 'http://doi.org/10.1038/a',
@@ -6865,6 +7143,67 @@ describe('OpenAlexService', () => {
   });
 
   /**
+   * A reranked page costs twice what the search does, so the parameter goes out only when a caller
+   * set it, and never on a lookup. What each `select` sends beside it is tabled in the search
+   * tool's suite. (gh #194)
+   */
+  describe('rerank (gh #194)', () => {
+    const answer = (meta: Record<string, unknown>) =>
+      routeFetch({
+        '/works': () =>
+          jsonResponse({
+            meta: { count: 2, per_page: 25, next_cursor: null, ...meta },
+            results: [{ id: 'https://openalex.org/W1', display_name: 'One', rerank_score: 0.96 }],
+          }),
+      });
+
+    it.each([
+      ['a reranked page', { reranked: true }, { reranked: true }],
+      [
+        'a page it did not rerank',
+        { reranked: false, rerank_reason: 'past_window' },
+        { reranked: false, rerank_reason: 'past_window' },
+      ],
+      ['a page it says nothing of', {}, {}],
+      ['a value of another type', { reranked: 'yes', rerank_reason: 3 }, {}],
+      ['a reason of another type', { reranked: false, rerank_reason: null }, { reranked: false }],
+      ['a reason with no answer', { rerank_reason: 'past_window' }, {}],
+    ])('returns what OpenAlex said of %s', async (_label, sent, returned) => {
+      answer(sent);
+      const service = await getService();
+      const result = await service.search(
+        { entityType: 'works', query: 'kelp', rerank: true },
+        createMockContext(),
+      );
+
+      expect(lastFetchUrl().searchParams.get('rerank')).toBe('true');
+      expect(result.meta).toStrictEqual({ count: 2, per_page: 25, next_cursor: null, ...returned });
+      expect(result.results[0]?.rerank_score).toBe(0.96);
+    });
+
+    it.each([
+      ['left out', {}],
+      ['false', { rerank: false }],
+      ['true on an id lookup', { rerank: true, id: 'W1' }],
+    ])('is not sent when %s, and adds nothing to select', async (_label, params) => {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({ meta: { count: 0, per_page: 25, next_cursor: null }, results: [] }),
+        '/works/W1': () => jsonResponse({ id: 'https://openalex.org/W1', display_name: 'One' }),
+      });
+      const service = await getService();
+      await service.search(
+        { entityType: 'works', query: 'kelp', select: ['doi'], ...params },
+        createMockContext(),
+      );
+
+      expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+      expect(lastFetchUrl().searchParams.has('rerank')).toBe(false);
+      expect(lastFetchUrl().searchParams.get('select')).toBe('id,display_name,doi');
+    });
+  });
+
+  /**
    * OpenAlex's default works view leaves out the expansion corpus, pulled works, and components
    * of other works; `corpus`, `include_pulled`, and `include_parts` widen it. Each is sent only
    * when set, `false` included, so a request setting none is the URL it always was. (gh #149)
@@ -7693,7 +8032,7 @@ describe('OpenAlexService', () => {
     it.each(BOOLEAN_FIELD_CASES)(
       'reads %s group_by %s as boolean, bare and with :include_unknown (gh #123)',
       async (_entityType, field) => {
-        const { isBooleanGroupBy } = await import('@/services/openalex/openalex-service.js');
+        const { isBooleanGroupBy } = await import('@/services/openalex/group-by.js');
         expect(isBooleanGroupBy(field)).toBe(true);
         expect(isBooleanGroupBy(`${field}:include_unknown`)).toBe(true);
         expect(isBooleanGroupBy(`${field}:known`)).toBe(true);
@@ -7717,14 +8056,12 @@ describe('OpenAlexService', () => {
       ['is_oa,type', false],
       ['version,version', false],
     ])('reads whether one page holds every group of %s as %s (gh #164)', async (groupBy, every) => {
-      const { parseGroupBy, returnsEveryGroup } = await import(
-        '@/services/openalex/openalex-service.js'
-      );
+      const { parseGroupBy, returnsEveryGroup } = await import('@/services/openalex/group-by.js');
       expect(returnsEveryGroup(parseGroupBy(groupBy, false))).toBe(every);
     });
 
     it('reads the :include_unknown suffix in any letter case, as OpenAlex does', async () => {
-      const { parseGroupBy } = await import('@/services/openalex/openalex-service.js');
+      const { parseGroupBy } = await import('@/services/openalex/group-by.js');
       expect(parseGroupBy('language:INCLUDE_UNKNOWN,type', false)).toEqual([
         { field: 'language', includeUnknown: true },
         { field: 'type', includeUnknown: false },
@@ -7741,7 +8078,7 @@ describe('OpenAlexService', () => {
       'funder.id',
       'start_year',
     ])('reads %s as non-boolean (gh #123)', async (field) => {
-      const { isBooleanGroupBy } = await import('@/services/openalex/openalex-service.js');
+      const { isBooleanGroupBy } = await import('@/services/openalex/group-by.js');
       expect(isBooleanGroupBy(field)).toBe(false);
       expect(isBooleanGroupBy(`${field}:include_unknown`)).toBe(false);
     });
@@ -8239,7 +8576,7 @@ describe('OpenAlexService', () => {
     /** Every group in the result tree as `depth:key:metric name=value`, depth-first. */
     type MetricTree = {
       key: string;
-      metric?: { name: string; value: number | null };
+      metric?: { name: string; value: number | string | null };
       groups?: MetricTree[];
     };
     function flattenMetrics(groups: MetricTree[], depth = 1): string[] {
@@ -8852,15 +9189,18 @@ describe('OpenAlexService', () => {
       ['/works/W2741809807', 'works', '/works/{id}'],
       ['/works/doi:10.1038/nature12373', 'works', '/works/{id}'],
       ['/works/W2741809807%23x', 'works', '/works/{id}'],
+      ['/works/W2741809807/references', 'works', '/works/{id}/references'],
+      ['/works/doi:10.1000/references', 'works', '/works/{id}'],
       ['/keywords/groundwater', 'keywords', '/keywords/{id}'],
       ['/autocomplete', undefined, '/autocomplete'],
+      ['/references/check', undefined, '/references/check'],
     ] as const)('%s reads entity type %s and route %s', async (path, entityType, route) => {
-      const { parseRequestPath } = await import('@/services/openalex/openalex-service.js');
+      const { parseRequestPath } = await import('@/services/openalex/request-errors.js');
       expect(parseRequestPath(path)).toEqual({ entityType, route });
     });
 
     it('reads /autocomplete/<type> as <type> for every autocomplete entity type', async () => {
-      const { parseRequestPath } = await import('@/services/openalex/openalex-service.js');
+      const { parseRequestPath } = await import('@/services/openalex/request-errors.js');
       const { AUTOCOMPLETE_ENTITY_TYPES } = await import('@/services/openalex/types.js');
       expect(AUTOCOMPLETE_ENTITY_TYPES).toHaveLength(8);
       for (const entityType of AUTOCOMPLETE_ENTITY_TYPES) {
@@ -9244,6 +9584,118 @@ describe('OpenAlexService', () => {
     });
   });
 
+  /**
+   * OpenAlex stops a list or `group_by` query after 5 seconds and answers HTTP 200 with what it had
+   * found by then, marked `meta.timed_out: true`; a complete answer has no such key. A sample is two
+   * requests, the draw and the population count, and either can be the stopped one. (gh #186)
+   */
+  describe('timed-out answers (gh #186)', () => {
+    /** `meta` of a stopped list, as OpenAlex sent it on 2026-12-29. */
+    const listMeta = {
+      count: 167_111,
+      db_response_time_ms: 5119,
+      page: null,
+      per_page: 5,
+      next_cursor: 'IlsyLjMyNjIzNDNd',
+      groups_count: null,
+      timed_out: true,
+      cost_usd: 0.001,
+    };
+    /** `meta` of a stopped, uncursored `group_by`, which carries no `next_cursor` key. */
+    const groupMeta = {
+      count: 160_162,
+      db_response_time_ms: 5166,
+      page: 1,
+      per_page: 3,
+      groups_count: 1,
+      timed_out: true,
+      cost_usd: 0.001,
+    };
+    const records = [{ id: 'https://openalex.org/W1704443501', display_name: 'A work' }];
+    const { timed_out: _list, ...completeListMeta } = listMeta;
+    const { timed_out: _group, ...completeGroupMeta } = groupMeta;
+
+    async function searchWith(meta: Record<string, unknown>) {
+      routeFetch({ '/works': () => jsonResponse({ meta, results: records }) });
+      return (await getService()).search(
+        { entityType: 'works', filters: { 'fulltext.search.exact': '"publ* hous*"' } },
+        createMockContext(),
+      );
+    }
+
+    async function analyzeWith(meta: Record<string, unknown>) {
+      routeFetch({
+        '/works': () =>
+          jsonResponse({ meta, group_by: [{ key: '2025', key_display_name: '2025', count: 9 }] }),
+      });
+      return (await getService()).analyze(
+        { entityType: 'works', groupBy: 'publication_year' },
+        createMockContext(),
+      );
+    }
+
+    it('carries the flag of a stopped list, and next_cursor as OpenAlex sent it', async () => {
+      const { meta, stoppedSampleRequest } = await searchWith(listMeta);
+      expect(meta).toMatchObject({
+        count: 167_111,
+        next_cursor: 'IlsyLjMyNjIzNDNd',
+        timed_out: true,
+      });
+      expect(stoppedSampleRequest).toBeUndefined();
+    });
+
+    it('carries the flag of a stopped group_by', async () => {
+      expect((await analyzeWith(groupMeta)).meta).toEqual({
+        count: 160_162,
+        groups_count: 1,
+        next_cursor: null,
+        timed_out: true,
+      });
+    });
+
+    it('adds no key to a complete answer, nor for any value but true', async () => {
+      expect((await searchWith(completeListMeta)).meta).not.toHaveProperty('timed_out');
+      expect((await analyzeWith(completeGroupMeta)).meta).not.toHaveProperty('timed_out');
+      for (const timed_out of [false, null, 'true', 1]) {
+        expect((await searchWith({ ...listMeta, timed_out })).meta).not.toHaveProperty('timed_out');
+        expect((await analyzeWith({ ...groupMeta, timed_out })).meta).not.toHaveProperty(
+          'timed_out',
+        );
+      }
+    });
+
+    it.each([
+      ['both requests', true, true, true, undefined],
+      ['the draw alone', true, false, true, 'draw'],
+      ['the population count alone', false, true, true, 'count'],
+      ['neither request', false, false, undefined, undefined],
+    ] as const)(
+      'reads a sample with %s stopped',
+      async (_label, drawStopped, countStopped, timedOut, stopped) => {
+        routeFetch({
+          '/works': (url) =>
+            url.searchParams.has('sample')
+              ? jsonResponse({
+                  meta: { count: 50, per_page: 25, ...(drawStopped && { timed_out: true }) },
+                  results: records,
+                })
+              : jsonResponse({
+                  meta: { count: 176_194, per_page: 1, ...(countStopped && { timed_out: true }) },
+                  results: records,
+                }),
+        });
+        const result = await (await getService()).search(
+          { entityType: 'works', filters: { type: 'article' }, sample: 50, perPage: 25 },
+          createMockContext(),
+        );
+        expect(result.meta.count).toBe(176_194);
+        expect(result.meta.timed_out).toBe(timedOut);
+        expect('timed_out' in result.meta).toBe(timedOut === true);
+        expect(result.stoppedSampleRequest).toBe(stopped);
+      },
+    );
+  });
+
   // --- Autocomplete ---
 
   describe('autocomplete', () => {
@@ -9264,6 +9716,683 @@ describe('OpenAlexService', () => {
       const service = await getService();
       await service.autocomplete({ query: 'harvard' }, createMockContext());
       expect(lastFetchUrl().pathname).toBe('/autocomplete');
+    });
+
+    /**
+     * Cross-entity autocomplete also matches five kinds of record that are values of a works
+     * filter rather than entities, each row naming its filter in `filter_key`. Rows are as OpenAlex
+     * answered `germany`, `climate action`, `cc by`, `English`, and `retracted`. (gh #192)
+     */
+    describe('filter-value rows (gh #192)', () => {
+      const country = {
+        id: 'https://openalex.org/countries/DE',
+        short_id: 'countries/DE',
+        display_name: 'Germany',
+        hint: 'country in Central Europe',
+        cited_by_count: 229795825,
+        works_count: 9291111,
+        entity_type: 'country',
+        external_id: 'DE',
+        filter_key: 'authorships.countries',
+      };
+      const license = {
+        id: 'https://openalex.org/licenses/cc-by',
+        short_id: 'licenses/cc-by',
+        display_name: 'CC BY',
+        hint: 'Enables reusers to distribute, remix, adapt, and build upon the material in any medium or format, so long as attribution is given to the creator.',
+        cited_by_count: 383559245,
+        works_count: 34496780,
+        entity_type: 'license',
+        external_id: null,
+        filter_key: 'locations.license',
+      };
+      const sdg = {
+        id: 'https://openalex.org/sdgs/13',
+        short_id: 'sdgs/13',
+        display_name: 'Climate action',
+        hint: 'Take urgent action to combat climate change and its impacts.',
+        cited_by_count: 93749211,
+        works_count: 4907332,
+        entity_type: 'sdg',
+        external_id: 'https://metadata.un.org/sdg/13',
+        filter_key: 'sustainable_development_goals.id',
+      };
+      const workType = {
+        id: 'https://openalex.org/types/retraction',
+        short_id: 'types/retraction',
+        display_name: 'retraction',
+        hint: 'A notice that formally withdraws an earlier work and explains why, with a reference to the work being retracted.',
+        cited_by_count: 45276,
+        works_count: 63205,
+        entity_type: 'type',
+        external_id: null,
+        filter_key: 'type',
+      };
+      const language = {
+        id: 'https://openalex.org/languages/en',
+        short_id: 'Nones/en',
+        display_name: 'English',
+        hint: null,
+        cited_by_count: 3270010567,
+        works_count: 245924328,
+        entity_type: null,
+        external_id: null,
+        filter_key: 'language',
+      };
+      const filterSuggestion = {
+        id: true,
+        display_name: true,
+        cited_by_count: 0,
+        entity_type: 'filter',
+        external_id: null,
+        filter_key: 'is_retracted',
+      };
+      const funder = {
+        id: 'https://openalex.org/F4320320879',
+        short_id: 'funders/F4320320879',
+        display_name: 'Deutsche Forschungsgemeinschaft',
+        hint: 'German research funding organisation',
+        cited_by_count: 47029463,
+        works_count: 1380102,
+        entity_type: 'funder',
+        external_id: 'https://ror.org/018mejw64',
+        filter_key: 'awards.funder_id',
+      };
+
+      async function crossEntityRows(rows: unknown[]) {
+        vi.mocked(globalThis.fetch).mockImplementation(() =>
+          Promise.resolve(jsonResponse({ meta: { count: rows.length }, results: rows })),
+        );
+        const service = await getService();
+        const { results } = await service.autocomplete({ query: 'germany' }, createMockContext());
+        return results;
+      }
+
+      it.each([
+        ['country', country, 'authorships.countries'],
+        ['license', license, 'locations.license'],
+        ['sdg', sdg, 'sustainable_development_goals.id'],
+        ['type', workType, 'type'],
+        ['language', language, 'language'],
+      ])('keeps a %s row with its filter key', async (entityType, row, filterKey) => {
+        const [match, ...rest] = await crossEntityRows([row]);
+        expect(rest).toEqual([]);
+        expect(match).toMatchObject({
+          id: row.id,
+          display_name: row.display_name,
+          entity_type: entityType,
+          external_id: row.external_id,
+          filter_key: filterKey,
+          hint: row.hint,
+          works_count: row.works_count,
+        });
+      });
+
+      it('keeps the rows in OpenAlex order and gives a filter key to none of the searchable types', async () => {
+        const results = await crossEntityRows([country, funder, sdg]);
+        expect(results.map((r) => r.id)).toEqual([country.id, funder.id, sdg.id]);
+        expect(results[1]).not.toHaveProperty('filter_key');
+      });
+
+      it.each([
+        ['a filter suggestion', filterSuggestion],
+        ['a null type that is not a language', { ...language, filter_key: 'is_oa' }],
+        [
+          'a type OpenAlex adds later',
+          { ...sdg, entity_type: 'concept', filter_key: 'concepts.id' },
+        ],
+        ['an award', { ...funder, entity_type: 'award', filter_key: 'awards.id' }],
+      ])('drops %s', async (_label, row) => {
+        const results = await crossEntityRows([row, funder]);
+        expect(results.map((r) => r.id)).toEqual([funder.id]);
+      });
+
+      it('gives no filter key to a row of a typed search', async () => {
+        vi.mocked(globalThis.fetch).mockResolvedValue(jsonResponse({ results: [funder] }));
+        const service = await getService();
+        const { results } = await service.autocomplete(
+          { entityType: 'funders', query: 'Deutsche' },
+          createMockContext(),
+        );
+        expect(results).toHaveLength(1);
+        expect(results[0]).not.toHaveProperty('filter_key');
+      });
+    });
+
+    /**
+     * OpenAlex leaves pulled works (retracted, withdrawn, or removed) out of a name search unless
+     * asked, and marks none of them on a row. A search that can list works asks for them, then
+     * looks its works up again under `is_pulled:true`. The rows and the second answer are
+     * OpenAlex's own for "Pluripotency of mesenchymal stem cells derived from adult marrow".
+     * (gh #188)
+     */
+    describe('pulled works (gh #188)', () => {
+      const pulledWork = {
+        id: 'https://openalex.org/W2158048826',
+        display_name:
+          'RETRACTED ARTICLE: Pluripotency of mesenchymal stem cells derived from adult marrow',
+        hint: 'Yuehua Jiang, Balkrishna Jahagirdar, Richard Lee Reinhardt, et al.',
+        cited_by_count: 6295,
+        works_count: null,
+        entity_type: 'work',
+        external_id: 'https://doi.org/10.1038/nature00870',
+        filter_key: 'id',
+      };
+      const erratum = {
+        ...pulledWork,
+        id: 'https://openalex.org/W2600267247',
+        display_name: 'Erratum: Pluripotency of mesenchymal stem cells derived from adult marrow',
+        cited_by_count: 44,
+        external_id: 'https://doi.org/10.1038/nature05812',
+      };
+      const author = {
+        id: 'https://openalex.org/A5022021627',
+        display_name: 'B. F. Schutz',
+        hint: null,
+        cited_by_count: 114591,
+        works_count: 680,
+        entity_type: 'author',
+        external_id: null,
+        filter_key: 'authorships.author.id',
+      };
+      const TITLE = 'Pluripotency of mesenchymal stem cells';
+      const isCheck = (url: URL) => !url.searchParams.has('q');
+      const CHECK = 'is_pulled:true,openalex:W2158048826|W2600267247';
+
+      /** Answer the name search with `rows`, and the check that follows it with `check`. */
+      function routeSearch(rows: unknown[], check: () => Response): void {
+        const answer = (url: URL) => (isCheck(url) ? check() : jsonResponse({ results: rows }));
+        routeFetch({ '/autocomplete': answer, '/autocomplete/works': answer });
+      }
+      const sentUrls = () =>
+        vi.mocked(globalThis.fetch).mock.calls.map(([input]) => new URL(String(input)));
+
+      it.each([
+        ['under entity_type works', { entityType: 'works', query: TITLE }, '/autocomplete/works'],
+        ['with no entity_type', { query: TITLE }, '/autocomplete'],
+      ] as const)('lists and marks a pulled work %s', async (_label, params, path) => {
+        routeSearch([pulledWork, erratum], () => jsonResponse({ results: [pulledWork] }));
+        const service = await getService();
+
+        const result = await service.autocomplete(params, createMockContext());
+
+        expect(result.results.map((r) => [r.id, r.is_pulled])).toEqual([
+          [pulledWork.id, true],
+          [erratum.id, undefined],
+        ]);
+        expect(result.results[1]).not.toHaveProperty('is_pulled');
+        expect(Object.keys(result)).toEqual(['results']);
+        const [search, check, ...more] = sentUrls();
+        expect(more).toEqual([]);
+        expect(search?.pathname).toBe(path);
+        expect(search?.searchParams.get('include_pulled')).toBe('true');
+        // No `q`: OpenAlex ignores `filter` beside a `q` it reads an identifier in.
+        expect(check?.pathname).toBe('/autocomplete/works');
+        expect(check?.searchParams.has('q')).toBe(false);
+        expect(check?.searchParams.get('filter')).toBe(CHECK);
+      });
+
+      it('keeps the caller filters on the search and out of the check', async () => {
+        routeSearch([pulledWork, erratum], () => jsonResponse({ results: [pulledWork] }));
+        const service = await getService();
+
+        await service.autocomplete(
+          { entityType: 'works', query: TITLE, filters: { year: '2002' } },
+          createMockContext(),
+        );
+
+        const [search, check] = sentUrls();
+        expect(search?.searchParams.get('filter')).toBe('publication_year:2002');
+        expect(search?.searchParams.get('include_pulled')).toBe('true');
+        expect(check?.searchParams.get('filter')).toBe(CHECK);
+      });
+
+      it('checks the works alone among mixed rows', async () => {
+        routeSearch([author, pulledWork], () => jsonResponse({ results: [pulledWork] }));
+        const service = await getService();
+
+        const { results } = await service.autocomplete({ query: TITLE }, createMockContext());
+
+        expect(results.map((r) => r.is_pulled)).toEqual([undefined, true]);
+        expect(sentUrls()[1]?.searchParams.get('filter')).toBe(
+          'is_pulled:true,openalex:W2158048826',
+        );
+      });
+
+      it.each([
+        ['no work among cross-type rows', { query: 'machine learning' }, [author]],
+        ['no rows', { entityType: 'works', query: TITLE }, []],
+        ['another entity_type', { entityType: 'authors', query: 'Schutz' }, [author]],
+      ] as const)('sends one request on %s', async (_label, params, rows) => {
+        const answer = () => jsonResponse({ results: rows });
+        routeFetch({
+          '/autocomplete': answer,
+          '/autocomplete/works': answer,
+          '/autocomplete/authors': answer,
+        });
+        const service = await getService();
+
+        const result = await service.autocomplete(params, createMockContext());
+
+        expect(Object.keys(result)).toEqual(['results']);
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+        expect(lastFetchUrl().searchParams.has('include_pulled')).toBe(
+          params !== undefined && !('entityType' in params && params.entityType === 'authors'),
+        );
+      });
+
+      it.each([
+        ['an outage', () => jsonResponse({ error: 'down' }, 503), 'upstream_unavailable', 3],
+        [
+          'a request OpenAlex starts refusing',
+          () =>
+            jsonResponse({ error: 'Invalid query parameters error.', message: 'q needed' }, 400),
+          'upstream_invalid_params_other',
+          1,
+        ],
+        [
+          'a spent budget',
+          () =>
+            jsonResponse({ error: 'Rate limit exceeded', message: 'Insufficient budget.' }, 429),
+          'upstream_budget_exhausted',
+          1,
+        ],
+        ['a forbidden request', () => jsonResponse({ error: 'no' }, 403), 'upstream_forbidden', 1],
+        ['a page of HTML', () => new Response('<html></html>'), 'upstream_unavailable', 3],
+        ['an answer with no results list', () => jsonResponse({}), 'upstream_unavailable', 1],
+      ])(
+        'keeps the rows and the reason when the check meets %s',
+        async (_l, check, reason, tries) => {
+          vi.useFakeTimers();
+          routeSearch([pulledWork, erratum], check);
+          const service = await getService();
+
+          const pending = service.autocomplete({ query: TITLE }, createMockContext());
+          await vi.runAllTimersAsync();
+          const result = await pending;
+
+          expect(result.results.map((r) => r.id)).toEqual([pulledWork.id, erratum.id]);
+          expect(result.results.some((r) => 'is_pulled' in r)).toBe(false);
+          expect(result.pulledCheckFailedReason).toBe(reason);
+          expect(sentUrls().filter(isCheck)).toHaveLength(tries);
+        },
+      );
+
+      /** Route the search to answer after `searchMs`, and the check to never answer. */
+      function hangCheck(searchMs: number, onCheck: () => void = () => {}): void {
+        vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+          if (isCheck(new URL(String(input)))) {
+            onCheck();
+            return new Promise((_resolve, reject) => {
+              const signal = init?.signal;
+              signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+            });
+          }
+          return new Promise((resolve) => {
+            setTimeout(() => resolve(jsonResponse({ results: [pulledWork] })), searchMs);
+          });
+        });
+      }
+
+      it.each([
+        ['the 45 s deadline', undefined, 45_000],
+        ['a shorter deadline the call already has', 12_000, 12_000],
+      ])('settles the search and a hung check within %s', async (_label, deadlineMs, limitMs) => {
+        vi.useFakeTimers();
+        hangCheck(9_000);
+        const service = await getService();
+        const startedAt = Date.now();
+        let settledAt = 0;
+
+        const pending = service
+          .autocomplete({ query: TITLE }, createMockContext(), deadlineMs)
+          .finally(() => {
+            settledAt = Date.now();
+          });
+        await vi.runAllTimersAsync();
+
+        await expect(pending).resolves.toMatchObject({
+          results: [{ id: pulledWork.id }],
+          pulledCheckFailedReason: 'upstream_timeout',
+        });
+        // The check alone would run past 9 s + 33 s of its own attempts and backoff.
+        expect(settledAt - startedAt).toBeLessThanOrEqual(limitMs);
+        expect(settledAt - startedAt).toBeGreaterThan(9_000);
+      });
+
+      it('returns the rows 5 s after the search when the check hangs', async () => {
+        vi.useFakeTimers();
+        hangCheck(200);
+        const service = await getService();
+        const startedAt = Date.now();
+        let settledAt = 0;
+
+        const pending = service.autocomplete({ query: TITLE }, createMockContext()).finally(() => {
+          settledAt = Date.now();
+        });
+        await vi.runAllTimersAsync();
+
+        await expect(pending).resolves.toMatchObject({
+          results: [{ id: pulledWork.id }],
+          pulledCheckFailedReason: 'upstream_timeout',
+        });
+        expect(settledAt - startedAt).toBeLessThanOrEqual(5_200);
+      });
+
+      it('ends the call when the caller cancels during the check', async () => {
+        const controller = new AbortController();
+        hangCheck(0, () => setTimeout(() => controller.abort(), 0));
+        const service = await getService();
+
+        await expect(
+          service.autocomplete({ query: TITLE }, createMockContext({ signal: controller.signal })),
+        ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      });
+
+      it('fails the call, with no check sent, when the search itself fails', async () => {
+        routeFetch({ '/autocomplete': () => jsonResponse({ error: 'no' }, 403) });
+        const service = await getService();
+
+        await expect(
+          service.autocomplete({ query: TITLE }, createMockContext()),
+        ).rejects.toMatchObject({ data: { reason: 'upstream_forbidden' } });
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['marks the pulled works', () => jsonResponse({ results: [pulledWork] }), true, undefined],
+        [
+          'keeps a failed check apart from the missed ID',
+          () => jsonResponse({ error: 'no' }, 403),
+          undefined,
+          'upstream_forbidden',
+        ],
+      ])('%s of a name search that follows an ID miss', async (_label, check, mark, reason) => {
+        const answer = (url: URL) =>
+          isCheck(url) ? check() : jsonResponse({ results: [pulledWork] });
+        routeFetch({
+          '/works/W99999999999': html404,
+          '/autocomplete': answer,
+          '/autocomplete/works': answer,
+        });
+        const service = await getService();
+
+        const result = await service.resolveIdentifier(
+          { entityTypes: ['works'], id: 'W99999999999', scheme: 'openalex', mayBeName: true },
+          createMockContext(),
+          { query: 'W99999999999' },
+        );
+
+        expect(result.results.map((r) => r.is_pulled)).toEqual([mark]);
+        expect(result.nameFallback).toEqual({});
+        expect(result.pulledCheckFailedReason).toBe(reason);
+      });
+    });
+
+    /**
+     * With no entity type, OpenAlex searches a name of five characters or fewer only among authors,
+     * institutions, countries, and licenses, so a journal's short name never finds the journal. A
+     * source lookup runs beside such a search. The rows are OpenAlex's own for `BMJ`. (gh #191)
+     */
+    describe('source lookup on a short name (gh #191)', () => {
+      const institution = {
+        id: 'https://openalex.org/I4391767969',
+        display_name: 'BMJ Group (United Kingdom)',
+        hint: 'London, UK',
+        cited_by_count: 1034161,
+        works_count: 15323,
+        entity_type: 'institution',
+        external_id: 'https://ror.org/05m5x8198',
+        filter_key: 'authorships.institutions.lineage',
+      };
+      const journal = {
+        id: 'https://openalex.org/S4393911389',
+        display_name: 'BMJ',
+        hint: 'BMJ',
+        cited_by_count: 4053021,
+        works_count: 389074,
+        entity_type: 'source',
+        external_id: '0007-1447',
+        filter_key: 'primary_location.source.id',
+      };
+      const secondRecord = {
+        ...journal,
+        id: 'https://openalex.org/S4393917726',
+        works_count: 67151,
+        external_id: '1756-1833',
+      };
+      const bmjOpen = {
+        ...journal,
+        id: 'https://openalex.org/S79054089',
+        display_name: 'BMJ Open',
+        external_id: '2044-6055',
+      };
+      const requestsSent = () =>
+        vi.mocked(globalThis.fetch).mock.calls.map(([input]) => {
+          const url = new URL(String(input));
+          url.searchParams.delete('api_key');
+          return `${url.pathname}${url.search}`;
+        });
+
+      function route(rows: unknown[], sources: () => Response): void {
+        routeFetch({
+          '/autocomplete': () => jsonResponse({ results: rows }),
+          '/autocomplete/sources': sources,
+        });
+      }
+      const bmjSources = () => jsonResponse({ results: [journal, secondRecord, bmjOpen] });
+
+      it('adds the first source, and any other of its name, after the cross-type rows', async () => {
+        route([institution], bmjSources);
+        const service = await getService();
+
+        const result = await service.autocomplete({ query: 'BMJ' }, createMockContext());
+
+        expect(result.results.map((r) => r.id)).toEqual([
+          institution.id,
+          journal.id,
+          secondRecord.id,
+        ]);
+        expect(result.shortName).toEqual({ sourceMatches: 2 });
+        expect(requestsSent()).toEqual([
+          '/autocomplete?q=BMJ&include_pulled=true',
+          '/autocomplete/sources?q=BMJ',
+        ]);
+      });
+
+      it('sends the lookup before the search answers', async () => {
+        let answerSearch: (response: Response) => void = () => {};
+        const sent: string[] = [];
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          const { pathname } = new URL(String(input));
+          sent.push(pathname);
+          return pathname === '/autocomplete'
+            ? new Promise((resolve) => {
+                answerSearch = resolve;
+              })
+            : Promise.resolve(bmjSources());
+        });
+        const service = await getService();
+
+        const pending = service.autocomplete({ query: 'BMJ' }, createMockContext());
+        await vi.waitFor(() => expect(sent).toEqual(['/autocomplete', '/autocomplete/sources']));
+        answerSearch(jsonResponse({ results: [institution] }));
+
+        expect((await pending).results).toHaveLength(3);
+      });
+
+      it('sends the query as given, untrimmed, on both requests', async () => {
+        route([], () => jsonResponse({ results: [] }));
+        const service = await getService();
+        await service.autocomplete({ query: ' BMJ ' }, createMockContext());
+        expect(
+          vi
+            .mocked(globalThis.fetch)
+            .mock.calls.map(([input]) => new URL(String(input)).searchParams.get('q')),
+        ).toEqual([' BMJ ', ' BMJ ']);
+      });
+
+      it('repeats no row the search already returned', async () => {
+        route([institution, journal], bmjSources);
+        const service = await getService();
+        const result = await service.autocomplete({ query: 'BMJ' }, createMockContext());
+        expect(result.results.map((r) => r.id)).toEqual([
+          institution.id,
+          journal.id,
+          secondRecord.id,
+        ]);
+        expect(result.shortName).toEqual({ sourceMatches: 2 });
+      });
+
+      it.each([
+        ['no source matched', []],
+        ['every source match is empty', [{ ...journal, works_count: 0 }]],
+      ])('says none was added when %s', async (_label, sources) => {
+        route([institution], () => jsonResponse({ results: sources }));
+        const service = await getService();
+        const result = await service.autocomplete({ query: 'KDD' }, createMockContext());
+        expect(result.results.map((r) => r.id)).toEqual([institution.id]);
+        expect(result.shortName).toEqual({ sourceMatches: 0 });
+      });
+
+      it.each([
+        ['a longer name', { query: 'Lancet' }, '/autocomplete'],
+        ['a short name padded past five characters', { query: 'Cell  ' }, '/autocomplete'],
+        [
+          'a short name under an entity_type',
+          { entityType: 'authors', query: 'BMJ' },
+          '/autocomplete/authors',
+        ],
+      ] as const)('sends no source lookup for %s', async (_label, params, path) => {
+        routeFetch({ [path]: () => jsonResponse({ results: [institution] }) });
+        const service = await getService();
+        const result = await service.autocomplete(params, createMockContext());
+        expect(result.results).toHaveLength(1);
+        expect(result).not.toHaveProperty('shortName');
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      });
+
+      it.each([
+        ['an outage', () => jsonResponse({ error: 'down' }, 503), 'upstream_unavailable'],
+        ['a refusal', () => jsonResponse({ error: 'no' }, 403), 'upstream_forbidden'],
+        ['a malformed answer', () => jsonResponse({ results: 'none' }), 'upstream_unavailable'],
+      ])('keeps the rows and the reason when the lookup meets %s', async (_l, sources, reason) => {
+        vi.useFakeTimers();
+        route([institution], sources);
+        const service = await getService();
+        const pending = service.autocomplete({ query: 'BMJ' }, createMockContext());
+        await vi.runAllTimersAsync();
+        const result = await pending;
+        expect(result.results.map((r) => r.id)).toEqual([institution.id]);
+        expect(result.shortName).toEqual({ failedReason: reason, sourceMatches: 0 });
+      });
+
+      /** A fetch only an abort of its signal ends. */
+      const hang = (init: RequestInit | undefined): Promise<Response> =>
+        new Promise((_resolve, reject) => {
+          const signal = init?.signal;
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+
+      it.each([
+        ['the call deadline', undefined, 45_000],
+        ['a shorter deadline the call already has', 12_000, 12_000],
+      ])('keeps the rows when a hung lookup meets %s', async (_label, deadlineMs, limitMs) => {
+        vi.useFakeTimers();
+        vi.mocked(globalThis.fetch).mockImplementation((input, init) =>
+          new URL(String(input)).pathname === '/autocomplete'
+            ? Promise.resolve(jsonResponse({ results: [institution] }))
+            : hang(init),
+        );
+        const service = await getService();
+        const startedAt = Date.now();
+        let settledAt = 0;
+        const pending = service
+          .autocomplete({ query: 'BMJ' }, createMockContext(), deadlineMs)
+          .finally(() => {
+            settledAt = Date.now();
+          });
+        await vi.runAllTimersAsync();
+        await expect(pending).resolves.toMatchObject({
+          results: [{ id: institution.id }],
+          shortName: { failedReason: 'upstream_timeout' },
+        });
+        expect(settledAt - startedAt).toBeLessThanOrEqual(limitMs);
+      });
+
+      it('returns the rows within 5 s when the lookup hangs', async () => {
+        vi.useFakeTimers();
+        vi.mocked(globalThis.fetch).mockImplementation((input, init) =>
+          new URL(String(input)).pathname === '/autocomplete'
+            ? Promise.resolve(jsonResponse({ results: [institution] }))
+            : hang(init),
+        );
+        const service = await getService();
+        const startedAt = Date.now();
+        let settledAt = 0;
+        const pending = service.autocomplete({ query: 'BMJ' }, createMockContext()).finally(() => {
+          settledAt = Date.now();
+        });
+        await vi.runAllTimersAsync();
+        await expect(pending).resolves.toMatchObject({
+          results: [{ id: institution.id }],
+          shortName: { failedReason: 'upstream_timeout' },
+        });
+        expect(settledAt - startedAt).toBeLessThanOrEqual(5_000);
+      });
+
+      it('fails at once with the search, ending a lookup still in flight', async () => {
+        let lookupSignal: AbortSignal | null | undefined;
+        vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+          if (new URL(String(input)).pathname === '/autocomplete') {
+            return Promise.resolve(jsonResponse({ error: 'no' }, 403));
+          }
+          lookupSignal = init?.signal;
+          return hang(init);
+        });
+        const service = await getService();
+
+        // Unbounded by a timer, so a call that waited on the lookup would hang the test.
+        await expect(
+          service.autocomplete({ query: 'BMJ' }, createMockContext()),
+        ).rejects.toMatchObject({ data: { reason: 'upstream_forbidden' } });
+        expect(lookupSignal?.aborted).toBe(true);
+      });
+
+      it('ends the call when the caller cancels during the lookup', async () => {
+        const controller = new AbortController();
+        vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+          if (new URL(String(input)).pathname === '/autocomplete') {
+            return Promise.resolve(jsonResponse({ results: [institution] }));
+          }
+          setTimeout(() => controller.abort(), 0);
+          return hang(init);
+        });
+        const service = await getService();
+
+        await expect(
+          service.autocomplete({ query: 'BMJ' }, createMockContext({ signal: controller.signal })),
+        ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+      });
+
+      it('runs beside the name search a missed ID falls back to', async () => {
+        routeFetch({
+          '/publishers/P53': html404,
+          '/autocomplete': () => jsonResponse({ results: [] }),
+          '/autocomplete/sources': () => jsonResponse({ results: [journal] }),
+        });
+        const service = await getService();
+
+        const result = await service.resolveIdentifier(
+          { entityTypes: ['publishers'], id: 'P53', scheme: 'openalex', mayBeName: true },
+          createMockContext(),
+          { query: 'P53' },
+        );
+
+        expect(result.results.map((r) => r.id)).toEqual([journal.id]);
+        expect(result.nameFallback).toEqual({});
+        expect(result.shortName).toEqual({ sourceMatches: 1 });
+      });
     });
 
     /**
@@ -9514,9 +10643,7 @@ describe('OpenAlexService', () => {
         ['an unconfigured embedder', 'Semantic search is not configured'],
       ])('relabels %s at HTTP 400 as an outage with the semantic hint', async (_label, message) => {
         answer(400, message);
-        const { SEMANTIC_UNAVAILABLE_HINT } = await import(
-          '@/services/openalex/openalex-service.js'
-        );
+        const { SEMANTIC_UNAVAILABLE_HINT } = await import('@/services/openalex/request-errors.js');
 
         const error = await search('semantic');
 
@@ -9541,9 +10668,7 @@ describe('OpenAlexService', () => {
 
       it('gives a semantic 503 the semantic hint and keeps its reason', async () => {
         answer(503, BUSY, 'Semantic search is busy');
-        const { SEMANTIC_UNAVAILABLE_HINT } = await import(
-          '@/services/openalex/openalex-service.js'
-        );
+        const { SEMANTIC_UNAVAILABLE_HINT } = await import('@/services/openalex/request-errors.js');
 
         const error = await search('semantic');
 
@@ -9874,7 +10999,7 @@ describe('OpenAlexService', () => {
           'a short wildcard prefix',
           PREFIX_TOO_SHORT,
           'upstream_wildcard_prefix_too_short',
-          { query: 'A* search algorithm' },
+          { query: 'A*' },
         ],
       ] as const)(
         'maps %s to its own reason, keeping the upstream message',
@@ -9930,7 +11055,7 @@ describe('OpenAlexService', () => {
           jsonResponse({ error: PREFIX_TOO_SHORT }, 400),
         );
 
-        const error = await searchError({ query: 'A* search algorithm' });
+        const error = await searchError({ query: 'A*' });
 
         expect(error.data.reason).toBe('upstream_wildcard_prefix_too_short');
       });
@@ -10004,7 +11129,7 @@ describe('OpenAlexService', () => {
         );
         mock400(PREFIX_TOO_SHORT);
         const prefix = await failThroughContract(contract, (ctx) =>
-          service.search({ entityType: 'works', query: 'A* search algorithm' }, ctx),
+          service.search({ entityType: 'works', query: 'A*' }, ctx),
         );
 
         expect(exact.data).toMatchObject({
@@ -10249,21 +11374,41 @@ describe('OpenAlexService', () => {
     // --- 429 budget-vs-throttle branching (gh #54) ---
 
     describe('429 reason branching (gh #54)', () => {
-      /** Mock a 429 carrying the given upstream body. */
-      function mock429(body: string): void {
+      /** The refusal a spent keyed budget gets, sent with `Retry-After: 39436`. */
+      const KEYED_BUDGET_BODY = {
+        error: 'Rate limit exceeded',
+        message:
+          'Insufficient budget. This request costs $0.001 but you only have $0 remaining. Resets at 21:31 UTC. Need more? Add funds at https://openalex.org/pricing',
+        reason: 'daily_budget',
+        retryAfter: 39436,
+        costUsd: 0.001,
+        dailyRemainingUsd: 0,
+        prepaidRemainingUsd: 0,
+        creditsRequired: 10,
+        creditsRemaining: 0,
+        onetimeCreditsRemaining: 0,
+      };
+
+      /** The refusal a request with no key gets: over 500 bytes, so its middle is cut before it is read. */
+      const KEYLESS_BUDGET_BODY = {
+        ...KEYED_BUDGET_BODY,
+        message:
+          'Insufficient budget. This request has no API key, so it counts against the free daily budget shared by everyone on your network\'s IP address, and that budget is used up ($0 remaining; resets at 16:18 UTC). Use your own key instead: add ?api_key=YOUR_KEY to the URL, or send it as an "Authorization: Bearer YOUR_KEY" header. Keys are free and have their own budget: https://help.openalex.org/api/authentication/',
+      };
+
+      /** Mock a 429 carrying the given upstream body, with its `Retry-After` header when named. */
+      function mock429(body: string, retryAfterSeconds?: number): void {
+        const headers =
+          retryAfterSeconds === undefined ? {} : { 'Retry-After': String(retryAfterSeconds) };
         vi.mocked(globalThis.fetch).mockImplementation(() =>
-          Promise.resolve(new Response(body, { status: 429, statusText: 'Too Many Requests' })),
+          Promise.resolve(
+            new Response(body, { status: 429, statusText: 'Too Many Requests', headers }),
+          ),
         );
       }
 
       it('maps a budget-exhausted 429 to upstream_budget_exhausted and fails fast', async () => {
-        mock429(
-          JSON.stringify({
-            error: 'Rate limit exceeded.',
-            message:
-              'Insufficient budget. This request costs $0.001 but you only have $0 remaining. Resets at midnight.',
-          }),
-        );
+        mock429(JSON.stringify(KEYED_BUDGET_BODY));
         const service = await getService();
 
         await expect(
@@ -10279,7 +11424,6 @@ describe('OpenAlexService', () => {
 
       it.each([
         ['insufficient budget', 'Insufficient budget for this request.'],
-        ['midnight reset', 'You are out of credit. Resets at midnight UTC.'],
         ['remaining budget', 'Daily budget exceeded — $0 remaining until the reset.'],
       ])('recognizes the budget shape from its %s wording', async (_label, message) => {
         mock429(JSON.stringify({ message }));
@@ -10287,6 +11431,46 @@ describe('OpenAlexService', () => {
         await expect(
           service.search({ entityType: 'works' }, createMockContext()),
         ).rejects.toMatchObject({ data: { reason: 'upstream_budget_exhausted' } });
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      });
+
+      /**
+       * Each budget refusal OpenAlex publishes, with the `Retry-After` it sends beside it. The
+       * shared ones carry no `reason`, and the keyless one is cut before it is read. (gh #190)
+       */
+      it.each<[label: string, body: Record<string, unknown>]>([
+        ['a keyed budget', KEYED_BUDGET_BODY],
+        ['a keyless budget', KEYLESS_BUDGET_BODY],
+        [
+          'a refusal reworded without the word',
+          { ...KEYED_BUDGET_BODY, message: 'You have used all of today’s allowance.' },
+        ],
+        [
+          'a budget shared by a mailto address',
+          {
+            error: 'Rate limit exceeded',
+            message:
+              'Insufficient budget. This request has no API key, and keyless requests naming this mailto address, from every network that sends it, have used its free daily budget ($1.00, the same as a free key; resets at 16:18 UTC).',
+            retryAfter: 39436,
+          },
+        ],
+        [
+          'a budget shared by a group of free keys',
+          {
+            error: 'Rate limit exceeded',
+            message:
+              'Insufficient budget. This key is one of several free accounts used by one client, so they share one free daily budget, and it is used up (resets at 16:18 UTC).',
+          },
+        ],
+      ])('fails %s once, with the seconds until it refills', async (_label, body) => {
+        mock429(JSON.stringify(body), 39436);
+        const service = await getService();
+        await expect(
+          service.search({ entityType: 'works' }, createMockContext()),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.RateLimited,
+          data: { reason: 'upstream_budget_exhausted', retryable: false, retryAfter: 39436 },
+        });
         expect(globalThis.fetch).toHaveBeenCalledTimes(1);
       });
 
@@ -10363,12 +11547,7 @@ describe('OpenAlexService', () => {
         /** Run the tool against a budget 429 and return the wire hint and the rendered text. */
         async function budgetFailure(apiKey: string): Promise<{ hint: string; text: string }> {
           mockConfig.apiKey = apiKey;
-          mock429(
-            JSON.stringify({
-              message:
-                'Insufficient budget. This request costs $0.001 but you only have $0 remaining. Resets at midnight.',
-            }),
-          );
+          mock429(JSON.stringify(apiKey === '' ? KEYLESS_BUDGET_BODY : KEYED_BUDGET_BODY), 39436);
           await getService();
 
           const result = await run();
@@ -10380,16 +11559,22 @@ describe('OpenAlexService', () => {
           expect(error.data).toMatchObject({
             reason: 'upstream_budget_exhausted',
             retryable: false,
+            retryAfter: 39436,
           });
           const text = (result.content ?? [])
             .map((block) => ('text' in block ? block.text : ''))
             .join('\n');
-          return { hint: (error.data.recovery as { hint: string }).hint, text };
+          expect(text).toContain('retry after 39436 s');
+          const { hint } = error.data.recovery as { hint: string };
+          expect(hint).toContain(
+            "refills once a day at a fixed time, and the error's retryAfter is the seconds until then",
+          );
+          expect(hint).not.toMatch(/midnight|\baccount\b/i);
+          return { hint, text };
         }
 
         it('says only what holds with a key when one is configured', async () => {
           const { hint, text } = await budgetFailure('test-key');
-          expect(hint).toMatch(/midnight UTC/);
           expect(hint).not.toMatch(/OPENALEX_API_KEY|openalex\.org\/settings/);
           expect(text).toContain(`Recovery: ${hint}`);
         });
@@ -10398,10 +11583,9 @@ describe('OpenAlexService', () => {
           const { hint, text } = await budgetFailure('');
           // The service's own throw-site hint, not the contract's fill.
           const { BUDGET_EXHAUSTED_KEYLESS_HINT } = await import(
-            '@/services/openalex/openalex-service.js'
+            '@/services/openalex/request-errors.js'
           );
           expect(hint).toBe(BUDGET_EXHAUSTED_KEYLESS_HINT);
-          expect(hint).toMatch(/midnight UTC/);
           expect(hint).toContain('OPENALEX_API_KEY');
           expect(hint).toContain('https://openalex.org/settings/api');
           expect(text).toContain(`Recovery: ${hint}`);
@@ -11138,9 +12322,9 @@ describe('OpenAlexService', () => {
 
     it('maps other 4xx responses to invalidRequest without retrying', async () => {
       vi.mocked(globalThis.fetch).mockResolvedValue(
-        new Response(JSON.stringify({ message: 'Payload too large for this endpoint.' }), {
-          status: 413,
-          statusText: 'Payload Too Large',
+        new Response(JSON.stringify({ message: 'This endpoint does not take that method.' }), {
+          status: 405,
+          statusText: 'Method Not Allowed',
         }),
       );
 
@@ -11150,8 +12334,33 @@ describe('OpenAlexService', () => {
         service.search({ entityType: 'works' }, createMockContext()),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.InvalidRequest,
-        message: 'Payload too large for this endpoint.',
+        message: 'This endpoint does not take that method.',
         data: { reason: 'upstream_invalid_request' },
+      });
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('sends a group_by OpenAlex stopped as too slow once, and tells the caller to narrow it', async () => {
+      const message = 'Your query took longer than 9 seconds and was stopped before completing.';
+      vi.mocked(globalThis.fetch).mockImplementation(() =>
+        Promise.resolve(
+          new Response(
+            JSON.stringify({ error: 'Gateway timeout', message, reason: 'query_timeout' }),
+            { status: 504, headers: { 'Content-Type': 'application/json' } },
+          ),
+        ),
+      );
+
+      const service = await getService();
+      await expect(
+        service.analyze(
+          { entityType: 'works', groupBy: 'authorships.institutions.continent' },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Timeout,
+        message,
+        data: { reason: 'upstream_timeout', retryable: false },
       });
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
@@ -12221,7 +13430,7 @@ describe('OpenAlexService', () => {
         [
           'a spent daily budget',
           429,
-          { error: 'Rate limit exceeded', message: 'Insufficient budget. Resets at midnight UTC.' },
+          { error: 'Rate limit exceeded', message: 'Insufficient budget. Resets at 21:31 UTC.' },
           'upstream_budget_exhausted',
           1,
         ],
@@ -12254,14 +13463,23 @@ describe('OpenAlexService', () => {
           hint: expect.stringMatching(/^Retry the call/),
         });
 
-        landingRoutes(() =>
-          jsonResponse({ error: 'Rate limit exceeded', message: 'Insufficient budget.' }, 429),
+        landingRoutes(
+          () =>
+            new Response(
+              JSON.stringify({ error: 'Rate limit exceeded', message: 'Insufficient budget.' }),
+              { status: 429, headers: { 'Retry-After': '39436' } },
+            ),
         );
         const spent = failure();
         await vi.runAllTimersAsync();
-        expect((await spent).data.recovery).toEqual({
-          hint: expect.stringContaining('midnight UTC'),
+        const { data } = await spent;
+        expect(data.recovery).toEqual({
+          hint: expect.stringMatching(
+            /Retry after the budget refills, which it does once a day\.$/,
+          ),
         });
+        // The miss carries no countdown for the hint to point to.
+        expect(data).not.toHaveProperty('retryAfter');
       });
 
       it.each([
@@ -12280,6 +13498,51 @@ describe('OpenAlexService', () => {
 
           expect(error.code).toBe(JsonRpcErrorCode.NotFound);
           expect(error.data).toMatchObject({ fallbackFailedReason: 'upstream_unavailable' });
+        },
+      );
+
+      /**
+       * A list OpenAlex stopped after 5 seconds holds only some of the matches, so one without the
+       * work does not show that OpenAlex lacks it. A work it does hold has the page. (gh #186)
+       */
+      it('resolves to the one work a stopped landing-page list holds', async () => {
+        landingRoutes(() =>
+          jsonResponse({
+            meta: { count: 1, timed_out: true },
+            results: [landingRow('W7204606861', ARXIV_SOURCE)],
+          }),
+        );
+        const service = await getService();
+
+        const result = await service.search(
+          { entityType: 'works', id: '2608.25542' },
+          createMockContext(),
+        );
+
+        expect(result.results[0]?.id).toBe('https://openalex.org/W7204606861');
+        expect(requests()).toHaveLength(3);
+      });
+
+      it.each([
+        ['no row', () => []],
+        ['only a row arXiv does not serve', () => [landingRow('W4366084169', DEEP_BLUE)]],
+      ])(
+        'keeps a landing-page list stopped with %s a miss as upstream_timeout',
+        async (_label, rows) => {
+          landingRoutes(() =>
+            jsonResponse({ meta: { count: rows().length, timed_out: true }, results: rows() }),
+          );
+
+          const error = await failure();
+
+          expect(error.code).toBe(JsonRpcErrorCode.NotFound);
+          expect(error.message).not.toContain('none has an arXiv location');
+          expect(error.data).toMatchObject({
+            reason: 'entity_not_found',
+            fallbackFailedReason: 'upstream_timeout',
+            recovery: { hint: expect.stringMatching(/^Retry the call/) },
+          });
+          expect(requests()).toHaveLength(2);
         },
       );
 
@@ -12676,7 +13939,7 @@ describe('OpenAlexService', () => {
               {
                 error: 'Rate limit exceeded',
                 message:
-                  'Insufficient budget. This request costs $0.0001 but you only have $0 remaining. Resets at midnight UTC.',
+                  'Insufficient budget. This request costs $0.0001 but you only have $0 remaining. Resets at 21:31 UTC.',
               },
               429,
             ),

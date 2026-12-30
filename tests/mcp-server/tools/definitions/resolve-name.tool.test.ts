@@ -13,9 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { IdentifierResolution } from '@/services/openalex/openalex-service.js';
 import type { AutocompleteEntityType, AutocompleteResult } from '@/services/openalex/types.js';
 import {
+  answerFor,
+  bareRorFilters,
+  expectCountryGroupRecoveries,
   expectFilterPreflightFailure,
+  expectUnknownCollectionFailure,
   FILTER_PREFLIGHT_CASES,
   STORED_WIKIDATA_LIST_NOTICE,
+  UNKNOWN_COLLECTION,
+  UNMATCHED_ROR_NOTICE,
   wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import { nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
@@ -420,8 +426,8 @@ describe('resolveNameTool', () => {
         { entity_type: 'institutions', filters: { country_code: 'US' } },
         '/autocomplete/institutions?q=Cambridge&filter=country_code%3AUS',
       ],
-      ['neither', {}, '/autocomplete?q=Cambridge'],
-      ['an empty filters object', { filters: {} }, '/autocomplete?q=Cambridge'],
+      ['neither', {}, '/autocomplete?q=Cambridge&include_pulled=true'],
+      ['an empty filters object', { filters: {} }, '/autocomplete?q=Cambridge&include_pulled=true'],
     ] as const)('runs the name search for %s, as before', async (_label, extra, request) => {
       const { requests } = await routeToRealService((url) =>
         url.pathname === request.split('?')[0]
@@ -718,13 +724,13 @@ describe('resolveNameTool', () => {
       [
         'OpenAlex work ID',
         'W2159974629',
-        ['/works/W2159974629', '/autocomplete?q=W2159974629'],
+        ['/works/W2159974629', '/autocomplete?q=W2159974629&include_pulled=true'],
         'No work in OpenAlex for OpenAlex ID',
       ],
       [
         'OpenAlex funder ID',
         'F4320332161',
-        ['/funders/F4320332161', '/autocomplete?q=F4320332161'],
+        ['/funders/F4320332161', '/autocomplete?q=F4320332161&include_pulled=true'],
         'No funder in OpenAlex for OpenAlex ID',
       ],
       [
@@ -801,7 +807,9 @@ describe('resolveNameTool', () => {
       });
 
       expect(result.isError).toBeFalsy();
-      expect(requests()).toEqual(['/autocomplete?q=http%3A%2F%2Fror.org.example%2F021nxhr62']);
+      expect(requests()).toEqual([
+        '/autocomplete?q=http%3A%2F%2Fror.org.example%2F021nxhr62&include_pulled=true',
+      ]);
     });
 
     /**
@@ -963,13 +971,18 @@ describe('resolveNameTool', () => {
         if (url.pathname === '/autocomplete') {
           return jsonResponse({ results: sampleResults.results });
         }
+        if (url.pathname === '/autocomplete/sources') return jsonResponse({ results: [] });
         return;
       });
 
       const result = await runToolContract(resolveNameTool, { query: 'p53' });
 
       expect(result.isError).toBeFalsy();
-      expect(requests()).toEqual(['/publishers/p53', '/autocomplete?q=p53']);
+      expect(requests()).toEqual([
+        '/publishers/p53',
+        '/autocomplete?q=p53&include_pulled=true',
+        '/autocomplete/sources?q=p53',
+      ]);
       expect((result.structuredContent as AutocompleteResult).results).toEqual(
         sampleResults.results,
       );
@@ -1515,8 +1528,10 @@ describe('resolveNameTool', () => {
     const autocomplete: Record<string, Record<string, unknown[]>> = {
       '/autocomplete': {},
       '/autocomplete/keywords': { P53: [p53Keyword, tp53Keyword] },
+      // The pulled check that follows a works match sends no `q`, and finds nothing here.
       '/autocomplete/works': { P53: [p53Work] },
       '/autocomplete/publishers': {},
+      '/autocomplete/sources': {},
     };
 
     /** Route both service methods to the real service over a routed `fetch`. */
@@ -1603,11 +1618,15 @@ describe('resolveNameTool', () => {
       const { ids, notice, text } = await call({ query: 'P53' });
 
       expect(ids).toEqual([]);
-      expect(requests()).toEqual(['/publishers/P53', '/autocomplete?q=P53']);
+      expect(requests()).toEqual([
+        '/publishers/P53',
+        '/autocomplete?q=P53&include_pulled=true',
+        '/autocomplete/sources?q=P53',
+      ]);
       for (const surface of [notice ?? '', text]) {
         expect(surface).toContain('No publisher in OpenAlex for OpenAlex ID "P53"');
-        expect(surface).toMatch(/as a name it matched nothing across all entity types/);
-        expect(surface).toMatch(/pass entity_type to search one type/);
+        expect(surface).toMatch(/as a name it matched nothing\./);
+        expect(surface).toMatch(/pass entity_type to search works, topics, keywords/);
         expect(surface).not.toMatch(/check it for a typo/);
       }
     });
@@ -1618,7 +1637,11 @@ describe('resolveNameTool', () => {
       const { ids, notice, text } = await call({ query: 'P53', entity_type: 'works' });
 
       expect(ids).toEqual(['https://openalex.org/W1990130549']);
-      expect(requests()).toEqual(['/publishers/P53', '/autocomplete/works?q=P53']);
+      expect(requests()).toEqual([
+        '/publishers/P53',
+        '/autocomplete/works?q=P53&include_pulled=true',
+        '/autocomplete/works?filter=is_pulled%3Atrue%2Copenalex%3AW1990130549',
+      ]);
       expect(notice).toBe(
         'No publisher in OpenAlex for OpenAlex ID "P53", so it was searched as a name among works instead.',
       );
@@ -1655,7 +1678,8 @@ describe('resolveNameTool', () => {
       expect(ids).toEqual(['https://openalex.org/W1990130549']);
       expect(requests()).toEqual([
         '/publishers/P53',
-        '/autocomplete/works?q=P53&filter=publication_year%3A2017',
+        '/autocomplete/works?q=P53&include_pulled=true&filter=publication_year%3A2017',
+        '/autocomplete/works?filter=is_pulled%3Atrue%2Copenalex%3AW1990130549',
       ]);
     });
 
@@ -1710,7 +1734,7 @@ describe('resolveNameTool', () => {
       // The 400 is the caller's to fix, so it is neither retried nor folded into a notice.
       expect(requests()).toEqual([
         '/publishers/P53',
-        '/autocomplete/works?q=P53&filter=bogus_field%3Ax',
+        '/autocomplete/works?q=P53&include_pulled=true&filter=bogus_field%3Ax',
       ]);
       expect(result.structuredContent).toMatchObject({
         error: {
@@ -1844,7 +1868,7 @@ describe('resolveNameTool', () => {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         return url.hostname === 'api.openalex.org' && url.pathname === `/autocomplete/${entityType}`
-          ? Promise.resolve(new Response(JSON.stringify({ results: [] })))
+          ? Promise.resolve(answerFor(url, { results: [] }))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -1954,6 +1978,30 @@ describe('resolveNameTool', () => {
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
 
+    it.each(['col_LV29j8URoX', '!col_LV29j8URoX', 'col_LV29j8URoX|GB'])(
+      'sends the country group %s as written (gh #189)',
+      async (value) => {
+        const { fetchMock, result } = await run({ 'authorships.institutions.country_code': value });
+        expect(result.isError).toBeFalsy();
+        expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
+          `authorships.institutions.country_code:${value}`,
+        );
+      },
+    );
+
+    it('fails a collection OpenAlex does not hold as a filter value to fix (gh #189)', async () => {
+      const { result } = await run({
+        'authorships.institutions.country_code': `${UNKNOWN_COLLECTION}|GB`,
+      });
+      expectUnknownCollectionFailure(result, resolveNameTool, (failed) =>
+        renderedText(textOf(failed)),
+      );
+    });
+
+    it('lists the country groups in both recoveries that take one (gh #189)', () => {
+      expectCountryGroupRecoveries(resolveNameTool);
+    });
+
     it('fails a value mixing "|" with an AND "+" before any request (gh #107)', async () => {
       const { fetchMock, result } = await run({
         'authorships.institutions.country_code': 'DE|FR+US',
@@ -2007,6 +2055,37 @@ describe('resolveNameTool', () => {
       const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
       expect(short.result.isError).toBeFalsy();
       expect(textOf(short.result)).not.toContain('every spelling');
+    });
+
+    it('sends a bare ROR as its URL, and says so when a list has no room for them (gh #185)', async () => {
+      const short = await run(bareRorFilters('a'), 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(String(short.fetchMock.mock.calls[0]?.[0])).toContain('https%3A%2F%2Fror.org%2F');
+      expect(textOf(short.result)).not.toContain('longer than OpenAlex accepts');
+
+      const { fetchMock, result } = await run(bareRorFilters(), 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('ror.org');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(UNMATCHED_ROR_NOTICE),
+      });
+      expect(result.structuredContent).not.toHaveProperty('unmatchedRorKeys');
+      expect(textOf(result)).toContain(UNMATCHED_ROR_NOTICE);
+    });
+
+    it('says so for the name search a missed ID falls back to (gh #185)', async () => {
+      mockResolveIdentifier.mockResolvedValue({
+        results: [],
+        nameFallback: {},
+        unmatchedRorKeys: ['ids.ror'],
+      });
+      const { structuredContent } = await runToolContract(resolveNameTool, {
+        entity_type: 'funders',
+        query: 'F1',
+        filters: bareRorFilters(),
+      });
+      const { notice } = structuredContent as { notice?: string };
+      expect(notice?.startsWith(`${UNMATCHED_ROR_NOTICE} No funder`)).toBe(true);
     });
 
     it('says so beside matches and after a missed ID, but not when no filter ran (gh #182)', async () => {
@@ -2105,7 +2184,10 @@ describe('resolveNameTool', () => {
         });
 
         expect(result.isError).toBeFalsy();
-        expect(requests()).toEqual([`/autocomplete/${entityType}?q=attention&filter=${sent}`]);
+        const pulled = entityType === 'works' ? '&include_pulled=true' : '';
+        expect(requests()).toEqual([
+          `/autocomplete/${entityType}?q=attention${pulled}&filter=${sent}`,
+        ]);
       });
 
       it('echoes the caller keys, not the sent ones, in the no-match notice', async () => {
@@ -2289,7 +2371,7 @@ describe('resolveNameTool', () => {
 
         await expectNoticeReadsBack(
           { query: 'G417894356', entity_type: 'funders' },
-          `No matches for "G417894356" among funders. Try a shorter name, alternate spelling, or omit entity_type to search across all types. "G417894356" is also shaped like an OpenAlex award ID — open the award with ${openAward}.`,
+          `No matches for "G417894356" among funders. "G417894356" is also shaped like an OpenAlex award ID — open the award with ${openAward}.`,
           ['inlineCode'],
         );
         expect(requests()).toEqual(['/autocomplete/funders?q=G417894356']);
@@ -2711,7 +2793,7 @@ describe('resolveNameTool', () => {
             JSON.stringify({ error: 'Rate limit exceeded', message: 'Insufficient budget.' }),
             { status: 429 },
           ),
-        'was refused (reason upstream_budget_exhausted) — call again after the daily budget refills at midnight UTC.',
+        'was refused (reason upstream_budget_exhausted) — call again after the budget refills, which it does once a day.',
       ],
     ])('names %s on the landing-page lookup in the miss notice', async (_label, list, ending) => {
       vi.useFakeTimers();
@@ -2910,19 +2992,20 @@ describe('resolveNameTool', () => {
       expect(contentText(result)).toContain('**p53** (keyword)');
     });
 
+    // A name of five characters or fewer gets a source lookup beside its search (gh #191).
     it.each([
-      ['p53', '/publishers/p53'],
-      ['a1', '/authors/a1'],
-      ['w1', '/works/w1'],
-      ['w999999999999', '/works/w999999999999'],
+      ['p53', '/publishers/p53', ['/autocomplete/sources?q=p53']],
+      ['a1', '/authors/a1', ['/autocomplete/sources?q=a1']],
+      ['w1', '/works/w1', ['/autocomplete/sources?q=w1']],
+      ['w999999999999', '/works/w999999999999', []],
     ])(
-      'falls back to autocomplete on 404 for bare %s (2 requests) with dual-outcome notice',
-      async (query, lookupPath) => {
+      'falls back to autocomplete on 404 for bare %s with dual-outcome notice',
+      async (query, lookupPath, sourceLookup) => {
         const { requests } = await routeToRealService((url) => {
           if (url.pathname === lookupPath) {
             return jsonResponse({ error: 'Not Found', message: 'not found' }, 404);
           }
-          if (url.pathname === '/autocomplete') {
+          if (url.pathname === '/autocomplete' || url.pathname === '/autocomplete/sources') {
             return jsonResponse({ results: [] });
           }
           return;
@@ -2931,7 +3014,11 @@ describe('resolveNameTool', () => {
         const result = await runToolContract(resolveNameTool, { query });
 
         expect(result.isError).toBeFalsy();
-        expect(requests()).toEqual([lookupPath, `/autocomplete?q=${query}`]);
+        expect(requests()).toEqual([
+          lookupPath,
+          `/autocomplete?q=${query}&include_pulled=true`,
+          ...sourceLookup,
+        ]);
         const structured = result.structuredContent as AutocompleteResult & { notice?: string };
         expect(structured.results).toEqual([]);
         expect(structured.notice).toContain(`No `);
@@ -3028,6 +3115,401 @@ describe('resolveNameTool', () => {
             data: { reason: 'invalid_arguments' },
           },
         });
+      }
+    });
+  });
+
+  /**
+   * A cross-type search also matches countries, licenses, SDGs, work types, and languages: values
+   * of a works filter, whose row says which filter. The rows are OpenAlex's own for `germany`,
+   * `climate action`, `English`, and `retracted`. (gh #192)
+   */
+  describe('filter-value rows (gh #192)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const rows = [
+      {
+        id: 'https://openalex.org/countries/DE',
+        short_id: 'countries/DE',
+        display_name: 'Germany',
+        hint: 'country in Central Europe',
+        cited_by_count: 229795825,
+        works_count: 9291111,
+        entity_type: 'country',
+        external_id: 'DE',
+        filter_key: 'authorships.countries',
+      },
+      {
+        id: 'https://openalex.org/sdgs/13',
+        short_id: 'sdgs/13',
+        display_name: 'Climate action',
+        hint: 'Take urgent action to combat climate change and its impacts.',
+        cited_by_count: 93749211,
+        works_count: 4907332,
+        entity_type: 'sdg',
+        external_id: 'https://metadata.un.org/sdg/13',
+        filter_key: 'sustainable_development_goals.id',
+      },
+      {
+        id: 'https://openalex.org/languages/en',
+        short_id: 'Nones/en',
+        display_name: 'English',
+        hint: null,
+        cited_by_count: 3270010567,
+        works_count: 245924328,
+        entity_type: null,
+        external_id: null,
+        filter_key: 'language',
+      },
+      {
+        id: true,
+        display_name: true,
+        cited_by_count: 0,
+        entity_type: 'filter',
+        external_id: null,
+        filter_key: 'is_retracted',
+      },
+      {
+        id: 'https://openalex.org/keywords/germany',
+        short_id: 'keywords/germany',
+        display_name: 'Germany',
+        hint: 'A country in Central Europe',
+        cited_by_count: 1417563,
+        works_count: 194832,
+        entity_type: 'keyword',
+        external_id: null,
+        filter_key: 'keywords.id',
+      },
+    ];
+
+    it('returns each with its works filter on both surfaces, and drops a filter suggestion', async () => {
+      await routeToRealService((url) =>
+        url.pathname === '/autocomplete' ? jsonResponse({ results: rows }) : undefined,
+      );
+
+      const result = await runToolContract(resolveNameTool, { query: 'germany' });
+
+      expect(result.isError).toBeFalsy();
+      const { results } = result.structuredContent as unknown as AutocompleteResult;
+      expect(results.map((r) => [r.entity_type, r.id, r.filter_key])).toEqual([
+        ['country', 'https://openalex.org/countries/DE', 'authorships.countries'],
+        ['keyword', 'https://openalex.org/keywords/germany', undefined],
+        ['sdg', 'https://openalex.org/sdgs/13', 'sustainable_development_goals.id'],
+        ['language', 'https://openalex.org/languages/en', 'language'],
+      ]);
+      expect(results[1]).not.toHaveProperty('filter_key');
+      const text = contentText(result);
+      expect(text).toContain(
+        '**Germany** (country)\nhttps://openalex.org/countries/DE | works filter `authorships.countries` | DE | 229795825 citations | 9291111 works | country in Central Europe',
+      );
+      expect(text).toContain(
+        '**Climate action** (sdg)\nhttps://openalex.org/sdgs/13 | works filter `sustainable_development_goals.id` | ',
+      );
+      expect(text).toContain(
+        '**English** (language)\nhttps://openalex.org/languages/en | works filter `language` | 3270010567 citations',
+      );
+      expect(text.match(/works filter/g)).toHaveLength(3);
+    });
+
+    /** `EU` matches the word "Europe" in each country's description, and nothing else. */
+    it('says so when the first match was found by another name, and not when it is named', async () => {
+      const [germany] = rows;
+      await routeToRealService((url) =>
+        url.pathname.startsWith('/autocomplete')
+          ? jsonResponse({ results: url.pathname === '/autocomplete' ? [germany] : [] })
+          : undefined,
+      );
+
+      const eu = await runToolContract(resolveNameTool, { query: 'EU' });
+      expect(eu.structuredContent).toMatchObject({
+        notice: expect.stringContaining(
+          'The first match, Germany, is not named "EU": OpenAlex found it by another name or its description, so check that it is what you mean.',
+        ),
+      });
+
+      const named = await runToolContract(resolveNameTool, { query: 'Germany' });
+      expect(named.structuredContent).not.toHaveProperty('notice');
+    });
+
+    it('says what the rows are and where their id goes in the output descriptions', () => {
+      const row = resolveNameTool.output.shape.results.element.shape;
+      for (const type of ['country', 'license', 'sdg', 'type', 'language']) {
+        expect(row.entity_type.description).toContain(type);
+      }
+      expect(row.filter_key.description).toMatch(/works filter/);
+      expect(row.external_id.description).toMatch(/ISO 3166-1/);
+      expect(row.hint.description).toMatch(/null .*every language/);
+    });
+  });
+
+  /**
+   * A pulled work (retracted, withdrawn, or removed) says so on its row, however it was reached:
+   * by ID from its own record, by name from a second request whose failure is disclosed and never
+   * costs the matches. (gh #188)
+   */
+  describe('pulled works (gh #188)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const PULLED = '— is_pulled: true (retracted, withdrawn, or removed)';
+    const trial = {
+      id: 'https://openalex.org/W3010930696',
+      display_name: 'Hydroxychloroquine and azithromycin as a treatment of COVID-19',
+      cited_by_count: 5615,
+    };
+    const pulledRow = {
+      ...trial,
+      hint: 'Philippe Gautret, Jean‐Christophe Lagier, Philippe Parola, et al.',
+      works_count: null,
+      entity_type: 'work',
+      external_id: 'https://doi.org/10.1016/j.ijantimicag.2020.105949',
+      filter_key: 'id',
+    };
+    const soundRow = {
+      ...pulledRow,
+      id: 'https://openalex.org/W3015620943',
+      display_name: 'Clinical and microbiological effect of a combination',
+    };
+    const UNCHECKED =
+      "The works among these matches could not be checked for retracted, withdrawn, or removed ones (reason upstream_forbidden), so none is marked — pass a work's ID as `query` to check it.";
+
+    /** Answer the name search with both rows, and its pulled check with `check`. */
+    const routeName = (check: () => Response, byId?: (url: URL) => Response | undefined) =>
+      routeToRealService((url) => {
+        if (!url.pathname.startsWith('/autocomplete')) return byId?.(url);
+        return url.searchParams.has('q')
+          ? jsonResponse({ results: [pulledRow, soundRow] })
+          : check();
+      });
+
+    async function call(args: Record<string, unknown>) {
+      const result = await runToolContract(resolveNameTool, args as { query: string });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as unknown as AutocompleteResult & {
+        notice?: string;
+      };
+      return { structured, text: contentText(result) };
+    }
+
+    it.each([
+      ['with no entity_type', {}],
+      ['under entity_type works', { entity_type: 'works' }],
+    ])('marks a pulled work a name search finds, on both surfaces, %s', async (_label, type) => {
+      const { requests } = await routeName(() => jsonResponse({ results: [pulledRow] }));
+
+      const { structured, text } = await call({
+        query: 'hydroxychloroquine and azithromycin',
+        ...type,
+      });
+
+      expect(structured.results.map((r) => r.is_pulled)).toEqual([true, undefined]);
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain(`**${trial.display_name}** (work) ${PULLED}\n${trial.id} | `);
+      expect(text).toContain(`**${soundRow.display_name}** (work)\n`);
+      expect(text.match(/is_pulled/g)).toHaveLength(1);
+      expect(requests()).toHaveLength(2);
+    });
+
+    it.each([
+      ['its DOI', '10.1016/j.ijantimicag.2020.105949'],
+      ['its PMID', '32205204'],
+      ['its OpenAlex ID', 'W3010930696'],
+    ])('marks a pulled work reached by %s, in one request', async (_label, query) => {
+      const record = { ...trial, is_retracted: true, is_pulled: true, publication_year: 2020 };
+      const { requests } = await routeToRealService((url) =>
+        url.pathname.startsWith('/works/') ? jsonResponse(record) : undefined,
+      );
+
+      const { structured, text } = await call({ query });
+
+      expect(structured.results.map((r) => r.is_pulled)).toEqual([true]);
+      expect(text).toContain(`(work) ${PULLED}`);
+      expect(requests()).toHaveLength(1);
+    });
+
+    it('keeps the matches and says why none is marked when the check fails', async () => {
+      await routeName(() => jsonResponse({ error: 'Forbidden' }, 403));
+
+      const { structured, text } = await call({ query: 'hydroxychloroquine and azithromycin' });
+
+      expect(structured.results.map((r) => r.id)).toEqual([pulledRow.id, soundRow.id]);
+      expect(Object.keys(structured).sort()).toEqual(['notice', 'results']);
+      expect(structured.notice).toBe(UNCHECKED);
+      expect(text).toContain(`> ${UNCHECKED}`);
+      expect(text).not.toContain('is_pulled');
+    });
+
+    it('puts a failed check after the missed-ID sentence, never in its place', async () => {
+      await routeName(
+        () => jsonResponse({ error: 'Forbidden' }, 403),
+        () => new Response('<!doctype html><title>404</title>', { status: 404 }),
+      );
+
+      const { structured, text } = await call({ query: 'W99999999999' });
+
+      expect(structured.results).toHaveLength(2);
+      expect(structured).not.toHaveProperty('pulledCheckFailedReason');
+      expect(structured.notice).toBe(
+        `No work in OpenAlex for OpenAlex ID "W99999999999", so it was searched as a name across all entity types instead. ${UNCHECKED}`,
+      );
+      expect(text).toContain(`> ${structured.notice}`);
+    });
+
+    it('describes the mark, and the check that can fail', () => {
+      const row = resolveNameTool.output.shape.results.element.shape;
+      expect(row.is_pulled.description).toMatch(/retracted, withdrawn, or removed/);
+      expect(resolveNameTool.description).toMatch(/is_pulled/);
+      expect(resolveNameTool.enrichment?.notice?.description).toMatch(/could not be checked/);
+    });
+  });
+
+  /**
+   * With no entity_type, OpenAlex searches a name of five characters or fewer only among authors,
+   * institutions, countries, and licenses. The tool adds the top source match and says what was
+   * searched, and no text says such a search covered every type. Rows are OpenAlex's own for
+   * `PNAS`. (gh #191)
+   */
+  describe('short names with no entity_type (gh #191)', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    const LIMIT =
+      'With no entity_type, OpenAlex searches a name of five characters or fewer only among authors, institutions, countries, and licenses';
+    const ADDED = `${LIMIT}, and only the top source match (with any other of the same name) was added — pass entity_type to search sources, works, topics, keywords, publishers, or funders`;
+    const NONE_ADDED = `${LIMIT}, and a source lookup found none with works — pass entity_type to search works, topics, keywords, publishers, or funders`;
+    const FAILED = `${LIMIT}, and the source lookup run beside that search failed upstream (reason upstream_forbidden), so a journal of this name may be missing — pass entity_type to search sources, works, topics, keywords, publishers, or funders`;
+    const author = {
+      id: 'https://openalex.org/A5158893085',
+      display_name: 'Pnasilu Alwis',
+      hint: 'University of Sri Jayewardenepura, Sri Lanka',
+      cited_by_count: 0,
+      works_count: 1,
+      entity_type: 'author',
+      external_id: null,
+      filter_key: 'authorships.author.id',
+    };
+    const journal = {
+      id: 'https://openalex.org/S125754415',
+      display_name: 'Proceedings of the National Academy of Sciences',
+      hint: 'National Academy of Sciences',
+      cited_by_count: 40103040,
+      works_count: 173517,
+      entity_type: 'source',
+      external_id: '0027-8424',
+      filter_key: 'primary_location.source.id',
+    };
+
+    const forbidden = () => jsonResponse({ error: 'Forbidden' }, 403);
+    const rows = (results: unknown[]) => () => jsonResponse({ results });
+    /** Answer the cross-type search, the source lookup, and any by-ID lookup as a miss. */
+    const route = (search: () => Response, sources: () => Response) =>
+      routeToRealService((url) => {
+        if (url.pathname === '/autocomplete') return search();
+        if (url.pathname === '/autocomplete/sources') return sources();
+        return new Response('<!doctype html><title>404</title>', { status: 404 });
+      });
+
+    async function call(args: Record<string, unknown>) {
+      const result = await runToolContract(resolveNameTool, args as { query: string });
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as unknown as AutocompleteResult & {
+        notice?: string;
+      };
+      const text = contentText(result);
+      expect(structured).not.toHaveProperty('shortName');
+      expect(`${structured.notice}${text}`).not.toMatch(/across all|every type|all types/);
+      if (structured.notice) expect(text).toContain(`> ${structured.notice}`);
+      return { ids: structured.results.map((r) => r.id), notice: structured.notice, text };
+    }
+
+    it('adds the source after the cross-type rows, and says what was searched', async () => {
+      const { requests } = await route(rows([author]), rows([journal]));
+
+      const { ids, notice, text } = await call({ query: 'PNAS' });
+
+      expect(ids).toEqual([author.id, journal.id]);
+      expect(notice).toBe(`${ADDED}.`);
+      expect(text).toContain(`**${journal.display_name}** (source)\n${journal.id} | 0027-8424 |`);
+      expect(requests()).toEqual([
+        '/autocomplete?q=PNAS&include_pulled=true',
+        '/autocomplete/sources?q=PNAS',
+      ]);
+    });
+
+    it.each([
+      ['no source matched', rows([]), `${NONE_ADDED}.`],
+      ['the source lookup failed', forbidden, `${FAILED}.`],
+    ])('keeps the rows and says so when %s', async (_label, sources, expected) => {
+      await route(rows([author]), sources);
+      const { ids, notice } = await call({ query: 'PNAS' });
+      expect(ids).toEqual([author.id]);
+      expect(notice).toBe(expected);
+    });
+
+    it.each([
+      ['neither request matched', rows([]), NONE_ADDED],
+      ['nothing matched and the source lookup failed', forbidden, FAILED],
+    ])('opens with the no-match sentence when %s', async (_label, sources, follows) => {
+      await route(rows([]), sources);
+      const { ids, notice, text } = await call({ query: 'qzxj' });
+      expect(ids).toEqual([]);
+      expect(notice).toBe(`No matches for "qzxj". ${follows}, or try a longer form of the name.`);
+      expect(text).toContain('No matches found.');
+    });
+
+    it.each([
+      [
+        'with matches',
+        rows([journal]),
+        `No publisher in OpenAlex for OpenAlex ID "P53", so it was searched as a name instead. ${ADDED}.`,
+      ],
+      [
+        'with none',
+        rows([]),
+        `No publisher in OpenAlex for OpenAlex ID "P53", and as a name it matched nothing. ${NONE_ADDED}, or try a longer form of the name.`,
+      ],
+    ])('follows the missed-ID sentence %s', async (_label, sources, expected) => {
+      const { requests } = await route(rows([]), sources);
+      const { notice } = await call({ query: 'P53' });
+      expect(notice).toBe(expected);
+      expect(requests()).toEqual([
+        '/publishers/P53',
+        '/autocomplete?q=P53&include_pulled=true',
+        '/autocomplete/sources?q=P53',
+      ]);
+    });
+
+    it.each([
+      ['a longer name', { query: 'Lancet' }],
+      ['a short name padded to six characters', { query: 'Cell  ' }],
+      ['a short name under an entity_type', { query: 'PNAS', entity_type: 'sources' }],
+    ])('sends one request and no notice for %s', async (_label, args) => {
+      const { requests } = await route(rows([journal]), rows([journal]));
+      const { notice } = await call(args);
+      expect(notice).toBeUndefined();
+      expect(requests()).toHaveLength(1);
+    });
+
+    it('suggests a longer name, and what dropping the type searches, on a short typed miss', async () => {
+      await routeToRealService(rows([]));
+      const { notice } = await call({ query: 'DFG', entity_type: 'funders' });
+      expect(notice).toBe(
+        'No matches for "DFG" among funders. Try an alternate spelling or a longer form of the name, or omit entity_type, which searches a name this short among authors, institutions, countries, licenses, and sources.',
+      );
+    });
+
+    it('says a short name is searched among few types in every description that names the search', () => {
+      for (const description of [
+        resolveNameTool.description,
+        resolveNameTool.input.shape.entity_type.description,
+        resolveNameTool.output.shape.results.description,
+        resolveNameTool.enrichment?.notice?.description,
+      ]) {
+        expect(description).toMatch(/five characters or fewer/);
       }
     });
   });

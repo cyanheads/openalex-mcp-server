@@ -1,8 +1,8 @@
 /**
  * @fileoverview Identifier URLs: the spellings a DOI, ORCID, ROR, PubMed, or PubMed Central URL
  * is written in, read down to the identifier each carries and its canonical URL, and a Wikidata
- * item's, read down to its Q-ID. ID lookups, the arXiv DOI parse, and filter values all read such a
- * URL here.
+ * item's, read down to its Q-ID; and the shape of a bare ROR. ID lookups, the arXiv DOI parse, and
+ * filter values all read such a URL here.
  * @module services/openalex/identifier-url
  */
 
@@ -47,6 +47,18 @@ const REGISTRY_PAGE = {
   orcid: /^(\d{4}-\d{4}-\d{4}-\d{3}[\dX])\/?(?:[?#]|$)/i,
   ror: /^(0[0-9a-hj-km-np-tv-z]{6}\d{2})\/?(?:[?#]|$)/i,
 };
+
+/**
+ * Whether `value`, already trimmed, is a bare ROR in either case: a leading `0`, six base32
+ * characters, then two check digits.
+ *
+ * The leading zero is what separates one from a PMID: PMIDs are assigned sequentially and never
+ * carry one, so no value of this shape is a reachable PMID. All-digit RORs are ordinary (Baylor
+ * `005781934`, Istanbul Technical `059636586`), so no letter is required.
+ */
+export function isBareRor(value: string): boolean {
+  return REGISTRY_PAGE.ror.exec(value)?.[1] === value;
+}
 
 /**
  * Read `value`, already trimmed, as an identifier URL, or return undefined for anything else.

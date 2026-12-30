@@ -9,9 +9,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { normalizeId } from '@/services/openalex/openalex-service.js';
-import type { MergedId } from '@/services/openalex/types.js';
-
-const OPENALEX_ID_PREFIX = 'https://openalex.org/';
+import { type MergedId, OPENALEX_ID_PREFIX } from '@/services/openalex/types.js';
 
 /**
  * A native ID of an entity type the server looks up by ID: one letter, then digits. `V` (a legacy

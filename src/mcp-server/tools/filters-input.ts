@@ -11,7 +11,7 @@
 import { type Context, z } from '@cyanheads/mcp-ts-core';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
-import { codeSpan } from '@/mcp-server/tools/record-page.js';
+import { codeSpan } from '@/mcp-server/tools/escape-markdown.js';
 import { parseNativeFilters, quoteCallerText } from '@/services/openalex/filter-values.js';
 
 const canonicalFilters = z.record(z.string(), z.string());
@@ -303,8 +303,9 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
  * concurrent calls cannot exchange notices, and a caller cannot forge the wrapper: whatever it
  * sends is read as filters. With `nativeString`, a string that does not open a JSON object is
  * parsed as OpenAlex's native `key:value` syntax first (`OPENALEX_FILTER_STRING_INPUT`); a
- * JSON-stringified object is left to the framework's own repair. Issues name the caller's paths,
- * never the wrapper's.
+ * JSON-stringified object is left to the framework's own repair, and so is `""` where a blank
+ * reads as unset, since the parser would throw before the framework could delete it. Issues name
+ * the caller's paths, never the wrapper's.
  *
  * Under OPENALEX_FILTER_RECORD_REPAIR=false the record is validated as it is, except that a
  * top-level negative safe integer is refused as negative by a `custom` issue: the framework's
@@ -319,6 +320,7 @@ export function filtersInput(options: { nativeString: boolean }) {
         const fromNativeString =
           options.nativeString &&
           typeof raw === 'string' &&
+          !(raw === '' && config.blankOptionalEnum) &&
           !raw.trimStart().startsWith('{') &&
           config.filterStringInput;
         const filters = fromNativeString ? parseNativeFilters(raw) : raw;

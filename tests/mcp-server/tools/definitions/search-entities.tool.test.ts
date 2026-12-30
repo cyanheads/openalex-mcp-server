@@ -19,9 +19,15 @@ import { clampPageSize } from '@/mcp-server/tools/page-size.js';
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
 import type { EntityRecord, SearchParams, SearchResult } from '@/services/openalex/types.js';
 import {
+  answerFor,
+  bareRorFilters,
+  expectCountryGroupRecoveries,
   expectFilterPreflightFailure,
+  expectUnknownCollectionFailure,
   FILTER_PREFLIGHT_CASES,
   STORED_WIKIDATA_LIST_NOTICE,
+  UNKNOWN_COLLECTION,
+  UNMATCHED_ROR_NOTICE,
   wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import {
@@ -81,9 +87,10 @@ vi.mock('@/config/server-config.js', () => ({
   getServerConfig: () => ({ ...mockConfig }),
 }));
 
-const { BUDGET_EXHAUSTED_KEYLESS_HINT, normalizeId, SEMANTIC_UNAVAILABLE_HINT } = await import(
-  '@/services/openalex/openalex-service.js'
+const { BUDGET_EXHAUSTED_KEYLESS_HINT, SEMANTIC_UNAVAILABLE_HINT } = await import(
+  '@/services/openalex/request-errors.js'
 );
+const { normalizeId } = await import('@/services/openalex/openalex-service.js');
 
 const { searchEntitiesTool } = await import(
   '@/mcp-server/tools/definitions/search-entities.tool.js'
@@ -1454,40 +1461,42 @@ describe('searchEntitiesTool', () => {
       expect(getEnrichment(ctx).notice).toContain('seed');
     });
 
-    it('rejects an empty-string id at the schema layer rather than quietly listing (gh #69)', () => {
-      // `search()` branches on truthiness, so "" used to take the list path — a supplied-but-
-      // blank identifier became an unfiltered sweep of the whole catalog.
-      expect(() =>
-        searchEntitiesTool.input.parse({ entity_type: 'works', id: '', seed: 'abc' }),
-      ).toThrow();
+    it('applies the search inputs beside a blank id, which names no record (gh #199)', async () => {
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        id: '',
+        seed: 'abc',
+      });
+      // `seed` without `sample` is refused on a search and ignored on a lookup.
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'seed_without_sample' } },
+      });
+      expect(mockSearch).not.toHaveBeenCalled();
     });
   });
 
   /**
-   * An explicitly blank input is a caller mistake, not a request for everything. Each of these
-   * used to be dropped by a truthiness check and answered with the whole unfiltered catalog.
-   * (gh #69)
+   * A form client sends `""` for every field left empty, so a blank reaches the service as an
+   * input never sent, and the echo names only what ran. (gh #199)
    */
-  describe('blank inputs (gh #69)', () => {
-    it.each([
-      ['id', { entity_type: 'works', id: '', per_page: 1, select: ['id'] }],
-      ['query', { entity_type: 'works', query: '', per_page: 1, select: ['id'] }],
-    ])('rejects a blank %s before any upstream call', (_label, raw) => {
-      expect(() => searchEntitiesTool.input.parse(raw)).toThrow();
-    });
-
-    /** The framework reads a refused `""` as unset unless the server says otherwise. (gh #183) */
+  describe('blank inputs', () => {
     it.each([
       ['cursor', { cursor: '' }],
       ['query', { query: '' }],
       ['id', { id: '' }],
-    ])('rejects a blank %s through the deployed argument handling', async (_label, blank) => {
+      ['filters', { filters: '' }],
+      ['select', { select: '' }],
+    ])('reads a blank %s as unset through the deployed argument handling', async (name, blank) => {
       mockSearch.mockResolvedValue(sampleResult);
-      const result = await runToolContract(searchEntitiesTool, { entity_type: 'works', ...blank });
-      expect(result.structuredContent).toMatchObject({
-        error: { data: { reason: 'invalid_arguments' } },
-      });
-      expect(mockSearch).not.toHaveBeenCalled();
+      const result = await runToolContract(searchEntitiesTool, {
+        entity_type: 'works',
+        ...blank,
+      } as never);
+      expect(result.isError).toBeFalsy();
+      expect(mockSearch).toHaveBeenCalledTimes(1);
+      const [sent] = mockSearch.mock.lastCall as unknown as [Record<string, unknown>];
+      expect(sent[name]).toBeUndefined();
+      expect(result.structuredContent).toMatchObject({ echo: 'entity_type=works' });
     });
 
     it('rejects semantic search with no query, which never ran a semantic search', async () => {
@@ -1651,7 +1660,7 @@ describe('searchEntitiesTool', () => {
 
     it.each([
       ['upstream_wildcard_requires_exact', 'karst AND microplastic*', REQUIRES_EXACT],
-      ['upstream_wildcard_prefix_too_short', 'A* search algorithm', PREFIX_TOO_SHORT],
+      ['upstream_wildcard_prefix_too_short', 'A*', PREFIX_TOO_SHORT],
     ])('%s carries its declared recovery on both surfaces', async (reason, query, message) => {
       const declared = searchEntitiesTool.errors?.find((e) => e.reason === reason);
       expect(declared, `${reason} missing from the contract`).toMatchObject({
@@ -1727,13 +1736,15 @@ describe('searchEntitiesTool', () => {
      */
     it('keyed: fills a key-neutral recovery from the contract', async () => {
       mockSearch.mockRejectedValue(
-        rateLimited('Insufficient budget. Resets at midnight.', {
+        rateLimited('Insufficient budget. Resets at 21:31 UTC.', {
           reason: 'upstream_budget_exhausted',
           retryable: false,
+          retryAfter: 39436,
         }),
       );
       const { hint, text } = await budgetFailure();
-      expect(hint).toMatch(/midnight UTC/);
+      expect(hint).toContain("the error's retryAfter is the seconds until then");
+      expect(text).toContain('retry after 39436 s');
       expect(hint).not.toMatch(/OPENALEX_API_KEY|openalex\.org\/settings/);
       expect(text).toContain(`Recovery: ${String(hint)}`);
     });
@@ -1749,9 +1760,13 @@ describe('searchEntitiesTool', () => {
           new Response(
             JSON.stringify({
               message:
-                'Insufficient budget. This request costs $0.001 but you only have $0 remaining. Resets at midnight.',
+                'Insufficient budget. This request costs $0.001 but you only have $0 remaining. Resets at 21:31 UTC.',
             }),
-            { status: 429, statusText: 'Too Many Requests' },
+            {
+              status: 429,
+              statusText: 'Too Many Requests',
+              headers: { 'Retry-After': '39436' },
+            },
           ),
         ),
       );
@@ -1769,7 +1784,8 @@ describe('searchEntitiesTool', () => {
 
       expect(fetchMock).toHaveBeenCalledTimes(1);
       expect(hint).toBe(BUDGET_EXHAUSTED_KEYLESS_HINT);
-      expect(hint).toMatch(/midnight UTC/);
+      expect(hint).toContain("the error's retryAfter is the seconds until then");
+      expect(text).toContain('retry after 39436 s');
       expect(hint).toContain('OPENALEX_API_KEY');
       expect(hint).toContain('https://openalex.org/settings/api');
       expect(text).toContain(`Recovery: ${BUDGET_EXHAUSTED_KEYLESS_HINT}`);
@@ -2363,7 +2379,7 @@ describe('searchEntitiesTool', () => {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         return url.hostname === 'api.openalex.org' && url.pathname === `/${entityType}`
-          ? Promise.resolve(new Response(JSON.stringify(upstream)))
+          ? Promise.resolve(answerFor(url, upstream))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -2471,7 +2487,7 @@ describe('searchEntitiesTool', () => {
       ['title.search:graph,title.search:review', 'duplicate_filter_string_key'],
       ['title.search:graph, rag', 'invalid_filter_string'],
       ['title.search:graph "neural', 'invalid_filter_string'],
-      ['', 'invalid_filter_string'],
+      [' ', 'invalid_filter_string'],
       [':value', 'invalid_filter_string'],
       ['type:article,', 'invalid_filter_string'],
     ])('rejects ambiguous native filters %j without a request', async (filters, reason) => {
@@ -2763,6 +2779,30 @@ describe('searchEntitiesTool', () => {
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
 
+    it.each(['col_LV29j8URoX', '!col_LV29j8URoX', 'col_LV29j8URoX|GB'])(
+      'sends the country group %s as written (gh #189)',
+      async (value) => {
+        const { fetchMock, result } = await run({ 'authorships.institutions.country_code': value });
+        expect(result.isError).toBeFalsy();
+        expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
+          `authorships.institutions.country_code:${value}`,
+        );
+      },
+    );
+
+    it('fails a collection OpenAlex does not hold as a filter value to fix (gh #189)', async () => {
+      const { result } = await run({
+        'authorships.institutions.country_code': `${UNKNOWN_COLLECTION}|GB`,
+      });
+      expectUnknownCollectionFailure(result, searchEntitiesTool, (failed) =>
+        readMarkdown(contentText(failed)),
+      );
+    });
+
+    it('lists the country groups in both recoveries that take one (gh #189)', () => {
+      expectCountryGroupRecoveries(searchEntitiesTool);
+    });
+
     it('fails a value mixing "|" with an AND "+" before any request (gh #107)', async () => {
       const { fetchMock, result } = await run({
         'authorships.institutions.country_code': 'DE|FR+US',
@@ -2835,6 +2875,22 @@ describe('searchEntitiesTool', () => {
       const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
       expect(short.result.isError).toBeFalsy();
       expect(contentText(short.result)).not.toContain('every spelling');
+    });
+
+    it('sends a bare ROR as its URL, and says so when a list has no room for them (gh #185)', async () => {
+      const short = await run(bareRorFilters('a'), 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(String(short.fetchMock.mock.calls[0]?.[0])).toContain('https%3A%2F%2Fror.org%2F');
+      expect(contentText(short.result)).not.toContain('longer than OpenAlex accepts');
+
+      const { fetchMock, result } = await run(bareRorFilters(), 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('ror.org');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(UNMATCHED_ROR_NOTICE),
+      });
+      expect(result.structuredContent).not.toHaveProperty('unmatchedRorKeys');
+      expect(contentText(result)).toContain(UNMATCHED_ROR_NOTICE);
     });
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */
@@ -3532,7 +3588,7 @@ describe('searchEntitiesTool', () => {
       const { shape } = searchEntitiesTool.input;
       expect(shape.select.description).toContain('`author_list` returns each author');
       expect(shape.select.description).toContain('neither the default nor `["*"]` includes it');
-      expect(shape.slice.unwrap().shape.field.description).toContain('"author_list"');
+      expect(shape.slice.out.unwrap().shape.field.description).toContain('"author_list"');
       expect(searchEntitiesTool.output.shape.results.description).toContain('`author_list`');
     });
 
@@ -4101,39 +4157,238 @@ describe('searchEntitiesTool', () => {
   });
 
   /**
-   * A supplied-but-blank `cursor` used to reach upstream as `cursor=`, which OpenAlex answers
-   * with page 1 — restarting the traversal — while the tool read the parameter's presence as a
-   * continuation and reported a genuine zero-match first call as an exhausted page. (gh #80)
+   * A blank `cursor` is a form client's first call, not a continuation: the parameter's presence
+   * must not turn a genuine zero-match first call into an exhausted walk. (gh #80, gh #199)
    */
   describe('blank cursor (gh #80)', () => {
-    it('rejects a blank cursor on the error envelope before the round trip', async () => {
-      // The resolved value is what makes `not.toHaveBeenCalled()` load-bearing: without it a
-      // forwarded call would still fail, just for a different reason.
-      mockSearch.mockResolvedValue(sampleResult);
+    it('reads a blank cursor as the first page, whose empty result is no match', async () => {
+      const args = { entity_type: 'works', query: 'groundwater recharge', per_page: 2 } as const;
+      mockSearch.mockResolvedValue({
+        meta: { count: 0, per_page: 2, next_cursor: null },
+        results: [],
+      });
 
+      const first = await runToolContract(searchEntitiesTool, args);
+      const blank = await runToolContract(searchEntitiesTool, { ...args, cursor: '' });
+      const later = await runToolContract(searchEntitiesTool, { ...args, cursor: 'IlsxMDBd' });
+
+      expect(blank.structuredContent).toEqual(first.structuredContent);
+      expect(blank.content).toEqual(first.content);
+      const notice = (result: typeof first) =>
+        (result.structuredContent as { notice?: string }).notice;
+      expect(notice(blank)).not.toContain('Pagination exhausted');
+      expect(notice(later)).toContain('Pagination exhausted');
+    });
+
+    it('ignores a blank cursor on an id lookup, which never paginates', async () => {
+      mockSearch.mockResolvedValue(sampleResult);
+      const lookup = { entity_type: 'works', id: 'W2741809807' } as const;
+
+      const plain = await runToolContract(searchEntitiesTool, lookup);
+      const blank = await runToolContract(searchEntitiesTool, { ...lookup, cursor: '' });
+
+      expect(plain.isError).toBeFalsy();
+      expect(blank.structuredContent).toEqual(plain.structuredContent);
+    });
+  });
+
+  /**
+   * OpenAlex stops a slow search after 5 seconds and answers with what it had found by then. The
+   * notices that read such a page, its count, or its end as complete give way to one saying it is
+   * partial; notices about the request or one record stay, and a complete page is unchanged.
+   * (gh #186)
+   */
+  describe('timed-out searches (gh #186)', () => {
+    const PARTIAL =
+      'OpenAlex stopped this query after 5 seconds, so the count and the records are partial: they hold only what it had found by then and can differ on the next call. A null `next_cursor` or a short page is not the end of the matches.';
+    const NARROW = 'To let OpenAlex finish, narrow the request with `filters`.';
+    const SCOPE =
+      'To let OpenAlex finish, search titles and abstracts only, with a `title_and_abstract.search` filter in place of `query`, or narrow the request with `filters`.';
+    const SEED = 'A `seed` does not fix a draw that was stopped, so its pages can repeat records.';
+    const LINE =
+      '**Timed out:** true — OpenAlex stopped this query after 5 seconds, so this answer is partial.';
+    const record: EntityRecord = { id: 'https://openalex.org/W1', display_name: 'One' };
+
+    async function search(
+      timedOut: boolean,
+      args: Record<string, unknown>,
+      {
+        count = 94,
+        next_cursor = null,
+        results = [record],
+        stoppedSampleRequest,
+        ...rerank
+      }: {
+        count?: number;
+        next_cursor?: string | null;
+        reranked?: boolean;
+        rerank_reason?: string;
+        results?: EntityRecord[];
+        stoppedSampleRequest?: 'draw' | 'count';
+      } = {},
+    ) {
+      mockSearch.mockResolvedValue({
+        meta: { count, per_page: 25, next_cursor, ...rerank, ...(timedOut && { timed_out: true }) },
+        results,
+        ...(stoppedSampleRequest && { stoppedSampleRequest }),
+      });
       const result = await runToolContract(searchEntitiesTool, {
         entity_type: 'works',
-        query: 'groundwater recharge',
-        per_page: 2,
-        select: ['id'],
-        cursor: '',
-      });
+        ...args,
+      } as never);
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        meta: Record<string, unknown>;
+        notice?: string;
+      };
+      return { meta: structured.meta, notice: structured.notice, text: textOf(result) };
+    }
 
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
-      });
-      expect(mockSearch).not.toHaveBeenCalled();
+    /** [what the notice reads into the page, input, records, complete notice, partial notice] */
+    it.each<[string, Record<string, unknown>, EntityRecord[], string, string]>([
+      [
+        'no matches',
+        { filters: { type: 'article' } },
+        [],
+        'No matches for entity_type=works | filters={"type":"article"}. Try broadening the query, removing filters, or switching search_mode.',
+        `${PARTIAL} ${NARROW}`,
+      ],
+      [
+        'the end of a cursor walk',
+        { query: 'housing', cursor: 'c2' },
+        [],
+        'Pagination exhausted for entity_type=works | query="housing" — the previous page was the last',
+        `${PARTIAL} ${SCOPE}`,
+      ],
+      [
+        'the next page of a sample',
+        { sample: 200, seed: '7', per_page: 25 },
+        [record],
+        'This seeded sample draws 94 records, 25 per page; continue with `page: 2` and the same `seed`.',
+        `${PARTIAL} ${SEED} ${NARROW}`,
+      ],
+      [
+        'the last page of a sample',
+        { sample: 200, seed: '7', per_page: 25, page: 4 },
+        [record],
+        'This seeded sample draws 94 records, 25 per page; the draw ends on this page.',
+        `${PARTIAL} ${SEED} ${NARROW}`,
+      ],
+      [
+        'the size of an unseeded sample',
+        { sample: 200, per_page: 25 },
+        [record],
+        'This sample draws 94 records, more than one page of 25, so only its first page is returned.',
+        `${PARTIAL} ${NARROW}`,
+      ],
+      [
+        'the end of a sample, on the empty page past it',
+        { sample: 200, seed: '7', per_page: 25, page: 5 },
+        [],
+        'Pagination exhausted for',
+        `${PARTIAL} ${SEED} ${NARROW}`,
+      ],
+      [
+        'the semantic candidate total',
+        { query: 'housing', search_mode: 'semantic', per_page: 25 },
+        [record],
+        '`meta.count` (94) is the number of candidates `page` can reach, not the total number of matching records. Continue with `page: 2` for the rest of the candidates.',
+        `${PARTIAL} ${NARROW}`,
+      ],
+      [
+        'the end of the semantic candidates',
+        { query: 'housing', search_mode: 'semantic', per_page: 25, page: 4 },
+        [record],
+        'The candidate set ends on this page.',
+        `${PARTIAL} ${NARROW}`,
+      ],
+    ])('replaces %s', async (_label, args, results, complete, partialNotice) => {
+      const whole = await search(false, args, { results });
+      expect(whole.notice).toContain(complete);
+      expect(whole.meta).not.toHaveProperty('timed_out');
+      expect(whole.text).not.toContain('Timed out');
+
+      const partial = await search(true, args, { results });
+      expect(partial.notice).toBe(partialNotice);
+      expect(partial.meta.timed_out).toBe(true);
+      expect(partial.text).toContain(LINE);
+      expect(quotedNotice(partial.text).quoted).toBe(partialNotice);
     });
 
-    it('rejects a blank cursor on an id lookup too, which never paginates', () => {
-      expect(() =>
-        searchEntitiesTool.input.parse({ entity_type: 'works', id: 'W2741809807', cursor: '' }),
-      ).toThrow();
+    it('replaces the last sample page OpenAlex serves at a size', async () => {
+      const args = { sample: 10_000, seed: '7', per_page: 30, page: 333 };
+      const whole = await search(false, args, { count: 50_000 });
+      expect(whole.notice).toContain('Records 9,991–10,000 are reachable only at a per_page');
+      const partial = await search(true, args, { count: 50_000 });
+      expect(partial.notice).toBe(`${PARTIAL} ${SEED} ${NARROW}`);
     });
 
-    it('documents that a blank cursor is rejected rather than read as page 1', () => {
-      expect(searchEntitiesTool.input.shape.cursor.description ?? '').toMatch(/empty string/i);
+    it.each([
+      [
+        'draw' as const,
+        `OpenAlex stopped this sample's draw after 5 seconds, so its records are partial: they come only from the matches it had found by then and can differ on the next call. The count is complete. ${SEED} ${NARROW}`,
+      ],
+      [
+        'count' as const,
+        `OpenAlex stopped counting the matches after 5 seconds, so the count is partial and can differ on the next call. The sample itself was drawn from every match. ${NARROW}`,
+      ],
+    ])('says so when only the %s of a sample was stopped', async (stopped, expected) => {
+      const { meta, notice } = await search(
+        true,
+        { sample: 200, seed: '7', per_page: 25 },
+        { stoppedSampleRequest: stopped },
+      );
+      expect(notice).toBe(expected);
+      expect(meta.timed_out).toBe(true);
+    });
+
+    it('returns next_cursor as OpenAlex sent it, with the notice on a page that has records', async () => {
+      const args = { query: 'hous*', search_mode: 'exact' };
+      const whole = await search(false, args, { next_cursor: 'c2' });
+      expect(whole.meta).toEqual({ count: 94, per_page: 25, next_cursor: 'c2' });
+      expect(whole.notice).toBeUndefined();
+
+      const partial = await search(true, args, { next_cursor: 'c2' });
+      expect(partial.meta).toEqual({
+        count: 94,
+        per_page: 25,
+        next_cursor: 'c2',
+        timed_out: true,
+      });
+      expect(partial.text).toContain(
+        `**94 result(s) — 25 per page** — next cursor: \`c2\`\n\n${LINE}`,
+      );
+      expect(partial.notice).toBe(
+        `${PARTIAL} To let OpenAlex finish, use fewer wildcards, or search titles and abstracts only, with a \`title_and_abstract.search.exact\` filter in place of \`query\`; a heavy search can need both.`,
+      );
+    });
+
+    it('keeps the notices about the request and one record', async () => {
+      const { notice = '' } = await search(
+        true,
+        {
+          query: 'housing',
+          filters: 'is_oa:true',
+          per_page: 500,
+          rerank: true,
+          select: ['authorships.author'],
+        },
+        {
+          reranked: false,
+          rerank_reason: 'past_window',
+          results: [workWithAuthorships(1, 100)],
+        },
+      );
+      const kept = [
+        'per_page 500 exceeds the maximum of 100; using per_page 100.',
+        'authorships.author',
+        'Converted native filter string to a filters record object.',
+        'OpenAlex did not rerank this page (`past_window`)',
+        PARTIAL,
+        '1 record(s) carry exactly 100 authorships or author_list entries',
+      ].map((sentence) => notice.indexOf(sentence));
+      expect(kept).not.toContain(-1);
+      expect(kept).toEqual(kept.toSorted((a, b) => a - b));
     });
   });
 
@@ -5318,7 +5573,7 @@ describe('searchEntitiesTool', () => {
       }
     });
 
-    it.each([',', ' ', ''])(
+    it.each([',', ' ', ' , '])(
       'rejects the select string %j, which names no field',
       async (select) => {
         const fetchMock = await useRealService();
@@ -5723,7 +5978,7 @@ describe('searchEntitiesTool', () => {
 
     describe('works_only_input', () => {
       const RECOVERY =
-        'Drop corpus, include_pulled, and include_parts, or set entity_type to works: only works have an expansion corpus, pulled works, and components. An `id` lookup ignores them.';
+        'Drop corpus, include_pulled, include_parts, and rerank, or set entity_type to works: only works have an expansion corpus, pulled works, and components, and only a works search can be reranked. An `id` lookup ignores them.';
 
       it.each([
         ['authors', { corpus: 'all' }, ['corpus'], '`corpus` applies'],
@@ -5868,6 +6123,523 @@ describe('searchEntitiesTool', () => {
       expect(result.isError).toBe(true);
       expect(JSON.stringify(result.content)).toContain(`${hint}; send one of them, not both.`);
       expect(mockSearch).not.toHaveBeenCalled();
+    });
+  });
+
+  /**
+   * Run one call through the contract and the real service against a stubbed `fetch` that answers
+   * every request with `upstream`, and return the parameters each request carried.
+   */
+  async function searchOnWire(
+    args: Record<string, unknown>,
+    upstream: object = { meta: { count: 0, per_page: 25, next_cursor: null }, results: [] },
+    status = 200,
+  ) {
+    const fetchMock = vi.fn((_input: unknown) =>
+      Promise.resolve(new Response(JSON.stringify(upstream), { status })),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const actual = await vi.importActual<typeof import('@/services/openalex/openalex-service.js')>(
+      '@/services/openalex/openalex-service.js',
+    );
+    actual.initOpenAlexService();
+    const service = actual.getOpenAlexService();
+    mockSearch.mockImplementation((...call: unknown[]) =>
+      service.search(...(call as [SearchParams, Context])),
+    );
+    const result = await runToolContract(searchEntitiesTool, args as never);
+    const structured = result.structuredContent as {
+      echo?: string;
+      error?: { data: { reason?: string; recovery?: { hint: string } }; message: string };
+      meta?: Record<string, unknown>;
+      notice?: string;
+      results?: Record<string, unknown>[];
+    };
+    return {
+      result,
+      structured,
+      text: textOf(result),
+      sent: fetchMock.mock.calls.map(([url]) =>
+        Object.fromEntries(new URL(String(url)).searchParams),
+      ),
+    };
+  }
+
+  /**
+   * OpenAlex reads a `!` that opens a search as NOT over the whole search, so a name such as the
+   * !Kung San came back as every record that does not match it. The forms themselves are tabled in
+   * `query-input.test.ts`; these cases prove what each one sends, and what both surfaces say.
+   * (gh #187)
+   */
+  describe('a query that opens with "!" (gh #187)', () => {
+    afterEach(() => vi.unstubAllGlobals());
+
+    const DROPPED =
+      'The `!` at the start of `query` was dropped: OpenAlex reads it as NOT and returns every record that does not match the rest.';
+    const READ_AS_NOT =
+      'OpenAlex reads the `!` at the start of `query` as NOT, so this search matches the records that do not match the rest of `query`.';
+    const MODES = [
+      ['keyword', 'search'],
+      ['exact', 'search.exact'],
+    ] as const;
+
+    it.each(MODES)(
+      '%s mode searches a name without its "!", and says so',
+      async (mode, parameter) => {
+        const { sent, structured, text } = await searchOnWire({
+          entity_type: 'works',
+          query: '!Kung San',
+          search_mode: mode,
+          filters: { publication_year: '2020' },
+        });
+
+        expect(sent).toHaveLength(1);
+        expect(sent[0]).toMatchObject({ [parameter]: 'Kung San', filter: 'publication_year:2020' });
+        expect(structured.echo).toContain('query="Kung San"');
+        expect(structured.notice).toContain(DROPPED);
+        expect(structured.notice).toContain('This searched `query="Kung San"`.');
+        expect(quotedNotice(text).quoted).toBe(structured.notice);
+        expect(text).toContain('query="Kung San"');
+      },
+    );
+
+    it.each(MODES)(
+      '%s mode sends a negated phrase as typed, and says it ran as NOT',
+      async (mode, parameter) => {
+        const { sent, structured, text } = await searchOnWire({
+          entity_type: 'works',
+          query: '!"Kung San" AND women',
+          search_mode: mode,
+        });
+
+        expect(sent.map((params) => params[parameter])).toEqual(['!"Kung San" AND women']);
+        expect(structured.echo).toContain('query="!\\"Kung San\\" AND women"');
+        expect(structured.notice).toContain(READ_AS_NOT);
+        expect(structured.notice).not.toContain(DROPPED);
+        expect(quotedNotice(text).quoted).toBe(structured.notice);
+      },
+    );
+
+    it.each(MODES)(
+      '%s mode fails a query with no text before any request',
+      async (mode, _parameter) => {
+        for (const query of ['!!!', '""', '!""', '"', ' ']) {
+          const { result, sent, structured, text } = await searchOnWire({
+            entity_type: 'authors',
+            query,
+            search_mode: mode,
+            filters: { has_orcid: 'true' },
+          });
+
+          expect(sent, query).toEqual([]);
+          expect(result.isError, query).toBe(true);
+          expect(structured.error?.data.reason, query).toBe('query_without_text');
+          expect(structured.error?.data.recovery?.hint).toBe(
+            'Put the text to search for in `query`, or omit `query` to list records by `filters` alone.',
+          );
+          expect(readMarkdown(text)).toContain(
+            'or omit `query` to list records by `filters` alone.',
+          );
+        }
+      },
+    );
+
+    it.each(MODES)(
+      '%s mode sends every other query as typed, with no word about "!"',
+      async (mode, parameter) => {
+        for (const query of ['...', '"!"', ' !Kung San', 'Kung !San', '"!Kung San"', 'NOT kung']) {
+          const { sent, structured } = await searchOnWire(
+            { entity_type: 'works', query, search_mode: mode },
+            {
+              meta: { count: 1, per_page: 25, next_cursor: null },
+              results: [{ id: 'https://openalex.org/W1', display_name: 'A' }],
+            },
+          );
+
+          expect(
+            sent.map((params) => params[parameter]),
+            query,
+          ).toEqual([query]);
+          expect(structured.notice, query).toBeUndefined();
+        }
+      },
+    );
+
+    it('leaves a semantic query as typed, with no word about "!"', async () => {
+      for (const query of ['!Kung San', '!"Kung San"', '!!!']) {
+        const { sent, structured } = await searchOnWire({
+          entity_type: 'works',
+          query,
+          search_mode: 'semantic',
+        });
+
+        expect(sent.map((params) => params['search.semantic'])).toEqual([query]);
+        expect(structured.echo).toContain(`query=${JSON.stringify(query)}`);
+        expect(structured.notice).not.toContain('NOT');
+      }
+    });
+
+    it('says nothing about "!" on an id lookup, which reads no query', async () => {
+      for (const query of ['!Kung San', '!"Kung San"', '!!!']) {
+        const { result, sent, structured } = await searchOnWire(
+          { entity_type: 'works', id: 'W2741809807', query },
+          { id: 'https://openalex.org/W2741809807', display_name: 'The state of OA' },
+        );
+
+        expect(result.isError, query).toBeFalsy();
+        expect(Object.keys(sent[0] ?? {})).toEqual(['select']);
+        expect(structured.notice).toContain('query was not applied');
+        expect(structured.notice).not.toContain('NOT');
+      }
+    });
+
+    it('still negates a filter value that opens with "!"', async () => {
+      const { sent, structured } = await searchOnWire({
+        entity_type: 'works',
+        filters: { 'title.search': '!kung' },
+      });
+
+      expect(sent[0]?.filter).toBe('title.search:!kung');
+      expect(structured.notice).not.toContain('NOT');
+    });
+  });
+
+  /**
+   * `rerank` doubles the price of a search, so it goes out only when the caller set it, and a
+   * combination OpenAlex refuses fails before a request. The pages are trimmed from live answers to
+   * `does remote work reduce employee productivity` at 60 a page, 2026-12-29. (gh #194)
+   */
+  describe('rerank (gh #194)', () => {
+    beforeEach(() => {
+      Object.assign(mockConfig, { selectStringInput: true });
+    });
+    afterEach(() => {
+      Object.assign(mockConfig, { selectStringInput: undefined });
+      vi.unstubAllGlobals();
+    });
+
+    const QUESTION = 'does remote work reduce employee productivity';
+    const search = { entity_type: 'works', query: QUESTION, rerank: true };
+    const RERANKED = {
+      meta: {
+        count: 158_263,
+        db_response_time_ms: 14,
+        page: null,
+        per_page: 60,
+        next_cursor: 'rr.eyJvIjogNjB9',
+        groups_count: null,
+        reranked: true,
+        cost_usd: 0.002,
+      },
+      results: [
+        {
+          id: 'https://openalex.org/W7219459930',
+          display_name: 'The impact of remote work on employee productivity',
+          rerank_score: 0.96,
+        },
+        {
+          id: 'https://openalex.org/W4323046686',
+          display_name:
+            'The Impact of Work-from-Home on Employee Performance and Productivity: A Systematic Review',
+          rerank_score: 0.95,
+        },
+      ],
+    };
+    /** Results 99 to 102: OpenAlex marks the page reranked, and scores only the first 100. */
+    const CROSSING = {
+      meta: { ...RERANKED.meta, next_cursor: 'Ils0MC4zMzQzNjJd' },
+      results: [
+        {
+          id: 'https://openalex.org/W7204440878',
+          display_name: 'IMPACT OF WORK-LIFE BALANCE ON EMPLOYEE JOB SATISFACTION',
+          rerank_score: 0.08,
+        },
+        {
+          id: 'https://openalex.org/W4206799606',
+          display_name:
+            'Working from Home: Unraveling the Employment Law Implications of the Remote Office',
+          rerank_score: 0.07,
+        },
+        {
+          id: 'https://openalex.org/W4311104037',
+          display_name:
+            'Telework Implications on Work-Life Balance, Productivity, and Health of Different Generations of Romanian Employees',
+        },
+      ],
+    };
+    const PAST_WINDOW = {
+      meta: {
+        ...RERANKED.meta,
+        count: 158_214,
+        next_cursor: 'IlszNy45ODY3Ml0=',
+        reranked: false,
+        rerank_reason: 'past_window',
+        cost_usd: 0.001,
+      },
+      results: [
+        {
+          id: 'https://openalex.org/W4402864109',
+          display_name: 'Working Remotely? Selection, Treatment, and the Market for Remote Work',
+        },
+      ],
+    };
+    const DEFAULT_WORKS_SELECT =
+      'id,display_name,doi,publication_year,type,cited_by_count,is_retracted,is_pulled,pull_notice_works,open_access,primary_topic,primary_location,best_oa_location';
+
+    it.each([
+      ['left out', {}],
+      ['false', { rerank: false }],
+    ])('%s: nothing of it is sent, echoed, or returned', async (_label, extra) => {
+      const { sent, structured, text } = await searchOnWire(
+        { entity_type: 'works', query: QUESTION, ...extra },
+        {
+          meta: { count: 1, per_page: 25, next_cursor: null },
+          results: [{ id: 'https://openalex.org/W1', display_name: 'One' }],
+        },
+      );
+
+      expect(sent).toEqual([
+        { search: QUESTION, select: DEFAULT_WORKS_SELECT, per_page: '25', cursor: '*' },
+      ]);
+      expect(structured).toEqual({
+        meta: { count: 1, per_page: 25, next_cursor: null },
+        results: [{ id: 'https://openalex.org/W1', display_name: 'One' }],
+        echo: `entity_type=works | query="${QUESTION}"`,
+        totalCount: 1,
+      });
+      expect(text).not.toMatch(/rerank/i);
+    });
+
+    it('sends it once, and shows each score and meta.reranked on both surfaces', async () => {
+      const { sent, structured, text } = await searchOnWire(search, RERANKED);
+
+      expect(sent).toEqual([
+        {
+          search: QUESTION,
+          rerank: 'true',
+          select: `${DEFAULT_WORKS_SELECT},rerank_score`,
+          per_page: '25',
+          cursor: '*',
+        },
+      ]);
+      expect(structured.echo).toBe(`entity_type=works | query="${QUESTION}" | rerank=true`);
+      expect(structured.meta).toEqual({
+        count: 158_263,
+        per_page: 60,
+        next_cursor: 'rr.eyJvIjogNjB9',
+        reranked: true,
+      });
+      expect(structured.results?.map((record) => record.rerank_score)).toEqual([0.96, 0.95]);
+      expect(structured.notice).toBeUndefined();
+      expect(text).toContain('**Reranked:** true');
+      expect(readMarkdown(text)).toMatch(/Rerank Score: 0\.96[\s\S]*Rerank Score: 0\.95/);
+      expect(text).toContain('rerank=true');
+    });
+
+    it.each([
+      ['a list of its own', ['doi'], 'id,display_name,doi,rerank_score'],
+      ['a list naming the score', ['rerank_score', 'doi'], 'id,display_name,rerank_score,doi'],
+      ['a comma-joined string', 'doi,year', 'id,display_name,doi,publication_year,rerank_score'],
+      ['a comma-joined string naming it', 'rerank_score,doi', 'id,display_name,rerank_score,doi'],
+      ['every field', ['*'], undefined],
+    ])('selects rerank_score beside %s', async (_label, select, sentSelect) => {
+      const { sent, structured } = await searchOnWire({ ...search, select }, RERANKED);
+
+      expect(sent.map((params) => params.select)).toEqual([sentSelect]);
+      expect(structured.results?.map((record) => record.rerank_score)).toEqual([0.96, 0.95]);
+      expect(structured.notice ?? '').not.toContain('reranked');
+    });
+
+    it.each([
+      ['exact mode', { query: QUESTION, search_mode: 'exact' }, { 'search.exact': QUESTION }],
+      [
+        'a .search filter alone',
+        { filters: { 'title_and_abstract.search': QUESTION } },
+        { filter: `title_and_abstract.search:${QUESTION}` },
+      ],
+      [
+        'a .search.exact filter alone',
+        { filters: { 'title.search.exact': 'telework', is_oa: 'true' } },
+        { filter: 'title.search.exact:telework,is_oa:true' },
+      ],
+      [
+        'a name without its "!"',
+        { query: '!Kung San', filters: { publication_year: '2020' } },
+        { search: 'Kung San', filter: 'publication_year:2020' },
+      ],
+      [
+        'an oversized page',
+        { query: QUESTION, per_page: 500 },
+        { search: QUESTION, per_page: '100' },
+      ],
+      ['the whole corpus', { query: QUESTION, corpus: 'all' }, { search: QUESTION, corpus: 'all' }],
+    ])('reranks %s', async (_label, args, expected) => {
+      const { result, sent } = await searchOnWire(
+        { entity_type: 'works', rerank: true, ...args },
+        RERANKED,
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(sent).toHaveLength(1);
+      expect(sent[0]).toMatchObject({ ...expected, rerank: 'true' });
+    });
+
+    it.each(['-relevance_score', 'relevance_score', ' -relevance_score ', 'relevance_score:desc'])(
+      'accepts sort %j, which is the order it reranks',
+      async (sort) => {
+        const { sent } = await searchOnWire({ ...search, sort }, RERANKED);
+        expect(sent).toEqual([
+          expect.objectContaining({ rerank: 'true', sort: 'relevance_score:desc' }),
+        ]);
+      },
+    );
+
+    it.each([
+      ['rerank_with_sort', { sort: '-cited_by_count' }, 'sort'],
+      ['rerank_with_sort', { sort: '-relevance_score,-publication_date' }, 'sort'],
+      ['rerank_with_sort', { sort: 'relevance_score:asc' }, 'sort'],
+      ['rerank_with_sample', { sample: 10 }, 'sample'],
+      ['rerank_with_semantic', { search_mode: 'semantic' }, 'search_mode'],
+      ['rerank_without_search', { query: undefined }, 'query'],
+      ['rerank_without_search', { query: undefined, filters: { is_oa: 'true' } }, 'query'],
+    ] as const)('fails as %s for %j before any request', async (reason, extra, input) => {
+      const { result, sent, structured, text } = await searchOnWire(
+        JSON.parse(JSON.stringify({ ...search, ...extra })),
+        RERANKED,
+      );
+      const declared = searchEntitiesTool.errors?.find((entry) => entry.reason === reason);
+
+      expect(sent).toEqual([]);
+      expect(result.isError).toBe(true);
+      expect(structured.error?.data.reason).toBe(reason);
+      expect(structured.error?.data.recovery?.hint).toBe(declared?.recovery);
+      expect(structured.error?.message).toContain(input);
+      expect(declared?.recovery).toContain(input);
+      expect(declared?.recovery).toContain('drop `rerank`');
+      expect(readMarkdown(text)).toContain(declared?.recovery);
+    });
+
+    it('fails as works_only_input on another entity type, and only when it is true', async () => {
+      const refused = await searchOnWire({
+        entity_type: 'authors',
+        query: 'jennifer doudna',
+        rerank: true,
+        corpus: 'all',
+      });
+      expect(refused.sent).toEqual([]);
+      expect(refused.structured.error).toMatchObject({
+        message: '`corpus`, `rerank` apply to works lists only — entity_type is "authors".',
+        data: { reason: 'works_only_input', inputs: ['corpus', 'rerank'] },
+      });
+
+      const plain = await searchOnWire({
+        entity_type: 'authors',
+        query: 'jennifer doudna',
+        rerank: false,
+      });
+      expect(plain.result.isError).toBeFalsy();
+      expect(plain.sent[0]).not.toHaveProperty('rerank');
+    });
+
+    it('is not sent on an id lookup, whose notice names it', async () => {
+      const { sent, structured } = await searchOnWire(
+        { entity_type: 'works', id: 'W2741809807', rerank: true, sort: '-cited_by_count' },
+        { id: 'https://openalex.org/W2741809807', display_name: 'The state of OA' },
+      );
+
+      expect(sent).toEqual([{ select: DEFAULT_WORKS_SELECT }]);
+      expect(structured.echo).toBe('entity_type=works | id="W2741809807"');
+      expect(structured.notice).toBe(
+        '`id` takes precedence — sort, rerank were not applied, and the record below is the entity at that ID regardless of them. Drop `id` to run them as a search.',
+      );
+      expect(structured.meta).not.toHaveProperty('reranked');
+    });
+
+    it('counts the records past result 100 on the page that crosses it', async () => {
+      const { sent, structured, text } = await searchOnWire(
+        { ...search, per_page: 60, cursor: 'rr.eyJvIjogNjB9' },
+        CROSSING,
+      );
+
+      expect(sent[0]).toMatchObject({ rerank: 'true', cursor: 'rr.eyJvIjogNjB9', per_page: '60' });
+      expect(structured.meta).toMatchObject({ reranked: true });
+      expect(structured.notice).toBe(
+        'OpenAlex reranks only the first 100 results of a search, so the records here with no `rerank_score` (1 of 3) were not reranked and follow in the normal relevance order.',
+      );
+      expect(quotedNotice(text).quoted).toBe(structured.notice);
+    });
+
+    it('says a page past result 100 was not reranked, and why', async () => {
+      const { structured, text } = await searchOnWire(
+        { ...search, per_page: 60, cursor: 'Ils0MC4zMzQzNjJd' },
+        PAST_WINDOW,
+      );
+
+      expect(structured.meta).toMatchObject({ reranked: false, rerank_reason: 'past_window' });
+      expect(structured.notice).toBe(
+        'OpenAlex did not rerank this page (`past_window`): it is past result 100, the last one OpenAlex reranks, or its `cursor` came from a page fetched without `rerank`. Its records are in the normal relevance order and carry no `rerank_score`.',
+      );
+      expect(quotedNotice(text).quoted).toBe(structured.notice);
+      expect(readMarkdown(text)).toContain('Reranked: false — past_window');
+    });
+
+    it('passes on a reason it does not know, as given', async () => {
+      const { structured, text } = await searchOnWire(search, {
+        ...PAST_WINDOW,
+        meta: { ...PAST_WINDOW.meta, rerank_reason: 'model_*busy*' },
+      });
+
+      expect(structured.meta).toMatchObject({ reranked: false, rerank_reason: 'model_*busy*' });
+      expect(readMarkdown(structured.notice ?? '')).toBe(
+        'OpenAlex did not rerank this page and gave the reason "model_*busy*". Its records are in the normal relevance order and carry no rerank_score.',
+      );
+      expect(readMarkdown(text)).toContain('Reranked: false — model_*busy*');
+    });
+
+    it('gives only the no-match notice when a reranked search finds nothing', async () => {
+      const { structured } = await searchOnWire(search, {
+        meta: { ...RERANKED.meta, count: 0, next_cursor: null },
+        results: [],
+      });
+      expect(structured.notice).toMatch(/^No matches for .*rerank=true\. Try broadening/);
+    });
+
+    it('passes on meta.reranked for a reranked cursor sent without rerank, asking for none', async () => {
+      const { sent, structured } = await searchOnWire(
+        { entity_type: 'works', query: QUESTION, select: ['id'], cursor: 'rr.eyJvIjogNjB9' },
+        { ...RERANKED, results: [{ id: 'https://openalex.org/W1', display_name: 'One' }] },
+      );
+      expect(sent[0]).not.toHaveProperty('rerank');
+      expect(sent[0]?.select).toBe('id,display_name');
+      expect(structured.meta).toMatchObject({ reranked: true });
+      expect(structured.notice).toBeUndefined();
+    });
+
+    it('is off by default, and says what it costs, what it needs, and that a cursor drops it', () => {
+      const { cursor, id, rerank, sort } = searchEntitiesTool.input.shape;
+      const { properties } = z.toJSONSchema(searchEntitiesTool.input, { io: 'input' });
+      expect(properties?.rerank).toMatchObject({ type: 'boolean', default: false });
+      expect(rerank.description).toContain('$0.002 instead of $0.001');
+      expect(rerank.description).toContain('send it on every page');
+      expect(cursor.description).toContain('`include_parts`, or `rerank`');
+      expect(id.description).toContain('`rerank`');
+      expect(sort.description).toContain('With `rerank`, only "-relevance_score" alone');
+      expect(searchEntitiesTool.enrichment?.echo.description).toContain('rerank');
+    });
+
+    it('passes on the message of a refusal it cannot foresee', async () => {
+      const message =
+        'rerank=true needs a search (search=, search.title_abstract_keywords=, or a .search filter).';
+      const { sent, structured } = await searchOnWire(
+        { entity_type: 'works', filters: { 'title.search': '!telework' }, rerank: true },
+        { error: 'Invalid query parameters error.', message },
+        400,
+      );
+      expect(sent).toHaveLength(1);
+      expect(structured.error).toMatchObject({
+        message,
+        data: { reason: 'upstream_invalid_params_other' },
+      });
     });
   });
 

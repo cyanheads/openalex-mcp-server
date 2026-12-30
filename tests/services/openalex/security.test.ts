@@ -1313,6 +1313,17 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
       'sent',
     ],
     ['OR-joined ROR URLs', (n) => ['ror', build('http://ror.org/021nxhr62|', n)], 1_250, 'sent'],
+    // Bare RORs, each written as its URL (gh #185).
+    ['OR-joined bare RORs', (n) => ['ror', build('021nxhr62|', n)], 1_250, 'sent'],
+    ['AND-joined negated bare RORs', (n) => ['ids.ror', build('!021NXHR62+', n)], 1_250, 'sent'],
+    ['a digit run on a ROR key', (n) => ['ids.ror', '0'.repeat(n)], 5_000, 'sent'],
+    [
+      'a slash run after a bare ROR',
+      (n) => ['ids.ror', `021nxhr62${'/'.repeat(n)}`],
+      1_250,
+      'sent',
+    ],
+    ['line breaks between bare RORs', (n) => ['ror', build('021nxhr62\r\n', n)], 1_250, 'sent'],
     [
       'AND-joined negated ORCID URLs',
       (n) => ['orcid', build('!http://orcid.org/0000-0002-1825-0097+', n)],
@@ -1380,6 +1391,26 @@ describe('Security — filter clauses are rewritten in linear time (gh #107, #10
     [
       'a long rejected country',
       (n) => ['country_code', 'a'.repeat(n)],
+      1_250,
+      'invalid_country_code',
+    ],
+    // Collection IDs, each read whole (gh #189).
+    ['a long collection ID', (n) => ['country_code', `col_${'A'.repeat(n)}`], 1_250, 'sent'],
+    [
+      'OR-joined collection IDs',
+      (n) => ['country_code', Array.from({ length: Math.ceil(n / 7) }, () => 'col_A1').join('|')],
+      1_250,
+      'sent',
+    ],
+    [
+      'a collection ID that never ends',
+      (n) => ['country_code', `col_${'1'.repeat(n)}-`],
+      5_000,
+      'invalid_country_code',
+    ],
+    [
+      'repeated collection prefixes',
+      (n) => ['country_code', build('col_', n)],
       1_250,
       'invalid_country_code',
     ],
@@ -1784,7 +1815,7 @@ describe('Security — a plan-gated filter or sort is named in linear time (gh #
     'planGatedMessage: %s',
     { timeout: 60_000 },
     async (_label, make, from) => {
-      const { planGatedMessage } = await import('@/services/openalex/openalex-service.js');
+      const { planGatedMessage } = await import('@/services/openalex/request-errors.js');
       expectLinearCpuTime(from, (size) => cpuMsPerCall(planGatedMessage, make(size)));
     },
   );
@@ -1807,7 +1838,7 @@ describe('Security — request paths parse in linear time (gh #139, #140)', () =
   ];
 
   it.each(PATH_SHAPES)('parseRequestPath: %s', { timeout: 60_000 }, async (_label, make) => {
-    const { parseRequestPath } = await import('@/services/openalex/openalex-service.js');
+    const { parseRequestPath } = await import('@/services/openalex/request-errors.js');
     expectLinearCpuTime(5_000, (size) => cpuMsPerCall(parseRequestPath, make(size)));
   });
 });
@@ -2871,6 +2902,62 @@ describe('Security — numeric ranges and filters records run in linear time (gh
       });
     },
   );
+});
+
+/**
+ * `readSearchText` scans every keyword and exact `query`, caller text of any length, and repeats
+ * what it sends in a notice, so each run its patterns can extend is timed with
+ * `expectLinearCpuTime`: openers with nothing after them, and one opener before a long run. (gh #187)
+ */
+describe('Security — a leading "!" in a query is read in linear time (gh #187)', () => {
+  const SHAPES: [string, (size: number) => string, 'dropped' | 'kept' | 'no text'][] = [
+    ['a run of "!"', (n) => '!'.repeat(n), 'no text'],
+    ['a run of "!" before text', (n) => `${'!'.repeat(n)}x`, 'dropped'],
+    ['quote marks that never pair with text', (n) => `!${build('"" ', n)}`, 'no text'],
+    ['quote marks, then text', (n) => `!${build('"" ', n)}x`, 'kept'],
+    ['spaces that reach no phrase', (n) => `!${' '.repeat(n)}x`, 'dropped'],
+    ['one unclosed parenthesis', (n) => `!(${'a '.repeat(n / 2)}`, 'kept'],
+    ['backticks the notice fences', (n) => `!x${build('` ', n)}`, 'dropped'],
+    ['one long line ending in a break', (n) => `!${build('kung ', n)}\n`, 'dropped'],
+    ['breaks throughout', (n) => `!${build(' \r\n', n)}`, 'no text'],
+  ];
+
+  it.each(SHAPES)('readSearchText: %s', { timeout: 0 }, async (_label, make, outcome) => {
+    const { readSearchText } = await import('@/mcp-server/tools/query-input.js');
+    const query = make(5_000);
+    const read = readSearchText(query);
+    expect(read === undefined ? 'no text' : read.query === query ? 'kept' : 'dropped').toBe(
+      outcome,
+    );
+    expectLinearCpuTime(1_250, (size) => cpuMsPerCall(readSearchText, make(size)));
+  });
+});
+
+/**
+ * `droppedWildcardNotice` scans every keyword `query` and stemmed `.search` value of an answered
+ * works search, and names the words it finds, so each run its patterns can extend is timed: letters
+ * that never reach a `*`, quotes and emphasis marks that never close, and words that all match.
+ */
+describe('Security — wildcards in a searched text are read in linear time', () => {
+  const SHAPES: [string, (size: number) => string, 'named' | 'none'][] = [
+    ['a run of letters', (n) => 'a'.repeat(n), 'none'],
+    ['a run of letters, then a wildcard', (n) => `${'a'.repeat(n)}*`, 'named'],
+    ['distinct wildcard words', (n) => build('abc* wom?n ', n), 'named'],
+    ['one unclosed quote before a long run', (n) => `"${build('abcd ', n)}`, 'none'],
+    ['quotes that pair', (n) => build('"abc*" ', n), 'none'],
+    ['emphasis marks that never close', (n) => build('* ', n), 'none'],
+    ['one opening mark before a long run', (n) => `*${build('abcd ', n)}`, 'none'],
+    ['question marks with nothing after', (n) => build('a? ', n), 'none'],
+    ['one long line ending in a break', (n) => `${build('abcd ', n)}\n`, 'none'],
+    ['breaks throughout', (n) => build(' \r\n', n), 'none'],
+  ];
+
+  it.each(SHAPES)('droppedWildcardNotice: %s', { timeout: 0 }, async (_label, make, outcome) => {
+    const { droppedWildcardNotice } = await import('@/mcp-server/tools/search-texts.js');
+    const read = (query: string) => droppedWildcardNotice({ entityType: 'works', query });
+    expect(read(make(5_000)) === undefined ? 'none' : 'named').toBe(outcome);
+    expectLinearCpuTime(1_250, (size) => cpuMsPerCall(read, make(size)));
+  });
 });
 
 /**

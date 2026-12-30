@@ -837,6 +837,75 @@ describe('record pages (gh #131)', () => {
   });
 
   /**
+   * A page OpenAlex said it reranked, or did not, says so under the count header; the ceiling
+   * measures that line, each `rerank_score`, and the notice with the rest of the page. (gh #194)
+   */
+  describe('reranked pages (gh #194)', () => {
+    const page = {
+      meta: { count: 1, per_page: 25, next_cursor: 'c2' },
+      results: [{ id: 'https://openalex.org/W1', display_name: 'One' }],
+    };
+    const HEADER = '**1 result(s) — 25 per page** — next cursor: `c2`';
+    const RECORD = '### One\n**ID:** https://openalex.org/W1';
+
+    it.each([
+      [{}, `${HEADER}\n\n${RECORD}`],
+      [{ reranked: true }, `${HEADER}\n\n**Reranked:** true\n\n${RECORD}`],
+      [{ reranked: false }, `${HEADER}\n\n**Reranked:** false\n\n${RECORD}`],
+      [
+        { reranked: false, rerank_reason: 'busy' },
+        `${HEADER}\n\n**Reranked:** false — busy\n\n${RECORD}`,
+      ],
+    ])('renders meta %j', (meta, expected) => {
+      const [block] = formatRecordPage({ ...page, meta: { ...page.meta, ...meta } }, 'result(s)');
+      expect(block?.text).toBe(expected);
+    });
+
+    it.each([
+      ['reranked in part', { reranked: true }],
+      ['not reranked', { reranked: false, rerank_reason: 'past_window' }],
+    ])(
+      'returns a page %s at exactly the ceiling, and refuses one a byte over',
+      async (_label, meta) => {
+        const serve = (bytes: number) =>
+          mockSearch.mockResolvedValue({
+            meta: { count: 1, per_page: 1, next_cursor: null, ...meta },
+            results: [padded(1, bytes)],
+          });
+        const list = () =>
+          runToolContract(searchEntitiesTool, {
+            entity_type: 'works',
+            query: 'kelp',
+            rerank: true,
+            select: ['note'],
+            per_page: 1,
+          });
+
+        serve(1_000);
+        const probe = await list();
+        expect((probe.structuredContent as { notice?: string }).notice).toContain('`rerank_score`');
+        const probeBytes = surfaces(probe);
+        const headroom =
+          RESPONSE_CEILING_BYTES -
+          BUDGET_FIELD_ALLOWANCE_BYTES -
+          Math.max(probeBytes.structured, probeBytes.text);
+
+        serve(1_000 + headroom);
+        expect((await list()).isError).toBeFalsy();
+
+        serve(1_001 + headroom);
+        const over = await list();
+        expect(over.isError).toBe(true);
+        const data = errorData(over);
+        expect(data).toMatchObject({ reason: 'response_too_large' });
+        expect(Math.max(data.structuredBytes as number, data.textBytes as number)).toBe(
+          RESPONSE_CEILING_BYTES + 1,
+        );
+      },
+    );
+  });
+
+  /**
    * A list page's `meta.merged_ids` renders under the count header, and the ceiling measures it
    * on both surfaces like the rest of the page. (gh #155)
    */
@@ -905,6 +974,38 @@ describe('record pages (gh #131)', () => {
       expect(Math.max(data.structuredBytes as number, data.textBytes as number)).toBe(
         RESPONSE_CEILING_BYTES + 1,
       );
+    });
+  });
+
+  describe('timed-out pages (gh #186)', () => {
+    const LINE =
+      '**Timed out:** true — OpenAlex stopped this query after 5 seconds, so this answer is partial.';
+    const merged_ids = [
+      { id: 'https://openalex.org/W10', merge_into_id: 'https://openalex.org/W11' },
+    ];
+    const page = {
+      meta: { count: 130, per_page: 100, next_cursor: 'c2', timed_out: true as const },
+      results: [{ id: 'https://openalex.org/W1', display_name: 'One' }],
+    };
+
+    it('says so under the count header, ahead of the merged IDs and the records', () => {
+      expect(formatRecordPage(page, 'edge(s)')[0]?.text).toBe(
+        `**130 edge(s) — 100 per page** — next cursor: \`c2\`\n\n${LINE}\n\n### One\n**ID:** https://openalex.org/W1`,
+      );
+      expect(
+        formatRecordPage({ ...page, meta: { ...page.meta, merged_ids } }, 'edge(s)')[0]?.text,
+      ).toBe(
+        `**130 edge(s) — 100 per page** — next cursor: \`c2\`\n\n${LINE}\n\n**Merged IDs:** https://openalex.org/W10 merged into https://openalex.org/W11\n\n### One\n**ID:** https://openalex.org/W1`,
+      );
+    });
+
+    it('says so on a page with no records', () => {
+      expect(
+        formatRecordPage(
+          { meta: { count: 0, per_page: 25, next_cursor: null, timed_out: true }, results: [] },
+          'result(s)',
+        )[0]?.text,
+      ).toBe(`**0 result(s) — 25 per page**\n\n${LINE}`);
     });
   });
 });

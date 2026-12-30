@@ -7,14 +7,11 @@
 /**
  * What a tool call spent against the OpenAlex daily budget, and what is left.
  *
- * OpenAlex bills usage in dollars against a daily allowance (roughly $0.10/day anonymous,
- * $1/day with a free account key) that refills at midnight UTC. It reports the accounting
- * on every successful response's headers. `X-RateLimit-Remaining` is a *credit* count
- * against a separate 1000-credit ceiling — proportional to the dollar figure and therefore
- * redundant — so only the `-USD` headers are carried here. `X-RateLimit-Onetime-Remaining`
- * is excluded on the same grounds and one more: it carries no unit, and OpenAlex documents
- * neither the header nor any matching field on its `/rate-limit` endpoint, so there is no
- * way to say what a caller could spend it on.
+ * OpenAlex bills usage in dollars against a daily allowance ($0.10 anonymous, $1 with a free
+ * account key) that refills once a day, at a time fixed for the key's account or, with no key,
+ * for the network. It reports the accounting on every successful response's headers.
+ * `X-RateLimit-Remaining` and `X-RateLimit-Onetime-Remaining` count the same daily and prepaid
+ * balances in credits of $0.0001, so only the `-USD` headers are carried here.
  */
 export interface UpstreamBudget {
   /** USD this call spent, summed over every upstream request it issued. */

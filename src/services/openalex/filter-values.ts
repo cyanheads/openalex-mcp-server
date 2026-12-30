@@ -1,12 +1,12 @@
 /**
  * @fileoverview A filter value in the form OpenAlex reads: country and `language` values
  * converted to the codes OpenAlex stores; an ORCID, ROR, DOI, or PubMed URL in the one spelling
- * its key matches; a value with spaces or a comma on a key OpenAlex matches as whole text — a
- * name, city, region, raw affiliation string, raw work type, award number or scheme, award
- * investigator's country, or `biblio` field — double-quoted, so its spaces and commas stay part of
- * it, as is a value with a comma on an award investigator's name or institution; and the AND
- * operator — a `+`, or on a key where words mean AND, a space between them — sent as the AND it
- * spells. Values that are text rather than filter syntax keep their `+` literal: free-text search
+ * its key matches, and a bare ROR as that URL; a value with spaces or a comma on a key OpenAlex
+ * matches as whole text — a name, city, region, raw affiliation string, raw work type, award number
+ * or scheme, award investigator's country, or `biblio` field — double-quoted, so its spaces and
+ * commas stay part of it, as is a value with a comma on an award investigator's name or institution;
+ * and the AND operator — a `+`, or on a key where words mean AND, a space between them — sent as the
+ * AND it spells. Values that are text rather than filter syntax keep their `+` literal: free-text search
  * phrases, DOIs, dates, URLs, exactly matched names, `biblio` fields, award numbers and schemes,
  * and any value the caller wrapped in quotes. A value that puts an AND operator beside a `|` (OR)
  * fails, since OpenAlex splits on `|` first and drops every alternative that ANDs more than one
@@ -22,7 +22,12 @@
 
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 
-import { type IdentifierUrl, readIdentifierUrl, readWikidataId } from './identifier-url.js';
+import {
+  type IdentifierUrl,
+  isBareRor,
+  readIdentifierUrl,
+  readWikidataId,
+} from './identifier-url.js';
 import isoCodes from './iso-codes.json' with { type: 'json' };
 
 /**
@@ -182,7 +187,7 @@ const FREE_TEXT_SEARCH_KEY = /\.search(?:\.|$)/;
  * filter syntax. `quotedCommaValue()` sends such a value holding a comma double-quoted, so the
  * comma stays part of the phrase, and `upstreamFilterValue()` keeps its `+` literal.
  */
-function isFreeTextSearchKey(key: string): boolean {
+export function isFreeTextSearchKey(key: string): boolean {
   return FREE_TEXT_SEARCH_KEY.test(key);
 }
 
@@ -379,27 +384,58 @@ export function quotedCommaValue(key: string, value: string): string | undefined
 }
 
 /**
+ * An OpenAlex collection ID as OpenAlex reads one. It is case-sensitive: `COL_…` is read as a
+ * country code, and an ID in another case names another collection.
+ */
+const COLLECTION_ID = /^col_[A-Za-z0-9]+$/;
+
+/**
+ * OpenAlex's public collections of countries, each name before its ID, as every recovery that offers
+ * one lists them (`GET /collections?filter=access:public`, 2026-12-29). The income groups are the
+ * World Bank's, and the regions the UN's (M49).
+ */
+export const PUBLIC_COUNTRY_GROUPS =
+  'EU27 col_LV29j8URoX, OECD col_WrLDEu2hj4, high income col_2CFt5cQgLh, upper-middle income col_UR9CThUB32, lower-middle income col_GsJkKYB59g, low income col_WXiZS2Kp4u, Africa col_9efrGJ3bc9, Americas col_2oHXPDj8kP, Latin America and the Caribbean col_WzKmMjhM92, Asia col_iHPNsaFk5D, Europe col_fYwE5vyVuM, Oceania col_m5Rvr345BN';
+
+/**
+ * The alpha-2 code of the country `text` names by one of its codes or its English name, or undefined
+ * when it names none. Two letters are returned as the code they would be, whether or not a country
+ * has it.
+ */
+export function countryCodeOf(text: string): string | undefined {
+  if (TWO_LETTERS.test(text)) return text.toUpperCase() === 'UK' ? 'GB' : text.toUpperCase();
+  return (
+    COUNTRY_BY_ALPHA3.get(text.toUpperCase()) ??
+    COUNTRY_BY_NUMERIC.get(text) ??
+    COUNTRY_BY_NAME.get(text.toLowerCase())
+  );
+}
+
+/**
  * One country segment as OpenAlex stores it: an alpha-3 code, numeric code, or English name —
  * ISO's, or the one OpenAlex displays for the country (`Russia`, `Ivory Coast`) — becomes its
  * alpha-2 code, and `UK` becomes `GB` (ISO 3166-1 reserves it for the United Kingdom). Two- and
  * three-letter segments it does not map, `null`, empty segments, and the
  * `countries/DE` path forms are sent as given — stored values include non-ISO two-letter codes
- * (`XK`), MARC three-letter codes (`NYU`), and alpha-3 tags reachable only by path. Anything
- * else cannot be a country code and matches nothing, so it fails here — a segment holding a space
- * included, since a space is part of a name (`South Korea`) and never separates two codes
+ * (`XK`), MARC three-letter codes (`NYU`), and alpha-3 tags reachable only by path. So is the ID of
+ * a collection of countries, even on the three keys that take none, where OpenAlex's own refusal
+ * says so: one of them is `country_code` on funders, and a key here is not read by entity type.
+ * Anything else cannot be a country code and matches nothing, so it fails here — a segment holding a
+ * space included, since a space is part of a name (`South Korea`) and never separates two codes
  * (`DE US`), and the message says so.
  */
 function countrySegment(segment: string, key: string): string {
   if (segment === '' || segment === 'null' || segment.includes('/')) return segment;
+  if (COLLECTION_ID.test(segment)) return segment;
   if (TWO_LETTERS.test(segment)) return segment.toUpperCase() === 'UK' ? 'GB' : segment;
   if (THREE_LETTERS.test(segment)) return COUNTRY_BY_ALPHA3.get(segment.toUpperCase()) ?? segment;
-  const code = COUNTRY_BY_NUMERIC.get(segment) ?? COUNTRY_BY_NAME.get(segment.toLowerCase());
+  const code = countryCodeOf(segment);
   if (code !== undefined) return code;
   const spaced = segment.includes(' ')
     ? ' A space is part of a country name ("South Korea"), never a separator: join codes with "|" for OR or "+" for AND.'
     : '';
   throw validationError(
-    `Filter ${quoteCallerText(key)} value ${quoteCallerText(segment)} is not a country code. Country filters take ISO 3166-1 alpha-2 codes such as "DE"; an alpha-3 code ("DEU"), a numeric code ("276"), or an English country name ("Germany") is converted to one, and "null" matches records with no country.${spaced}`,
+    `Filter ${quoteCallerText(key)} value ${quoteCallerText(segment)} is not a country code. Country filters take ISO 3166-1 alpha-2 codes such as "DE"; an alpha-3 code ("DEU"), a numeric code ("276"), or an English country name ("Germany") is converted to one, and "null" matches records with no country. The ID of an OpenAlex collection of countries, its case kept ("col_LV29j8URoX" is the EU27), matches any country in it, except on publishers \`country_codes\`, funders \`country_code\`, and awards \`recipient_countries.country_code\`.${spaced}`,
     { reason: 'invalid_country_code', filterKey: key, segment },
   );
 }
@@ -636,8 +672,10 @@ function numericAlternative(key: string, value: string, alternative: string): st
 
 /**
  * The (hyphen-normalized) filter keys OpenAlex matches against one stored spelling of an
- * identifier URL, each with the identifier it holds: any other spelling gets HTTP 200 and matches
- * nothing. The keys that read every spelling are left out, so their values go out as given:
+ * identifier URL, each with the identifier it holds: any other spelling of the URL gets HTTP 200
+ * and matches nothing. A bare ID matches on every key but the `URL_ONLY_ROR_KEYS`, and a ROR on
+ * `recipients.ror` in lower case alone, so a bare ROR goes out as its URL on every ROR key here.
+ * The keys that read every spelling are left out, so their values go out as given:
  * `pmcid` and `ids.pmcid` on works, `ids.doi` on funders, and `funder.doi`, `funder.ror`,
  * `institution_awarded.ror`, and `lead_investigator.orcid` on awards. So is `awards.doi` on works,
  * which no work holds a value under.
@@ -659,6 +697,23 @@ const IDENTIFIER_FILTER_KEYS: ReadonlyMap<string, IdentifierUrl['scheme']> = new
   ['ids.pmid', 'pmid'],
   ['pmid', 'pmid'],
 ]);
+
+/**
+ * The (hyphen-normalized) ROR keys OpenAlex compares with the whole stored URL, so a bare ID there
+ * matches nothing, each with the filter that takes the same entities by OpenAlex ID.
+ */
+const URL_ONLY_ROR_KEYS: ReadonlyMap<string, string> = new Map([
+  ['ids.ror', 'openalex'],
+  ['last_known_institutions.ror', 'last_known_institutions.id'],
+]);
+
+/**
+ * The ROR keys on which a bare ROR stays bare, for a request too long with each written as a URL,
+ * which takes 24 more bytes: none; the keys that match a bare ID as they match its URL (`matching`),
+ * which changes no result; or `all` of them, `URL_ONLY_ROR_KEYS` included, where a bare ID then
+ * matches nothing and `unmatchedRorNotice()` says so.
+ */
+export type BareRorKeys = 'none' | 'matching' | 'all';
 
 /**
  * One identifier in a filter value: a run free of the `|`, `+`, whitespace, and double quotes
@@ -718,20 +773,59 @@ function withoutUrlTails(
 
 /**
  * An identifier key's value with each URL of the key's own `scheme` in the spelling OpenAlex
- * matches: its canonical `https://` URL, or on `doi_starts_with` the bare DOI prefix. A leading
- * `!`, the operators, the caller's quotes, and every other segment (a bare ID, `null`) stay as
- * given. A lone `doi` is returned whole: OpenAlex reads any spelling there, and only in a `|` list
- * matches the canonical URL and the bare DOI alone. A `doi_starts_with` value goes on to
- * `doiPrefixValue()`.
+ * matches: its canonical `https://` URL, or on `doi_starts_with` the bare DOI prefix. On a ROR key a
+ * bare ROR goes out as that URL too, unless `bareRors` keeps it bare, and in lower case either way,
+ * the case OpenAlex stores and `recipients.ror` matches alone. A leading `!`, the operators, the
+ * caller's quotes, and every other segment (a bare ORCID, PMID, or DOI, `null`) stay as given. A
+ * lone `doi` is returned whole: OpenAlex reads any spelling there, and only in a `|` list matches
+ * the canonical URL and the bare DOI alone. A `doi_starts_with` value goes on to `doiPrefixValue()`.
  */
-function identifierValue(field: string, scheme: IdentifierUrl['scheme'], value: string): string {
+function identifierValue(
+  field: string,
+  scheme: IdentifierUrl['scheme'],
+  value: string,
+  bareRors: BareRorKeys,
+): string {
   if (field === 'doi' && !value.includes('|')) return value;
+  const keepsBareRor =
+    bareRors === 'all' || (bareRors === 'matching' && !URL_ONLY_ROR_KEYS.has(field));
   return value.replace(scheme === 'doi' ? DOI_SEGMENT : IDENTIFIER_SEGMENT, (segment) => {
     const negation = segment.startsWith('!') ? '!' : '';
-    const link = readIdentifierUrl(segment.slice(negation.length));
+    const text = segment.slice(negation.length);
+    if (scheme === 'ror' && isBareRor(text)) {
+      const id = text.toLowerCase();
+      return `${negation}${keepsBareRor ? id : `https://ror.org/${id}`}`;
+    }
+    const link = readIdentifierUrl(text);
     if (link?.scheme !== scheme) return segment;
+    if (scheme === 'ror' && isBareRor(link.id)) return `${negation}${link.url.toLowerCase()}`;
     return `${negation}${field === 'doi_starts_with' ? link.id : link.url}`;
   });
+}
+
+/**
+ * The keys of `filters` holding a bare ROR that matches nothing once `BareRorKeys` `all` keeps it
+ * bare.
+ */
+export function unmatchedRorKeys(filters: Readonly<Record<string, string>>): string[] {
+  return Object.entries(filters).flatMap(([key, value]) => {
+    if (!URL_ONLY_ROR_KEYS.has(key.replaceAll('-', '_'))) return [];
+    const segments = value.match(IDENTIFIER_SEGMENT) ?? [];
+    return segments.some((segment) => isBareRor(segment.replace(/^!/, ''))) ? [key] : [];
+  });
+}
+
+/**
+ * What a response says of the `keys` whose bare RORs went out as given because the request had no
+ * room for their URLs (`FilterFit`), or undefined when none did. OpenAlex answers it like any other,
+ * with none of those organizations found.
+ */
+export function unmatchedRorNotice(keys: readonly string[] = []): string | undefined {
+  const notices = keys.map((key) => {
+    const byId = URL_ONLY_ROR_KEYS.get(key.replaceAll('-', '_'));
+    return `\`${key}\` matches a ROR only as its \`https://ror.org/\` URL, and with a URL for every bare ROR this request would be longer than OpenAlex accepts, so the bare ones went out as given: they match nothing and, negated, exclude nothing. List fewer RORs, shorten the rest of the request, or list OpenAlex IDs under \`${byId}\`, which take about the room of a bare ROR.`;
+  });
+  return notices.length > 0 ? notices.join(' ') : undefined;
 }
 
 const PREFIXED_PMID = /^PMID:\d+$/i;
@@ -1008,15 +1102,15 @@ export function storedWikidataListNotice(
 /**
  * The value with its key's own conversion applied, before any quoting: each `|` alternative of a
  * numeric key's value as `numericAlternative()` writes it, each identifier URL of an ORCID, ROR,
- * DOI, or PMID key's value as `identifierValue()` writes it, a `doi_starts_with` value as
- * `doiPrefixValue()` does, or each `|`/`+` segment of a country or `language` value converted to its
- * code, a leading `!` and the operators kept. Any other key's value is returned as given, a Wikidata
- * key's included, which `upstreamFilterValue()` has converted by then.
+ * DOI, or PMID key's value, and each bare ROR, as `identifierValue()` writes it, a `doi_starts_with`
+ * value as `doiPrefixValue()` does, or each `|`/`+` segment of a country or `language` value
+ * converted to its code, a leading `!` and the operators kept. Any other key's value is returned as
+ * given, a Wikidata key's included, which `upstreamFilterValue()` has converted by then.
  */
-function convertedValue(key: string, field: string, value: string): string {
+function convertedValue(key: string, field: string, value: string, bareRors: BareRorKeys): string {
   const scheme = IDENTIFIER_FILTER_KEYS.get(field);
   if (scheme !== undefined) {
-    const identifiers = identifierValue(field, scheme, value);
+    const identifiers = identifierValue(field, scheme, value, bareRors);
     return field === 'doi_starts_with' ? doiPrefixValue(key, identifiers) : identifiers;
   }
   if (NUMERIC_FILTER_KEYS.has(field)) {
@@ -1048,13 +1142,14 @@ function convertedValue(key: string, field: string, value: string): string {
  * space on a key where words mean AND, read from the value as converted (`mixesOrWithSpace()`).
  * On a numeric key (`NUMERIC_FILTER_KEYS`), each `|` alternative goes out as
  * `numericAlternative()` writes it, or fails as `invalid_range_in_filter_value`.
- * On an ORCID, ROR, DOI, or PMID key (`IDENTIFIER_FILTER_KEYS`), each identifier URL goes out in
- * the spelling the key matches, inside the caller's quotes too, as `identifierValue()` writes it.
- * A `doi_starts_with` list of prefixes fails as `doi_prefix_list_in_filter_value`. On a Wikidata key
- * (`WIKIDATA_FILTER_KEYS`), each item goes out in every spelling the key stores; a list too long
- * for that goes out in the spellings given alone, or fails as `too_many_wikidata_ids`. That, and
- * reading a PMID key's value (`pmidValue()`), runs before the operators are checked, since a `+` or
- * a space in a URL's query string or fragment, or after a `PMID:` prefix, is no operator.
+ * On an ORCID, ROR, DOI, or PMID key (`IDENTIFIER_FILTER_KEYS`), each identifier URL, and each bare
+ * ROR on the keys `bareRors` leaves out, goes out in the spelling the key matches, inside the
+ * caller's quotes too, as `identifierValue()` writes it. A `doi_starts_with` list of prefixes fails
+ * as `doi_prefix_list_in_filter_value`. On a Wikidata key (`WIKIDATA_FILTER_KEYS`), each item goes
+ * out in every spelling the key stores; a list too long for that goes out in the spellings given
+ * alone, or fails as `too_many_wikidata_ids`. That, and reading a PMID key's value (`pmidValue()`),
+ * runs before the operators are checked, since a `+` or a space in a URL's query string or fragment,
+ * or after a `PMID:` prefix, is no operator.
  * On a country key or `language`, each `|`/`+` segment is trimmed and converted on its own, a
  * leading `!` and the operators kept, so a multi-word name is one value (`South Korea|Japan` →
  * `KR|JP`); upstream accepts a hyphenated key spelling, so `country-code` reads as
@@ -1065,14 +1160,18 @@ function convertedValue(key: string, field: string, value: string): string {
  * `%2B` as a literal plus. Any value sent double-quoted is checked for a `"` of its own that would
  * end it early (`assertNoInteriorQuote()`, `assertPhraseHoldsQuotes()`).
  */
-export function upstreamFilterValue(key: string, given: string): string {
+export function upstreamFilterValue(
+  key: string,
+  given: string,
+  bareRors: BareRorKeys = 'none',
+): string {
   const field = key.replaceAll('-', '_');
   const spellings = WIKIDATA_FILTER_KEYS.get(field);
   let value = isFreeTextSearchKey(field) ? given : closedNegation(given);
   if (spellings !== undefined) value = wikidataValue(key, spellings, value);
   else if (IDENTIFIER_FILTER_KEYS.get(field) === 'pmid') value = pmidValue(value);
   if (mixesOrWithPlus(field, value)) throw mixedAndOrError(key);
-  const converted = convertedValue(key, field, value);
+  const converted = convertedValue(key, field, value, bareRors);
   if (mixesOrWithSpace(field, converted)) throw mixedAndOrError(key);
   const phrase = quotedPhrase(key, field, converted);
   if (phrase !== undefined) return phrase;

@@ -9,9 +9,12 @@ import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils'
 import { getServerConfig } from '@/config/server-config.js';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
+import { blankableObject } from '@/mcp-server/tools/input-handling.js';
 import { idMerge, mergedIdNotice, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
 import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { clampCount, countSchema, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
+import { partialResultNotice, timedOutOutputSchema } from '@/mcp-server/tools/partial-result.js';
+import { readSearchText } from '@/mcp-server/tools/query-input.js';
 import {
   buildRecordPage,
   buildSlicePage,
@@ -20,6 +23,12 @@ import {
   windowsOutputSchema,
 } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
+import {
+  rerankedOutputSchema,
+  rerankNotice,
+  rerankReasonOutputSchema,
+} from '@/mcp-server/tools/rerank.js';
+import { droppedWildcardNotice } from '@/mcp-server/tools/search-texts.js';
 import {
   describeSelect,
   recordSelectStringConversion,
@@ -32,8 +41,18 @@ import {
   worksViewParts,
 } from '@/mcp-server/tools/works-view-input.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
-import { quoteCallerText, storedWikidataListNotice } from '@/services/openalex/filter-values.js';
-import { getOpenAlexService, selectRecordKey } from '@/services/openalex/openalex-service.js';
+import {
+  isFreeTextSearchKey,
+  PUBLIC_COUNTRY_GROUPS,
+  quoteCallerText,
+  storedWikidataListNotice,
+  unmatchedRorNotice,
+} from '@/services/openalex/filter-values.js';
+import {
+  getOpenAlexService,
+  normalizeSort,
+  selectRecordKey,
+} from '@/services/openalex/openalex-service.js';
 import { CORPUS_VALUES, ENTITY_TYPES } from '@/services/openalex/types.js';
 
 const PER_PAGE_CAP = 100;
@@ -64,6 +83,7 @@ type SearchEchoInput = WorksViewInput & {
   search_mode?: string | undefined;
   filters?: Record<string, string> | undefined;
   sort?: string | undefined;
+  rerank?: boolean | undefined;
   sample?: number | undefined;
   seed?: string | undefined;
 };
@@ -89,6 +109,7 @@ function searchOnlyParams(input: SearchEchoInput): { name: string; rendered: str
   }
   parts.push(...worksViewParts(input));
   if (input.sort) parts.push({ name: 'sort', rendered: `sort=${JSON.stringify(input.sort)}` });
+  if (input.rerank) parts.push({ name: 'rerank', rendered: 'rerank=true' });
   if (input.sample !== undefined) {
     parts.push({ name: 'sample', rendered: `sample=${input.sample}` });
   }
@@ -113,12 +134,11 @@ function buildSearchEcho(input: SearchEchoInput): string {
 
 /**
  * Is this call continuing a paginated traversal rather than opening one? A `cursor` other than
- * `*`, which opens a walk, is the keyword/exact signal — the schema rejects a blank one, so it is
- * a real continuation rather than a mistake OpenAlex answers with page 1; a `page` past the first
- * is the signal for semantic search and a seeded sample, the only listings one survives the
- * handler's preconditions on. Only on a continuing call does a page of zero results mean the
- * traversal is finished — on a first call it means nothing matched, and the two want opposite
- * advice.
+ * `*`, which opens a walk, is the keyword/exact signal — a blank one never reaches the handler, so
+ * it is a real continuation; a `page` past the first is the signal for semantic search and a seeded
+ * sample, the only listings one survives the handler's preconditions on. Only on a continuing call
+ * does a page of zero results mean the traversal is finished — on a first call it means nothing
+ * matched, and the two want opposite advice.
  */
 function isContinuationPage(input: {
   cursor?: string | undefined;
@@ -138,7 +158,7 @@ function hasNextPage(page: number, perPage: number, reachable: number): boolean 
 
 export const searchEntitiesTool = tool('openalex_search_entities', {
   description:
-    'Search, filter, sort, or retrieve by ID. Covers all OpenAlex entity types (works, authors, sources, institutions, topics, keywords, publishers, funders, awards). Pass `id` to retrieve a single entity; on works it also takes an arXiv ID, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Otherwise, use `query` and/or `filters` for discovery. Filters take a record object; an unambiguous native string such as "primary_location.source.issn:0920-8542" is also accepted when enabled and disclosed in `notice`. Native clauses split on commas outside paired double quotes and the first colon; duplicate keys and bare fragments are rejected. Any filter value sent unquoted must have paired double quotes; balanced search phrases remain valid. Supports keyword search with boolean operators, exact phrase matching, AI semantic search, and seeded random samples. On works, wildcards (`*`, `?`) need search_mode "exact" or a `.search.exact` filter, and a `*` needs three characters before it. Use openalex_resolve_name to resolve names to IDs before filtering. Searches and ID lookups return a curated set of fields by default; pass `select` (an array, or a comma-separated string) to override with specific fields, or `["*"]` for the full record. A page holds `per_page` records and `next_cursor` continues it — semantic search and a seeded `sample` continue with `page` instead; an `id` lookup returns every selected array whole, and `slice` pages one array by count. A works list draws from OpenAlex\'s default view, which leaves out the expansion corpus, pulled (retracted, withdrawn, or removed) works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it.',
+    'Search, filter, sort, or retrieve by ID. Covers all OpenAlex entity types (works, authors, sources, institutions, topics, keywords, publishers, funders, awards). Pass `id` to retrieve a single entity; on works it also takes an arXiv ID, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Otherwise, use `query` and/or `filters` for discovery. Filters take a record object; an unambiguous native string such as "primary_location.source.issn:0920-8542" is also accepted when enabled and disclosed in `notice`. Native clauses split on commas outside paired double quotes and the first colon; duplicate keys and bare fragments are rejected. Any filter value sent unquoted must have paired double quotes; balanced search phrases remain valid. Supports keyword search with boolean operators, exact phrase matching, AI semantic search, seeded random samples, and opt-in reranking of works searches (`rerank`, at twice the price). On works, wildcards (`*`, `?`) need search_mode "exact" or a `.search.exact` filter, and a `*` needs three characters before it. Use openalex_resolve_name to resolve names to IDs before filtering. Searches and ID lookups return a curated set of fields by default; pass `select` (an array, or a comma-separated string) to override with specific fields, or `["*"]` for the full record. A page holds `per_page` records and `next_cursor` continues it — semantic search and a seeded `sample` continue with `page` instead; an `id` lookup returns every selected array whole, and `slice` pages one array by count. A works list draws from OpenAlex\'s default view, which leaves out the expansion corpus, pulled (retracted, withdrawn, or removed) works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it.',
   sourceUrl:
     'https://github.com/cyanheads/openalex-mcp-server/blob/main/src/mcp-server/tools/definitions/search-entities.tool.ts',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -185,6 +205,13 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       when: 'A search set search_mode to "semantic" without supplying the `query` it embeds.',
       recovery:
         'Pass the text to match in `query`, or switch search_mode to keyword for a filter-only listing.',
+    },
+    {
+      reason: 'query_without_text',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A keyword or exact search (no `id`) passed a `query` of quote marks, `!`, and spaces alone. OpenAlex answers an empty quoted phrase with the whole catalog.',
+      recovery:
+        'Put the text to search for in `query`, or omit `query` to list records by `filters` alone.',
     },
     {
       reason: 'semantic_with_cursor',
@@ -234,6 +261,33 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       recovery: 'A random sample has no order to sort by; remove `sort` or remove `sample`.',
     },
     {
+      reason: 'rerank_with_semantic',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A search (no `id`) set `rerank` with search_mode "semantic", which OpenAlex refuses together.',
+      recovery:
+        'Set search_mode to keyword or exact to rerank, or drop `rerank`: a semantic search already ranks by meaning.',
+    },
+    {
+      reason: 'rerank_with_sample',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A search (no `id`) set both `rerank` and `sample`, which OpenAlex refuses together.',
+      recovery: 'Drop `sample` to rerank the top results, or drop `rerank` to draw the sample.',
+    },
+    {
+      reason: 'rerank_with_sort',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A search (no `id`) set `rerank` beside a `sort` other than relevance_score alone, which OpenAlex refuses together.',
+      recovery:
+        'Drop `sort`, or set it to -relevance_score alone, to rerank; or drop `rerank` to keep the sort.',
+    },
+    {
+      reason: 'rerank_without_search',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A search (no `id`) set `rerank` with neither `query` nor a `.search` filter, which leaves nothing to rank by.',
+      recovery:
+        'Add `query`, or a `.search` filter such as title_and_abstract.search, or drop `rerank`.',
+    },
+    {
       reason: 'seed_without_sample',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A search (no `id`) provided `seed` without `sample`.',
@@ -256,9 +310,9 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     {
       reason: 'works_only_input',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A list request (no `id`) on an entity_type other than works set `corpus`, `include_pulled`, or `include_parts` — `false` included — which OpenAlex accepts on works only.',
+      when: 'A list request (no `id`) on an entity_type other than works set `corpus`, `include_pulled`, or `include_parts` — `false` included — or `rerank: true`, which OpenAlex accepts on works only.',
       recovery:
-        'Drop corpus, include_pulled, and include_parts, or set entity_type to works: only works have an expansion corpus, pulled works, and components. An `id` lookup ignores them.',
+        'Drop corpus, include_pulled, include_parts, and rerank, or set entity_type to works: only works have an expansion corpus, pulled works, and components, and only a works search can be reranked. An `id` lookup ignores them.',
     },
     {
       reason: 'id_type_mismatch',
@@ -299,7 +353,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       when: 'The OpenAlex daily usage budget is spent (HTTP 429).',
       retryable: false,
       recovery:
-        "This server's daily OpenAlex budget is spent and refills at midnight UTC — retrying before then will not succeed.",
+        "This server's daily OpenAlex budget is spent, so retrying now will not succeed. It refills once a day at a fixed time, and the error's retryAfter is the seconds until then.",
       thrownBy: 'service',
     },
     {
@@ -350,7 +404,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, parsed_longest_name, biblio fields, raw_type fields such as locations.raw_type, and on awards funder_scheme and lead_investigator.affiliation.country) are exempt, as are lead_investigator.given_name, lead_investigator.family_name, and lead_investigator.affiliation.name on awards: a comma there is sent quoted, as part of the phrase.',
       recovery:
-        'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search, or into the `query` parameter.',
+        'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search.exact, or into the `query` parameter.',
       thrownBy: 'service',
     },
     {
@@ -364,9 +418,8 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     {
       reason: 'invalid_country_code',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that cannot be a country code, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
-      recovery:
-        'Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for records with no country.',
+      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that is neither a country code nor a collection ID, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
+      recovery: `Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for records with no country. A group of countries goes in as its collection ID: ${PUBLIC_COUNTRY_GROUPS}. Publishers country_codes, funders country_code, and awards recipient_countries.country_code take no collection ID.`,
       thrownBy: 'service',
     },
     {
@@ -409,6 +462,13 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       thrownBy: 'service',
     },
     {
+      reason: 'collection_not_found',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'A filter value names a collection ("col_…") that OpenAlex does not hold, or that is private to another account (HTTP 404).',
+      recovery: `Copy the collection ID exactly, since its case counts; a private collection reads as missing unless this server's OpenAlex API key owns it. OpenAlex's public country groups: ${PUBLIC_COUNTRY_GROUPS}.`,
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_invalid_id_value',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'An entity-ID filter received a value that is not an OpenAlex ID — usually a name (HTTP 400).',
@@ -427,9 +487,17 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     {
       reason: 'query_too_long',
       code: JsonRpcErrorCode.InvalidParams,
-      when: 'OpenAlex rejected `query` as longer than the search length it accepts (HTTP 400).',
+      when: 'OpenAlex rejected `query` as longer than the text it accepts in keyword and semantic modes (HTTP 400).',
       recovery:
-        'Shorten `query` to the character limit the upstream message names, or split the text into several shorter searches and merge their results.',
+        'On works in keyword mode, move the text to a `fulltext.search` filter, which searches the same fields with no character cap; take out its commas first, since a filter value holding one is matched as a single phrase. Or rerun with search_mode "exact", which has no cap either but turns off stemming. Shorten a semantic query to the limit the upstream message names. Whatever carries the text, the whole request is still limited to 8,190 bytes.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'OpenAlex refused a request over the 8,190 bytes it reads (HTTP 400), whichever input carries the length. Bytes are counted after percent-encoding: a quote, a parenthesis, or a "|" takes three, and a letter outside ASCII six or more.',
+      recovery:
+        'Split the longest list across several calls and merge their results: the OR terms in `query`, or a "|" list in `filters`, which holds at most 100 values. Otherwise shorten the text. A "!" list cannot be split this way, since each call would return what another excludes.',
       thrownBy: 'service',
     },
     {
@@ -453,7 +521,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a * wildcard with fewer than three characters before it (HTTP 400), in the query or a .search filter.',
       recovery:
-        'Put at least three characters before the `*` (micro*), or remove a `*` that is part of a name or title such as "A* search"; search_mode "exact" does not lift this limit.',
+        'Put at least three characters before the `*` (micro*), or remove a `*` that is part of a name, such as A* alone or in quotes; search_mode "exact" does not lift this limit.',
       thrownBy: 'service',
     },
     {
@@ -473,14 +541,14 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .min(1)
       .optional()
       .describe(
-        'Retrieve a single entity by ID. Supports: OpenAlex ID ("W2741809807", or its OpenAlex record-page or API URL such as "https://openalex.org/works/W2741809807" or "https://api.openalex.org/works/W2741809807"), whose letter must name `entity_type` — W works, A authors, S sources, I institutions, T topics, P publishers, F funders, G awards; DOI ("10.1038/nature12373"; under entity_type "funders", a funder\'s Crossref Funder Registry DOI such as "10.13039/100000001"), ORCID ("0000-0002-1825-0097"), ROR ("https://ror.org/00hx57361" — one ROR can name an institution, a funder, and a publisher, and `entity_type` picks which), PMID ("12345678" or "https://pubmed.ncbi.nlm.nih.gov/12345678"), PMCID ("PMC1234567" or a PubMed Central URL such as "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/"), ISSN ("1234-5678"). Under entity_type "works" an arXiv ID is also accepted ("1706.03762", "hep-th/9901001", "arXiv:1706.03762", an arxiv.org /abs/ or /pdf/ URL, or its DOI "10.48550/arXiv.1706.03762"); a version suffix is dropped and named in `notice`. Under any other entity_type the `id` is sent as written. Keywords are identified by slug rather than a native ID — pass either the slug ("groundwater") or the URL a search returns ("https://openalex.org/keywords/groundwater"). When provided, `query`, `search_mode`, `filters`, `corpus`, `include_pulled`, `include_parts`, `sort`, `sample`, and `seed` are not applied — the returned record is the entity at that ID regardless of them, and the response `notice` names any you passed. `select` still applies: the curated per-entity-type default is returned unless you pass `select` (use `["*"]` for the complete record). Every selected array returns whole; `slice` pages a long one by count. To filter, drop `id` and search. Use openalex_resolve_name to find the ID if unknown.',
+        'Retrieve a single entity by ID. Supports: OpenAlex ID ("W2741809807", or its OpenAlex record-page or API URL such as "https://openalex.org/works/W2741809807" or "https://api.openalex.org/works/W2741809807"), whose letter must name `entity_type` — W works, A authors, S sources, I institutions, T topics, P publishers, F funders, G awards; DOI ("10.1038/nature12373"; under entity_type "funders", a funder\'s Crossref Funder Registry DOI such as "10.13039/100000001"), ORCID ("0000-0002-1825-0097"), ROR ("https://ror.org/00hx57361" — one ROR can name an institution, a funder, and a publisher, and `entity_type` picks which), PMID ("12345678" or "https://pubmed.ncbi.nlm.nih.gov/12345678"), PMCID ("PMC1234567" or a PubMed Central URL such as "https://pmc.ncbi.nlm.nih.gov/articles/PMC1234567/"), ISSN ("1234-5678"). Under entity_type "works" an arXiv ID is also accepted ("1706.03762", "hep-th/9901001", "arXiv:1706.03762", an arxiv.org /abs/ or /pdf/ URL, or its DOI "10.48550/arXiv.1706.03762"); a version suffix is dropped and named in `notice`. Under any other entity_type the `id` is sent as written. Keywords are identified by slug rather than a native ID — pass either the slug ("groundwater") or the URL a search returns ("https://openalex.org/keywords/groundwater"). When provided, `query`, `search_mode`, `filters`, `corpus`, `include_pulled`, `include_parts`, `sort`, `rerank`, `sample`, and `seed` are not applied — the returned record is the entity at that ID regardless of them, and the response `notice` names any you passed. `select` still applies: the curated per-entity-type default is returned unless you pass `select` (use `["*"]` for the complete record). Every selected array returns whole; `slice` pages a long one by count. To filter, drop `id` and search. Use openalex_resolve_name to find the ID if unknown.',
       ),
     query: z
       .string()
       .min(1)
       .optional()
       .describe(
-        'Text search query. Supports boolean operators (AND, OR, NOT), quoted phrases ("exact match"), wildcards (machin*), fuzzy matching (machin~1), and proximity ("climate change"~5). On works, wildcards need search_mode "exact" — the default stemmed keyword search refuses `*` and `?`. A `*` needs at least three characters before it (micro*, not A*) in every mode and on every entity type. Omit for filter-only queries — an empty string is rejected, since a blank search is a mistake rather than a request for the whole catalog.',
+        'Text search query. Supports boolean operators (AND, OR, NOT), quoted phrases ("exact match"), wildcards (machin*), fuzzy matching (machin~1), and proximity ("climate change"~5). In keyword and exact modes, exclude a term with NOT, not "!": a "!" at the start is dropped as part of a name ("!Kung San" searches for Kung San) and disclosed in `notice`, except before a quoted phrase or a parenthesis (!"kelp forest"), where OpenAlex reads it as NOT over the whole query. Those modes reject a query of only quote marks, "!", and spaces. A title can be pasted as it is: in a query of several plain words, a `?` ending a word is a question mark, and on works a `*` after one or two characters (A* search algorithm, C*-algebras) is punctuation. A wildcard (machin*, wom?n) needs at least three characters before a `*`, and on works it needs search_mode "exact": the default keyword search refuses an unquoted one in a query of up to three words or with AND, OR, or NOT, and in a longer query reads it as punctuation, which `notice` says. Topics and keywords take no wildcard in any mode; the other types take one in keyword and exact mode. Omit for filter-only queries.',
       ),
     search_mode: optionalEnum(['keyword', 'exact', 'semantic'], 'keyword').describe(
       `Search strategy. "keyword": stemmed full-text (default). "exact": no stemming, matches individual words (use quoted phrases for multi-word exact match), and the mode that takes wildcards on works; on every other entity type OpenAlex runs it as the keyword search. "semantic": AI embedding similarity over a query-dependent candidate set whose size \`meta.count\` reports, at ~1 req/sec, up to ${SEMANTIC_PER_PAGE_CAP} per page, and paginated with \`page\` rather than \`cursor\`.`,
@@ -488,7 +556,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     filters: filtersInput({ nativeString: true })
       .optional()
       .describe(
-        'Filter criteria as field:value pairs. AND across fields (multiple keys). OR within field: pipe-separate ("us|gb"). NOT: prefix "!" ("!us"). Range: "2020-2024". Comparison: ">100", "<50". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. AND within same field: "+"-separate ("us+gb"); inside a `.search` value, a DOI, a date (a timestamp\'s "+00:00" offset), a URL field such as landing_page_url, an exactly matched name (display_name, awards.funder_display_name — "C++", "Erasmus+"), a biblio field (issue "1+2"), awards.funder_award_id, or funder_scheme on awards, "+" is a literal character. A value cannot mix "|" with an AND operator — a "+", or a space between values on an ID, code, or `language` key (a space inside a language name is part of the name, and a country field never reads a space as AND) — OpenAlex splits it on "|" first and drops every alternative that ANDs more than one value, so such a value is rejected; put the AND in a second key instead ("institutions.country_code": "US" beside "authorships.institutions.country_code": "DE|FR" on works). On a field matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, biblio fields, raw_type fields such as locations.raw_type, and on awards funder_scheme and lead_investigator.affiliation.country), a space is part of the value: "New York", "!New York", and "New York|Boston" match as written; leave "|" alternatives unquoted. A comma is part of such a value too ("University of California, Berkeley" on raw_affiliation_strings): a value holding one is sent as one quoted phrase, its "+" a literal character. On awards, lead_investigator.given_name, .family_name, and .affiliation.name match by word: a space means AND, and a value holding a comma is sent as one quoted phrase. lead_investigator.affiliation.country holds each funder\'s own spelling, matched case-sensitively and never converted: OR the spellings ("United States|UNITED STATES|USA|US"). On a field matched as whole text, a value with a space at either end is matched both trimmed and as given, and a value can hold double quotes of its own in pairs with no comma between them, though not in a "|" list. Any other value sent as a quoted phrase cannot contain a double quote of its own. A multi-word value on a whole-text field cannot be ANDed with another ("New York+Boston" matches nothing), while one-word values AND with "+" ("journal-article+posted-content" on locations.raw_type); to require two funders or institutions, AND their IDs (awards.funder_id, authorships.institutions.id). Country fields (keys ending in country_code, country_codes, or countries) take ISO 3166-1 alpha-2 codes ("DE"): an alpha-3 code ("DEU"), numeric code ("276"), or English name ("Germany", "South Korea") is converted, "UK" becomes "GB", and a value that cannot be a country code is rejected. A space there is part of a name, never a separator: "South Korea|Japan" ORs two countries, and "DE US" is rejected. `language` takes ISO 639-1 codes ("en"): an ISO 639-2 code ("eng") or English name ("English") is converted. Two keys that resolve to the same upstream field (an alias and its canonical name, e.g. `year` and `publication_year`) are both applied and AND\'d, so they narrow rather than override each other. On works, a `.search` filter that has a `.search.exact` form (abstract, default, display_name, fulltext, title, title_abstract_keywords, title_and_abstract) refuses `*` and `?`: put the wildcard in the `.search.exact` key (title.search.exact). keyword.search, raw_affiliation_strings.search, and raw_author_name.search take wildcards as written. A `*` needs three characters before it in any `.search` value. doi_starts_with takes one DOI prefix: a "|" list of prefixes is rejected, while "!" excludes one or more ("!10.1038|10.1126"). The Wikidata fields take Q-IDs or Wikidata URLs, joined with "|". On funders and publishers each is matched in every spelling OpenAlex stores, up to 25 per key; a longer list must be URLs as OpenAlex records hold them, and each then matches only records stored in the spelling given. Use OpenAlex IDs (not names) for entity filters — resolve names first. Common keys: `openalex` (filter by entity ID, e.g. {"openalex": "W123|W456"}), `cites` (works citing a given work), `publication_year` (range "2020-2024"), `authorships.author.id`, `type`, `is_oa`. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected.',
+        'Filter criteria as field:value pairs. AND across fields (multiple keys). OR within field: pipe-separate ("us|gb"). NOT: prefix "!" ("!us"); a `.search` value that begins with a literal "!" needs double quotes around it ({"title.search": "\\"!Kung\\""}). Range: "2020-2024". Comparison: ">100", "<50". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. AND within same field: "+"-separate ("us+gb"); inside a `.search` value, a DOI, a date (a timestamp\'s "+00:00" offset), a URL field such as landing_page_url, an exactly matched name (display_name, awards.funder_display_name — "C++", "Erasmus+"), a biblio field (issue "1+2"), awards.funder_award_id, or funder_scheme on awards, "+" is a literal character. A value cannot mix "|" with an AND operator — a "+", or a space between values on an ID, code, or `language` key (a space inside a language name is part of the name, and a country field never reads a space as AND) — OpenAlex splits it on "|" first and drops every alternative that ANDs more than one value, so such a value is rejected; put the AND in a second key instead ("institutions.country_code": "US" beside "authorships.institutions.country_code": "DE|FR" on works). On a field matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, geo.city, geo.region, raw_affiliation_strings, block_key, biblio fields, raw_type fields such as locations.raw_type, and on awards funder_scheme and lead_investigator.affiliation.country), a space is part of the value: "New York", "!New York", and "New York|Boston" match as written; leave "|" alternatives unquoted. A comma is part of such a value too ("University of California, Berkeley" on raw_affiliation_strings): a value holding one is sent as one quoted phrase, its "+" a literal character. On awards, lead_investigator.given_name, .family_name, and .affiliation.name match by word: a space means AND, and a value holding a comma is sent as one quoted phrase. lead_investigator.affiliation.country holds each funder\'s own spelling, matched case-sensitively and never converted: OR the spellings ("United States|UNITED STATES|USA|US"). On a field matched as whole text, a value with a space at either end is matched both trimmed and as given, and a value can hold double quotes of its own in pairs with no comma between them, though not in a "|" list. Any other value sent as a quoted phrase cannot contain a double quote of its own. A multi-word value on a whole-text field cannot be ANDed with another ("New York+Boston" matches nothing), while one-word values AND with "+" ("journal-article+posted-content" on locations.raw_type); to require two funders or institutions, AND their IDs (awards.funder_id, authorships.institutions.id). Country fields (keys ending in country_code, country_codes, or countries) take ISO 3166-1 alpha-2 codes ("DE"): an alpha-3 code ("DEU"), numeric code ("276"), or English name ("Germany", "South Korea") is converted, "UK" becomes "GB", and a value that is neither a country code nor a collection ID is rejected. A collection ID matches any country in the collection, alone, negated, or in a "|" list ("col_LV29j8URoX" is the EU27, "col_WrLDEu2hj4" the OECD; the error for an unknown country lists the rest), except on publishers `country_codes`, funders `country_code`, and awards `recipient_countries.country_code`. A space there is part of a name, never a separator: "South Korea|Japan" ORs two countries, and "DE US" is rejected. `language` takes ISO 639-1 codes ("en"): an ISO 639-2 code ("eng") or English name ("English") is converted. Two keys that resolve to the same upstream field (an alias and its canonical name, e.g. `year` and `publication_year`) are both applied and AND\'d, so they narrow rather than override each other. In a `.search` value, `*` and `?` read as they do in `query`, so a title can be pasted there too. On works, a wildcard goes in the `.search.exact` key where there is one (title.search.exact, not title.search): abstract, display_name, fulltext, title, title_abstract_keywords, title_and_abstract, and raw_affiliation_strings have one, while keyword.search and raw_author_name.search take a wildcard as written. Topics and keywords take no wildcard in any `.search` filter. A wildcard `*` needs three characters before it in any `.search` value. doi_starts_with takes one DOI prefix: a "|" list of prefixes is rejected, while "!" excludes one or more ("!10.1038|10.1126"). The Wikidata fields take Q-IDs or Wikidata URLs, joined with "|". On funders and publishers each is matched in every spelling OpenAlex stores, up to 25 per key; a longer list must be URLs as OpenAlex records hold them, and each then matches only records stored in the spelling given. Use OpenAlex IDs (not names) for entity filters — resolve names first. Common keys: `openalex` (filter by entity ID, e.g. {"openalex": "W123|W456"}), `cites` (works citing a given work), `publication_year` (range "2020-2024"), `authorships.author.id`, `type`, `is_oa`. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected.',
       ),
     corpus: optionalEnum(CORPUS_VALUES).describe(
       'Which works corpus a works list draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works. "core" is that default; "expansion" lists only expansion works; "all" lists core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. Works lists only: a list request on another entity_type fails as works_only_input, and an `id` lookup ignores it, since a single work answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
@@ -509,7 +577,13 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .string()
       .optional()
       .describe(
-        'Sort field. Prefix with "-" for descending. Comma-separate for a multi-key sort, applied left to right, with the "-" prefix set per key ("-publication_year,cited_by_count" sorts by year descending, then citations ascending). Common: "cited_by_count", "-publication_date", "-relevance_score" (default when query present). Note: when combined with a keyword query, an explicit sort overrides relevance ranking entirely — top results may be highly cited but only tangentially on-topic. Use "-relevance_score" or omit sort to keep the most relevant results first. "-relevance_score" requires an active search via "query" or a "filter:search" filter — passing it without one will fail. Not combinable with `sample` — a search passing both is rejected.',
+        'Sort field. Prefix with "-" for descending. Comma-separate for a multi-key sort, applied left to right, with the "-" prefix set per key ("-publication_year,cited_by_count" sorts by year descending, then citations ascending). Common: "cited_by_count", "-publication_date", "-relevance_score" (default when query present). Note: when combined with a keyword query, an explicit sort overrides relevance ranking entirely — top results may be highly cited but only tangentially on-topic. Use "-relevance_score" or omit sort to keep the most relevant results first. "-relevance_score" requires an active search via `query` or a `.search` filter such as title.search — passing it without one will fail. Not combinable with `sample` — a search passing both is rejected. With `rerank`, only "-relevance_score" alone is accepted.',
+      ),
+    rerank: z
+      .boolean()
+      .default(false)
+      .describe(
+        "true has OpenAlex reorder the top 100 results of a works search by how well each one answers it, judged by a model from the work's title, venue, year, and type, and adds the model's `rerank_score` (its probability that the work is relevant) to each record it ranked, whatever `select` names. Use it for a plain-language question, where the keyword ranking can lead with works that only mention the words. It doubles the price of every page OpenAlex reranks, to $0.002 instead of $0.001; a page it does not rerank costs the usual $0.001. Results past 100 keep the normal relevance order: `meta.reranked` and `notice` say which records were not reranked. A `per_page` that divides 100 (20, 25, 50, 100) keeps them off the reranked pages; on a page that crosses result 100, OpenAlex can repeat a work. Needs `query` in keyword or exact mode, or a `.search` filter; rejected with semantic search, `sample`, a `sort` other than relevance, or another entity_type. An `id` lookup ignores it. A `cursor` does not carry it: send it on every page.",
       ),
     select: selectInput
       .optional()
@@ -526,7 +600,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .min(1)
       .optional()
       .describe(
-        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for page 1. Keyword and exact modes only — semantic search walks its candidates with `page`, and a `cursor` sent with it is rejected. A cursor does not carry `corpus`, `include_pulled`, or `include_parts`: send the values the first page used with every cursor.',
+        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call. Keyword and exact modes only — semantic search walks its candidates with `page`, and a `cursor` sent with it is rejected. A cursor does not carry `corpus`, `include_pulled`, `include_parts`, or `rerank`: send the values the first page used with every cursor.',
       ),
     page: z
       .number()
@@ -547,8 +621,8 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       .describe(
         'Deterministic seed for `sample`. Same seed + same filters = the same draw, page for page — required to walk a sample larger than one page with `page`, and worth passing whenever reproducibility matters. Has no effect without `sample`, and a search that passes it alone is rejected. An empty string is read as no seed.',
       ),
-    slice: z
-      .object({
+    slice: blankableObject(
+      z.object({
         field: z
           .string()
           .describe(
@@ -565,11 +639,10 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
           .describe(
             `Elements to return. Default ${SLICE_LIMIT_DEFAULT}; a larger value returns at most ${SLICE_LIMIT_CAP.toLocaleString('en-US')} and says so (rejected instead on a server set to OPENALEX_CLAMP_PER_PAGE=false).`,
           ),
-      })
-      .optional()
-      .describe(
-        'Page one array of the record at `id`: returns `id`, `display_name`, and `limit` elements of `field` from `offset` — fewer only at the array end — with the window in `windows`, whose `next` call repeats `limit` from the following offset. Requires `id`; replaces `select`. An offset at or past the end returns an empty window. A 100-author list cap can be continued on the singleton; at 5,000 stored authors the byline remains possibly capped, but `next` is null once stored entries are exhausted.',
-      ),
+      }),
+    ).describe(
+      'Page one array of the record at `id`: returns `id`, `display_name`, and `limit` elements of `field` from `offset` — fewer only at the array end — with the window in `windows`, whose `next` call repeats `limit` from the following offset. Requires `id`; replaces `select`. An offset at or past the end returns an empty window. A 100-author list cap can be continued on the singleton; at 5,000 stored authors the byline remains possibly capped, but `next` is null once stored entries are exhausted.',
+    ),
   }),
   output: z.object({
     meta: z
@@ -588,9 +661,12 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
           .string()
           .nullable()
           .describe(
-            'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists — always under semantic search and `sample`, which continue with `page` — except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page.',
+            'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists — always under semantic search and `sample`, which continue with `page` — except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page. On a page marked `timed_out`, null is not the end of the matches.',
           ),
+        timed_out: timedOutOutputSchema,
         merged_ids: mergedIdsOutputSchema,
+        reranked: rerankedOutputSchema,
+        rerank_reason: rerankReasonOutputSchema,
       })
       .describe('Result metadata including pagination.'),
     results: z
@@ -627,14 +703,14 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     echo: z
       .string()
       .describe(
-        'Compact echo of the criteria that actually ran (entity_type, query, filters, corpus, include_pulled, include_parts, sort, search_mode) — surfaces what was searched when results are empty. An `id` lookup echoes entity_type and id alone, because the search criteria are not applied on that path.',
+        'Compact echo of the criteria that actually ran (entity_type, query, filters, corpus, include_pulled, include_parts, sort, rerank, search_mode) — surfaces what was searched when results are empty. An `id` lookup echoes entity_type and id alone, because the search criteria are not applied on that path.',
       ),
     totalCount: z.number().describe('Total results matching the query/filters across all pages.'),
     notice: z
       .string()
       .optional()
       .describe(
-        "Guidance notice. Set when per_page, sample, or slice.limit was clamped (requested and applied sizes), a native filter string was converted, the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID's version was dropped or the ID was found by its billed landing-page lookup, an `id` lookup was answered by the record its OpenAlex ID was merged into (naming both IDs; a list page reports merged IDs in `meta.merged_ids` instead), a first call has no matches, a continuation is exhausted, an id lookup ignores search criteria, semantic search reports a candidate total and whether a later `page` holds more, a sample draws more than one page (the next `page`, its last page, or that `seed` makes it pageable), an author array is possibly capped (100 list entries or 5,000 stored singleton entries), a slice offset is past the end, or slice replaces select. Absent otherwise.",
+        "Guidance notice. Set when per_page, sample, or slice.limit was clamped (requested and applied sizes), a `!` at the start of `query` was dropped or ran as NOT, a native filter string was converted, the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID's version was dropped or the ID was found by its billed landing-page lookup, an `id` lookup was answered by the record its OpenAlex ID was merged into (naming both IDs; a list page reports merged IDs in `meta.merged_ids` instead), a first call has no matches, a continuation is exhausted, an id lookup ignores search criteria, `rerank` returned records OpenAlex did not rerank, semantic search reports a candidate total and whether a later `page` holds more, a sample draws more than one page (the next `page`, its last page, or that `seed` makes it pageable), OpenAlex stopped the search early (`meta.timed_out`), in place of the no-matches, exhausted, candidate-total, and sample-size notices (what is partial, and how to let it finish), an author array is possibly capped (100 list entries or 5,000 stored singleton entries), a slice offset is past the end, or slice replaces select. Absent otherwise.",
       ),
     budget: z
       .object({
@@ -646,7 +722,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         remainingUsd: z.number().describe("USD left in today's OpenAlex budget after this call."),
         resetsInSeconds: z
           .number()
-          .describe('Seconds until the daily budget refills (midnight UTC).'),
+          .describe('Seconds until the daily budget refills, once a day at a fixed time.'),
         prepaidRemainingUsd: z
           .number()
           .optional()
@@ -706,6 +782,19 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         'slice_field_not_array',
         '`slice.field` is `*`, which names every field rather than one array.',
         { field: slice.field, id: input.id },
+      );
+    }
+
+    // An `id` lookup sends no query, and a semantic search reads a leading `!` as text.
+    const searched: { notice?: string; query: string | undefined } | undefined =
+      input.id || input.search_mode === 'semantic' || input.query === undefined
+        ? { query: input.query }
+        : readSearchText(input.query);
+    if (!searched) {
+      throw ctx.fail(
+        'query_without_text',
+        '`query` holds no text to search for, only quote marks, `!`, or spaces.',
+        { query: input.query },
       );
     }
 
@@ -836,8 +925,44 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         );
       }
 
-      const worksOnly = worksOnlyFailure(input.entity_type, input, 'works lists');
+      const worksOnly = worksOnlyFailure(
+        input.entity_type,
+        input,
+        'works lists',
+        input.rerank ? ['rerank'] : [],
+      );
       if (worksOnly) throw ctx.fail('works_only_input', worksOnly.message, worksOnly.data);
+
+      // OpenAlex answers each of these beside `rerank` with a 400.
+      if (input.rerank) {
+        if (input.search_mode === 'semantic') {
+          throw ctx.fail(
+            'rerank_with_semantic',
+            '`rerank` cannot be combined with search_mode "semantic", which already ranks by meaning.',
+            { searchMode: input.search_mode },
+          );
+        }
+        if (input.sample !== undefined) {
+          throw ctx.fail(
+            'rerank_with_sample',
+            '`rerank` cannot be combined with `sample`, which returns records in random order.',
+            { sample: input.sample },
+          );
+        }
+        if (input.sort !== undefined && normalizeSort(input.sort) !== 'relevance_score:desc') {
+          throw ctx.fail(
+            'rerank_with_sort',
+            `\`rerank\` orders results by relevance, so it cannot be combined with \`sort\` ${quoteCallerText(input.sort)}.`,
+            { sort: input.sort },
+          );
+        }
+        if (!searched.query && !Object.keys(input.filters ?? {}).some(isFreeTextSearchKey)) {
+          throw ctx.fail(
+            'rerank_without_search',
+            '`rerank` needs a search to rank by, and neither `query` nor a `.search` filter was supplied.',
+          );
+        }
+      }
     }
 
     const semantic = input.search_mode === 'semantic';
@@ -884,11 +1009,12 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       {
         entityType: input.entity_type,
         id: input.id,
-        query: input.query,
+        query: searched.query,
         searchMode: input.search_mode,
         filters: input.filters,
         ...worksView(input),
         sort: input.sort,
+        ...(input.rerank && { rerank: true }),
         select: slice ? [slice.field] : input.select?.value,
         perPage: pageSize.applied,
         cursor: input.cursor,
@@ -902,18 +1028,19 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     ctx.log.info('Search completed', {
       entityType: input.entity_type,
       id: input.id,
-      query: input.query,
+      query: searched.query,
       resultCount: result.results.length,
       totalCount: result.meta.count,
     });
 
-    const echo = buildSearchEcho({ ...input, sample: appliedSample });
+    const echo = buildSearchEcho({ ...input, query: searched.query, sample: appliedSample });
     ctx.enrich({ echo, totalCount: result.meta.count });
 
     const notices: string[] = [];
     if (sample?.notice) notices.push(sample.notice);
     if (pageSize.notice) notices.push(pageSize.notice);
     if (sliceLimit?.notice) notices.push(sliceLimit.notice);
+    if (searched.notice) notices.push(searched.notice);
     // The projection that ran: a slice replaces `select` with its one field.
     const selected = describeSelect(input.entity_type, slice ? [slice.field] : input.select?.value);
     notices.push(...selected.notices);
@@ -923,6 +1050,18 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     if (filterRepairs) notices.push(filterRepairs);
     const wikidataNotice = input.id ? undefined : storedWikidataListNotice(input.filters);
     if (wikidataNotice) notices.push(wikidataNotice);
+    const rorNotice = unmatchedRorNotice(result.unmatchedRorKeys);
+    if (rorNotice) notices.push(rorNotice);
+    // An `id` lookup searches nothing.
+    const wildcardNotice = input.id
+      ? undefined
+      : droppedWildcardNotice({
+          entityType: input.entity_type,
+          filters: input.filters,
+          query: searched.query,
+          searchMode: input.search_mode,
+        });
+    if (wildcardNotice) notices.push(wildcardNotice);
 
     // An `id` read as an arXiv ID says what the lookup dropped (a version) or spent (the billed
     // landing-page lookup); only an `id` lookup carries `arxiv`.
@@ -932,6 +1071,11 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
     const merge = input.id && result.results[0] && idMerge(input.id, result.results[0].id);
     if (merge) notices.push(mergedIdNotice(merge));
 
+    if (input.rerank && !input.id && result.results.length > 0) {
+      const notReranked = rerankNotice(result.meta, result.results);
+      if (notReranked) notices.push(notReranked);
+    }
+
     // An `id` lookup always returns its one record or throws, so it never reaches the
     // empty-results notice — the two branches are exclusive, and the dropped-parameter
     // warning is the more useful of the two on that path.
@@ -940,6 +1084,22 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
       const [verb, pronoun] = ignored.length === 1 ? ['was', 'it'] : ['were', 'them'];
       notices.push(
         `\`id\` takes precedence — ${ignored.join(', ')} ${verb} not applied, and the record below is the entity at that ID regardless of ${pronoun}. Drop \`id\` to run ${pronoun} as a search.`,
+      );
+    } else if (result.meta.timed_out) {
+      // A page OpenAlex stopped early shows neither that nothing matched, nor the end of a walk, nor
+      // the size of a sample or candidate set, so one notice takes the place of all of those.
+      notices.push(
+        partialResultNotice({
+          entityType: input.entity_type,
+          holds: 'records',
+          query: searched.query,
+          searchMode: input.search_mode,
+          filters: input.filters,
+          sample: sample && {
+            seeded: input.seed !== undefined,
+            stopped: result.stoppedSampleRequest,
+          },
+        }),
       );
     } else if (result.results.length === 0) {
       // A notice is authored Markdown, so the caller text the echo repeats is escaped in it.
@@ -953,15 +1113,17 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
 
     /**
      * Semantic search and samples carry no `next_cursor`, so these notices are their only
-     * continuation signal. The empty page past the last carries the exhausted advice above alone.
+     * continuation signal. The empty page past the last carries the exhausted advice above alone,
+     * and a page OpenAlex stopped early the partial-result notice.
      */
     const page = input.page ?? 1;
     const exhausted = result.results.length === 0 && isContinuationPage(input);
+    const complete = !result.meta.timed_out;
 
     // `meta.count` reports the ranked candidate set under semantic search, not the population
     // matching the query. Its size is query-dependent (OpenAlex serves 70 for some queries,
     // 50 for others), so the notice states the count it got rather than a fixed ceiling.
-    if (!input.id && semantic && !exhausted) {
+    if (!input.id && semantic && complete && !exhausted) {
       const continuation = hasNextPage(page, pageSize.applied, result.meta.count)
         ? ` Continue with \`page: ${page + 1}\` for the rest of the candidates.`
         : result.results.length > 0
@@ -974,7 +1136,7 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
 
     // `meta.count` stays the population under `sample`; the draw is the smaller of the two. A
     // draw that fits one page needs no notice — the page holds all of it.
-    const drawn = sample ? Math.min(sample.applied, result.meta.count) : 0;
+    const drawn = sample && complete ? Math.min(sample.applied, result.meta.count) : 0;
     if (result.results.length > 0 && drawn > pageSize.applied) {
       const size = `${drawn.toLocaleString('en-US')} records`;
       // OpenAlex serves no sample page reaching past record 10,000, so at a per_page that does not
@@ -1006,7 +1168,12 @@ export const searchEntitiesTool = tool('openalex_search_entities', {
         count: result.meta.count,
         per_page: result.meta.per_page,
         next_cursor: result.meta.next_cursor,
+        ...(result.meta.timed_out && { timed_out: result.meta.timed_out }),
         ...(result.meta.merged_ids && { merged_ids: result.meta.merged_ids }),
+        ...(result.meta.reranked !== undefined && { reranked: result.meta.reranked }),
+        ...(result.meta.rerank_reason !== undefined && {
+          rerank_reason: result.meta.rerank_reason,
+        }),
       },
       noun: RESULT_NOUN,
       echo,

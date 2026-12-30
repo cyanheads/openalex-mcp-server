@@ -13,8 +13,12 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { renderEntityRecord } from '@/mcp-server/tools/render-entity-record.js';
 import type { EntityRecord, SearchParams, SearchResult } from '@/services/openalex/types.js';
 import {
+  answerFor,
+  expectCountryGroupRecoveries,
   expectFilterPreflightFailure,
+  expectUnknownCollectionFailure,
   FILTER_PREFLIGHT_CASES,
+  UNKNOWN_COLLECTION,
 } from '../../../helpers/filter-preflight.js';
 import {
   nodeTypes,
@@ -28,10 +32,14 @@ import {
   utf8Bytes,
   workWithAuthorships,
 } from '../../../helpers/openalex-records.js';
+import { REFERENCE_LIST, UNMATCHED_POSITIONS } from '../../../helpers/reference-list.js';
 import { runToolContract } from '../../../helpers/run-tool-contract.js';
 import { queryOf, quotedNotice, textOf } from '../../../helpers/tool-result.js';
 
 const mockSearch = vi.fn<() => Promise<SearchResult>>();
+
+/** The real service, in place of `mockSearch`, while a test runs under `useStubbedOpenAlex()`. */
+const stubbed: { service?: unknown } = vi.hoisted(() => ({}));
 
 /**
  * Only the service accessor is faked. `normalizeId` stays real, so the seed cases can check
@@ -41,7 +49,7 @@ vi.mock('@/services/openalex/openalex-service.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/services/openalex/openalex-service.js')>();
   return {
     ...actual,
-    getOpenAlexService: () => ({ search: mockSearch }),
+    getOpenAlexService: () => stubbed.service ?? { search: mockSearch },
   };
 });
 
@@ -58,6 +66,41 @@ const { searchEntitiesTool } = await import(
 const createMockContext = (options?: Parameters<typeof createCoreMockContext>[0]) =>
   createCoreMockContext({ ...options, errors: getCitationGraphTool.errors });
 
+/** An answer's JSON body, or what makes the answer from the request's own signal. */
+type StubbedAnswer = object | ((signal?: AbortSignal | null) => Response | Promise<Response>);
+
+interface SentRequest {
+  init: RequestInit | undefined;
+  url: URL;
+}
+
+/**
+ * Run the tool on the real service over a stubbed `fetch`, which `respond` answers; a request it
+ * has no answer for fails the test's call. Returns the requests, filled in as they are sent.
+ */
+async function useStubbedOpenAlex(
+  respond: (url: URL, init: RequestInit | undefined) => StubbedAnswer | undefined,
+): Promise<SentRequest[]> {
+  const requests: SentRequest[] = [];
+  vi.stubGlobal('fetch', async (input: unknown, init?: RequestInit) => {
+    const url = new URL(String(input));
+    requests.push({ init, url });
+    const answer = respond(url, init);
+    if (answer === undefined) throw new Error(`unmocked fetch: ${url.href}`);
+    return typeof answer === 'function' ? answer(init?.signal) : Response.json(answer);
+  });
+  const actual = await vi.importActual<typeof import('@/services/openalex/openalex-service.js')>(
+    '@/services/openalex/openalex-service.js',
+  );
+  actual.initOpenAlexService();
+  stubbed.service = actual.getOpenAlexService();
+  onTestFinished(() => {
+    stubbed.service = undefined;
+    vi.unstubAllGlobals();
+  });
+  return requests;
+}
+
 /**
  * Seed-lookup response factory — every handler call now starts with a `/works/{id}`
  * singleton lookup before walking the graph, so each test queues one resolved
@@ -71,13 +114,14 @@ function lookupResponse(workId: string): SearchResult {
 }
 
 /**
- * What the seed lookup selects: the ID it confirms, the seed's two citation tallies, and its
- * retraction and pull status. (gh #154)
+ * What the seed lookup selects: the ID it confirms, the seed's own tally for each walk that has
+ * one, and its retraction and pull status. (gh #154)
  */
 const SEED_SELECT = [
   'id',
   'cited_by_count',
   'referenced_works_count',
+  'reviewed_by_count',
   'is_retracted',
   'is_pulled',
   'pull_notice_works',
@@ -663,7 +707,7 @@ describe('getCitationGraphTool', () => {
 
     it.each([
       ['upstream_wildcard_requires_exact', 'microplastic*', REQUIRES_EXACT],
-      ['upstream_wildcard_prefix_too_short', 'A* search', PREFIX_TOO_SHORT],
+      ['upstream_wildcard_prefix_too_short', 'A*', PREFIX_TOO_SHORT],
     ])('%s carries its declared recovery on both surfaces', async (reason, value, message) => {
       const declared = getCitationGraphTool.errors?.find((e) => e.reason === reason);
       expect(declared, `${reason} missing from the contract`).toMatchObject({
@@ -1143,7 +1187,7 @@ describe('getCitationGraphTool', () => {
         const body = url.hostname === 'api.openalex.org' ? routes[url.pathname] : undefined;
         return body === undefined
           ? Promise.reject(new Error(`unmocked fetch: ${url.href}`))
-          : Promise.resolve(new Response(JSON.stringify(body), { status: 200 }));
+          : Promise.resolve(answerFor(url, body));
       });
       vi.stubGlobal('fetch', fetchMock);
       const actual = await vi.importActual<
@@ -1273,6 +1317,32 @@ describe('getCitationGraphTool', () => {
     it('declares invalid_country_code as a service-thrown ValidationError', () => {
       const entry = getCitationGraphTool.errors?.find((e) => e.reason === 'invalid_country_code');
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
+    });
+
+    it.each(['col_LV29j8URoX', '!col_LV29j8URoX', 'col_LV29j8URoX|GB'])(
+      'sends the country group %s as written (gh #189)',
+      async (value) => {
+        const { fetchMock, result } = await run({ 'authorships.institutions.country_code': value });
+        expect(result.isError).toBeFalsy();
+        expect(new URL(String(fetchMock.mock.calls.at(-1)?.[0])).searchParams.get('filter')).toBe(
+          `authorships.institutions.country_code:${value},cites:W3002222772`,
+        );
+      },
+    );
+
+    it('blames an unknown collection on the filter, after a seed that was found (gh #189)', async () => {
+      const { fetchMock, result } = await run({
+        'authorships.institutions.country_code': `${UNKNOWN_COLLECTION}|GB`,
+      });
+      expectUnknownCollectionFailure(result, getCitationGraphTool, (failed) =>
+        readMarkdown(textOf(failed)),
+      );
+      expect(readMarkdown(textOf(result))).not.toContain('seed_id');
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it('lists the country groups in both recoveries that take one (gh #189)', () => {
+      expectCountryGroupRecoveries(getCitationGraphTool);
     });
 
     /** Before the seed lookup too, as the country check is. (gh #107) */
@@ -1544,39 +1614,33 @@ describe('getCitationGraphTool', () => {
   });
 
   /**
-   * A supplied-but-blank `cursor` used to reach upstream as `cursor=`, which OpenAlex answers
-   * with the first page — restarting the walk — while the tool read the parameter's presence as
-   * a continuation and reported a seed with no edges as an exhausted traversal. (gh #80)
+   * A blank `cursor` is a form client's first call, not a continuation: the parameter's presence
+   * must not report a seed with no edges as a walk past its last one. (gh #80, gh #199)
    */
   describe('blank cursor (gh #80)', () => {
-    it('rejects a blank cursor on the error envelope before the seed lookup', async () => {
-      // The resolved values are what make `not.toHaveBeenCalled()` load-bearing: without them a
-      // forwarded call would still fail, just for a different reason.
-      mockSearch
-        .mockResolvedValueOnce(lookupResponse('W2741809807'))
-        .mockResolvedValueOnce(sampleResult);
+    it('reads a blank cursor as the first page, whose empty result is no edges', async () => {
+      const args = { seed_id: 'W2741809807', direction: 'cites', per_page: 2 } as const;
+      const walk = (cursor?: string) => {
+        mockSearch.mockResolvedValueOnce(lookupResponse('W2741809807')).mockResolvedValueOnce({
+          meta: { count: 0, per_page: 2, next_cursor: null },
+          results: [],
+        });
+        return runToolContract(getCitationGraphTool, {
+          ...args,
+          ...(cursor !== undefined && { cursor }),
+        });
+      };
 
-      const result = await runToolContract(getCitationGraphTool, {
-        seed_id: 'W2741809807',
-        direction: 'cites',
-        per_page: 2,
-        cursor: '',
-      });
+      const first = await walk();
+      const blank = await walk('');
+      const later = await walk('IlsxMDBd');
 
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
-      });
-      expect(mockSearch).not.toHaveBeenCalled();
-    });
-
-    it('documents that a blank cursor is rejected rather than read as the first page', () => {
-      expect(getCitationGraphTool.input.shape.cursor.description ?? '').toMatch(/empty string/i);
-    });
-
-    it('leaves no response queued for a later test', async () => {
-      // The rejection above never reaches the service, so both of its queued responses go unused.
-      expect(await mockSearch()).toBeUndefined();
+      expect(blank.structuredContent).toEqual(first.structuredContent);
+      expect(blank.content).toEqual(first.content);
+      const notice = (result: typeof first) =>
+        (result.structuredContent as { notice?: string }).notice;
+      expect(notice(blank)).not.toContain('Pagination exhausted');
+      expect(notice(later)).toContain('Pagination exhausted');
     });
   });
 
@@ -1725,6 +1789,134 @@ describe('getCitationGraphTool', () => {
       expect(result.isError).toBeFalsy();
       expect(urls.at(-1)?.searchParams.get('filter')).toBe('cited_by:W83951533');
       expect(result.structuredContent).toMatchObject({ notice: SEED_NOTICE });
+    });
+  });
+
+  /**
+   * OpenAlex stops a slow walk after 5 seconds and answers with the edges it had found by then. The
+   * notices that read such a page as the whole walk give way to one saying it is partial; those
+   * about the request, the seed, or one record stay, and a complete walk is unchanged. (gh #186)
+   */
+  describe('timed-out walks (gh #186)', () => {
+    const PARTIAL =
+      'OpenAlex stopped this query after 5 seconds, so the count and the records are partial: they hold only what it had found by then and can differ on the next call. A null `next_cursor` or a short page is not the end of the matches.';
+    const NARROW = `${PARTIAL} To let OpenAlex finish, narrow the request with \`filters\`.`;
+    const LINE =
+      '**Timed out:** true — OpenAlex stopped this query after 5 seconds, so this answer is partial.';
+    const edge: EntityRecord = { id: 'https://openalex.org/W1', display_name: 'An Edge' };
+
+    interface WalkPage {
+      count?: number;
+      next_cursor?: string;
+      results?: EntityRecord[];
+      /** Fields of the seed record beside its ID. */
+      seed?: Record<string, unknown>;
+    }
+
+    async function walk(
+      timedOut: boolean,
+      args: Record<string, unknown>,
+      { count = 130, results = [edge], next_cursor, seed }: WalkPage = {},
+    ) {
+      mockSearch
+        .mockResolvedValueOnce({
+          meta: { count: 1, per_page: 1, next_cursor: null },
+          results: [{ id: 'https://openalex.org/W2626778328', display_name: '', ...seed }],
+        })
+        .mockResolvedValueOnce({
+          meta: {
+            count,
+            per_page: 25,
+            next_cursor: next_cursor ?? null,
+            ...(timedOut && { timed_out: true }),
+          },
+          results,
+        });
+      const result = await runToolContract(getCitationGraphTool, {
+        seed_id: 'W2626778328',
+        direction: 'citations',
+        ...args,
+      } as never);
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        meta: Record<string, unknown>;
+        notice?: string;
+      };
+      return { structured, notice: structured.notice, text: textOf(result) };
+    }
+
+    it.each<[string, Record<string, unknown>, WalkPage, string]>([
+      [
+        'the gap between the walk and the seed’s own tally',
+        {},
+        { seed: { cited_by_count: 6500 } },
+        'The seed work W2626778328 records 6,500 citing works (`cited_by_count`), more than the 130 this walk matches.',
+      ],
+      [
+        'no edges, and the advice to verify the seed',
+        {},
+        { count: 0, results: [] },
+        'No edges for seed_id="W2626778328" | direction=citations (cites). Verify the seed_id with openalex_resolve_name, broaden filters, or try a different direction.',
+      ],
+      [
+        'the end of the walk',
+        { cursor: 'c2' },
+        { results: [] },
+        'Pagination exhausted for seed_id="W2626778328" | direction=citations (cites) — the previous page held the last edge, so this one came back empty. Stop paging rather than broadening filters or changing direction.',
+      ],
+    ])('replaces %s', async (_label, args, page, complete) => {
+      const whole = await walk(false, args, page);
+      expect(whole.notice?.startsWith(complete)).toBe(true);
+      expect(whole.structured.meta).not.toHaveProperty('timed_out');
+      expect(whole.text).not.toContain('Timed out');
+
+      const partial = await walk(true, args, page);
+      expect(partial.notice).toBe(NARROW);
+      expect(partial.structured.meta.timed_out).toBe(true);
+      expect(partial.text).toContain(LINE);
+      expect(quotedNotice(partial.text).quoted).toBe(NARROW);
+    });
+
+    it('returns next_cursor as OpenAlex sent it', async () => {
+      const { structured, text } = await walk(true, {}, { next_cursor: 'c2' });
+      expect(structured.meta).toEqual({
+        count: 130,
+        per_page: 25,
+        next_cursor: 'c2',
+        timed_out: true,
+      });
+      expect(text).toContain('next cursor: `c2`');
+    });
+
+    it('names the full-text filter the caller sent in its advice', async () => {
+      const { notice } = await walk(true, {
+        filters: { 'fulltext.search.exact': '"publ* hous*" OR "soci* hous*"' },
+      });
+      expect(notice).toBe(
+        `${PARTIAL} To let OpenAlex finish, use fewer wildcards, or search titles and abstracts only, with a \`title_and_abstract.search.exact\` filter in place of \`fulltext.search.exact\`; a heavy search can need both. A long \`OR\` list can also be split into separate calls and their records combined.`,
+      );
+    });
+
+    it('keeps the notices about the request, the seed, and one record', async () => {
+      const { notice } = await walk(
+        true,
+        { per_page: 500, filters: { is_oa: true }, select: ['authorships.author'] },
+        { results: [workWithAuthorships(1, 100)], seed: { is_retracted: true } },
+      );
+      const kept = [
+        'per_page 500 exceeds the maximum of 100; using per_page 100.',
+        'is_oa',
+        'OpenAlex marks the seed work W2626778328 as retracted.',
+        'authorships.author',
+        NARROW,
+        '1 record(s) carry exactly 100 authorships or author_list entries',
+      ];
+      let from = 0;
+      for (const sentence of kept) {
+        const at = notice?.indexOf(sentence, from) ?? -1;
+        expect(at, sentence).toBeGreaterThanOrEqual(from);
+        from = at + sentence.length;
+      }
     });
   });
 
@@ -2212,7 +2404,7 @@ describe('getCitationGraphTool', () => {
     }
 
     const SEED_QUERY =
-      'select=id%2Cdisplay_name%2Ccited_by_count%2Creferenced_works_count%2Cis_retracted%2Cis_pulled%2Cpull_notice_works';
+      'select=id%2Cdisplay_name%2Ccited_by_count%2Creferenced_works_count%2Creviewed_by_count%2Cis_retracted%2Cis_pulled%2Cpull_notice_works';
 
     describe('omitted: requests and surfaces are unchanged', () => {
       it('keeps a filtered, sorted cursor page byte-identical on the wire and both surfaces', async () => {
@@ -2885,7 +3077,7 @@ describe('getCitationGraphTool', () => {
         expect(graphQuery).toContain(`filter=${key}%3AW1%2Ccites%3A${SEED}`);
       });
 
-      it('rejects a value outside the five before any request, listing them', async () => {
+      it('rejects a value outside the six before any request, listing them', async () => {
         const result = await runToolContract(getCitationGraphTool, {
           seed_id: SEED,
           direction: 'citing',
@@ -2897,7 +3089,7 @@ describe('getCitationGraphTool', () => {
         });
         const text = result.content.map((block) => (block.type === 'text' ? block.text : ''));
         expect(readMarkdown(text.join('\n'))).toContain(
-          'expected one of "citations"|"references"|"cites"|"cited_by"|"related_to"',
+          'expected one of "citations"|"references"|"reviews"|"cites"|"cited_by"|"related_to"',
         );
         expect(mockSearch).not.toHaveBeenCalled();
       });
@@ -2907,6 +3099,7 @@ describe('getCitationGraphTool', () => {
         expect(direction.options).toEqual([
           'citations',
           'references',
+          'reviews',
           'cites',
           'cited_by',
           'related_to',
@@ -2929,7 +3122,7 @@ describe('getCitationGraphTool', () => {
         const seedRequests = urls.filter((url) => url.pathname === `/works/${SEED}`);
         expect(seedRequests).toHaveLength(1);
         expect(seedRequests[0]?.searchParams.get('select')).toBe(
-          'id,display_name,cited_by_count,referenced_works_count,is_retracted,is_pulled,pull_notice_works',
+          'id,display_name,cited_by_count,referenced_works_count,reviewed_by_count,is_retracted,is_pulled,pull_notice_works',
         );
       });
 
@@ -3332,5 +3525,1180 @@ describe('getCitationGraphTool', () => {
         });
       });
     });
+  });
+});
+
+/**
+ * The references OpenAlex matched to no work, read beside a `references` walk from the seed's
+ * printed list, and the 5,000-reference cap on what the walk itself can reach. (gh #196)
+ */
+describe('unmatched references (gh #196)', () => {
+  const SEED = 'W2741809807';
+  const seedRecord = {
+    id: `https://openalex.org/${SEED}`,
+    display_name: 'Seed',
+    cited_by_count: 1981,
+    referenced_works_count: 42,
+  };
+  const edge = { id: 'https://openalex.org/W2520991028', display_name: 'An Edge' };
+  const walkPage = (count = 39, results: unknown[] = [edge], meta: object = {}) => ({
+    meta: { count, per_page: 25, next_cursor: null, ...meta },
+    results,
+  });
+  const line = (n: number, text: string | null = `Reference ${n}`, work: string | null = null) => ({
+    raw_reference_string: text,
+    raw_doi: null,
+    work_id: work,
+  });
+  const link = (n: number) => line(n, null, `https://openalex.org/W${n}`);
+
+  interface Upstream {
+    list?: StubbedAnswer;
+    page?: StubbedAnswer;
+    seed?: StubbedAnswer;
+  }
+
+  /** One call through the real service: its requests in order, and both response surfaces. */
+  async function walk(args: Record<string, unknown> = {}, upstream: Upstream = {}) {
+    const { list = REFERENCE_LIST, page = walkPage(), seed = seedRecord } = upstream;
+    const requests = await useStubbedOpenAlex(({ pathname }) => {
+      if (pathname.endsWith('/references')) return list;
+      if (pathname.startsWith('/works/')) return seed;
+      return pathname === '/works' ? page : undefined;
+    });
+    const result = await runToolContract(getCitationGraphTool, {
+      seed_id: SEED,
+      direction: 'references',
+      select: ['id'],
+      ...args,
+    } as never);
+    const structured = result.structuredContent as {
+      error?: { code: number; message: string; data: Record<string, unknown> };
+      meta: Record<string, unknown>;
+      notice?: string;
+      results: { id: string }[];
+      unmatched_references?: {
+        items: { position: number }[];
+        next_offset: number | null;
+        printed_total: number;
+        total: number;
+      };
+    };
+    return {
+      paths: requests.map(({ url }) => url.pathname),
+      requests,
+      result,
+      structured,
+      notice: structured.notice ?? '',
+      text: textOf(result),
+      unmatched: structured.unmatched_references,
+    };
+  }
+
+  const GAP = `The seed work ${SEED} records 42 references (\`referenced_works_count\`), more than the 39 this walk matches.`;
+  const CAPPED = (id: string) =>
+    `OpenAlex keeps at most 5,000 references for one work, and the seed work ${id} has that many (\`referenced_works_count\`). Any it has past those are missing from this walk and from \`meta.count\`.`;
+  const NO_LIST = `OpenAlex holds no printed reference list for the seed work ${SEED}, so it cannot tell which of its references went unmatched: \`total: 0\` in \`unmatched_references\` does not mean every one was matched.`;
+
+  describe('the page', () => {
+    it('lists the ten unmatched lines of 52 by their place in the list, on both surfaces', async () => {
+      const { notice, paths, requests, structured, text, unmatched } = await walk({
+        include_unmatched: true,
+      });
+
+      expect([...paths].sort()).toEqual(['/works', `/works/${SEED}`, `/works/${SEED}/references`]);
+      expect(paths[0]).toBe(`/works/${SEED}`);
+      expect(
+        requests.every(({ init }) => init?.method === undefined || init.method === 'GET'),
+      ).toBe(true);
+      expect(unmatched).toMatchObject({ total: 10, printed_total: 52, next_offset: null });
+      expect(unmatched?.items.map((item) => item.position)).toEqual(UNMATCHED_POSITIONS);
+      expect(unmatched?.items[6]).toEqual({
+        position: 44,
+        raw_reference_string: 'Suber. 2008. Gratis and libre open access',
+        raw_doi: null,
+      });
+      // The walk and its gap count matched works alone.
+      expect(structured.meta.count).toBe(39);
+      expect(structured).toMatchObject({ totalCount: 39 });
+      expect(notice.startsWith(GAP)).toBe(true);
+      expect(notice).not.toContain('5,000');
+
+      expect(text).toContain(
+        '## Unmatched references\n**10 unmatched of 52 printed** — 10 shown — end of this list. These are not edges, and `cursor` does not page them.\n- **Line 1:** Anderson. 2017.',
+      );
+      expect(text).toContain(
+        '- **Line 44:** Suber. 2008. Gratis and libre open access — **DOI:** —',
+      );
+      expect(text.match(/^- \*\*Line \d+:\*\*/gm)).toHaveLength(10);
+    });
+
+    it('sizes the list by per_page and pages it by unmatched_offset', async () => {
+      const first = await walk({ include_unmatched: true, per_page: 5 });
+      expect(first.unmatched).toMatchObject({ total: 10, printed_total: 52, next_offset: 5 });
+      expect(first.unmatched?.items.map((item) => item.position)).toEqual(
+        UNMATCHED_POSITIONS.slice(0, 5),
+      );
+      expect(first.text).toContain('5 shown — next: `unmatched_offset: 5`.');
+
+      const second = await walk({ include_unmatched: true, per_page: 5, unmatched_offset: 5 });
+      expect(second.unmatched).toMatchObject({ total: 10, printed_total: 52, next_offset: null });
+      expect(second.unmatched?.items.map((item) => item.position)).toEqual(
+        UNMATCHED_POSITIONS.slice(5),
+      );
+    });
+
+    it.each([
+      [9, [52], null],
+      [10, [], null],
+      [4_000, [], null],
+    ])('at offset %i holds lines %j', async (unmatched_offset, positions, next_offset) => {
+      const { result, text, unmatched } = await walk({ include_unmatched: true, unmatched_offset });
+      expect(result.isError).toBeFalsy();
+      expect(unmatched).toMatchObject({ total: 10, printed_total: 52, next_offset });
+      expect(unmatched?.items.map((item) => item.position)).toEqual(positions);
+      expect(text).toContain(`${positions.length} shown — end of this list.`);
+    });
+
+    it('pages the walk and the list independently of each other', async () => {
+      const { requests, structured, text, unmatched } = await walk(
+        { include_unmatched: true, per_page: 2, unmatched_offset: 4, cursor: 'c3' },
+        { page: walkPage(39, [edge], { next_cursor: 'c4' }) },
+      );
+      const graph = requests.find(({ url }) => url.pathname === '/works');
+      expect(graph?.url.searchParams.get('cursor')).toBe('c3');
+      expect(graph?.url.searchParams.get('per_page')).toBe('2');
+      expect(structured.meta.next_cursor).toBe('c4');
+      expect(unmatched?.next_offset).toBe(6);
+      expect(unmatched?.items.map((item) => item.position)).toEqual([40, 43]);
+      // Each continuation is named once, on its own list's line.
+      expect(text.split('\n')[0]).toContain('next cursor: `c4`');
+      expect(text.split('\n')[0]).not.toContain('unmatched');
+      expect(text.match(/c4/g)).toHaveLength(1);
+      expect(text.match(/unmatched_offset: 6/g)).toHaveLength(1);
+    });
+
+    it('leaves the list as it is under filters, a sort, and a works view', async () => {
+      const plain = await walk({ include_unmatched: true });
+      const narrowed = await walk({
+        include_unmatched: true,
+        filters: { publication_year: '2016' },
+        sort: '-cited_by_count',
+        corpus: 'all',
+        include_pulled: false,
+      });
+      expect(narrowed.unmatched).toEqual(plain.unmatched);
+      const [list] = narrowed.requests.filter(({ url }) => url.pathname.endsWith('/references'));
+      expect(queryOf(list?.url)).toBe('');
+    });
+
+    it('clamps per_page to 100 for both lists', async () => {
+      const references = Array.from({ length: 130 }, (_, i) => line(i + 1));
+      const { notice, unmatched } = await walk(
+        { include_unmatched: true, per_page: 500 },
+        { list: { references } },
+      );
+      expect(notice).toContain('using per_page 100');
+      expect(unmatched?.items).toHaveLength(100);
+      expect(unmatched?.next_offset).toBe(100);
+    });
+
+    it.each([
+      ['a DOI', 'https://doi.org/10.7717/peerj.4375', SEED],
+      ['a PMID', '29456894', SEED],
+      ['a merged-away ID', 'W4298487478', 'W83951533'],
+    ])('asks for the list of the work %s resolves to', async (_label, seed_id, resolved) => {
+      const { paths } = await walk(
+        { include_unmatched: true, seed_id },
+        { seed: { ...seedRecord, id: `https://openalex.org/${resolved}` } },
+      );
+      expect(paths).toContain(`/works/${resolved}/references`);
+      expect(paths.filter((path) => path.endsWith('/references'))).toHaveLength(1);
+    });
+
+    it('renders a null text or DOI as unknown, and escapes the text OpenAlex sends', async () => {
+      const references = [
+        { raw_reference_string: null, raw_doi: 'https://doi.org/10.1000/a_b_c', work_id: null },
+        line(2, '*Kelp* [forests](http://evil.example)\n# not a heading\n- not an item'),
+      ];
+      const { text, unmatched } = await walk({ include_unmatched: true }, { list: { references } });
+      expect(unmatched?.items).toEqual([
+        { position: 1, raw_reference_string: null, raw_doi: 'https://doi.org/10.1000/a_b_c' },
+        {
+          position: 2,
+          raw_reference_string:
+            '*Kelp* [forests](http://evil.example)\n# not a heading\n- not an item',
+          raw_doi: null,
+        },
+      ]);
+      const list = text.slice(text.indexOf('- **Line 1:**'), text.indexOf('**Query:**'));
+      expect(nodeTypes(list).filter((type) => type === 'listItem')).toHaveLength(2);
+      expect(nodeTypes(list)).not.toContain('heading');
+      expect(nonAutolinks(list)).toEqual([]);
+      const read = readMarkdown(list);
+      expect(read).toContain('Line 1: — — DOI: https://doi.org/10.1000/a_b_c');
+      expect(read).toContain(
+        '*Kelp* [forests](http://evil.example)\n# not a heading\n- not an item — DOI: —',
+      );
+    });
+  });
+
+  describe('the input', () => {
+    it.each(['citations', 'cites', 'related_to'])(
+      'refuses include_unmatched with direction %s before any request',
+      async (direction) => {
+        const { paths, structured, text } = await walk({ direction, include_unmatched: true });
+        expect(paths).toEqual([]);
+        expect(structured.error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'unmatched_without_references', direction },
+        });
+        expect(text).toContain('direction: "references"');
+      },
+    );
+
+    it.each(['citations', 'cites', 'references', 'cited_by', 'related_to'])(
+      'asks for no list and returns none with direction %s and include_unmatched false',
+      async (direction) => {
+        const omitted = await walk({ direction });
+        const off = await walk({ direction, include_unmatched: false, unmatched_offset: 0 });
+        for (const { paths, result, structured, text } of [omitted, off]) {
+          expect(result.isError).toBeFalsy();
+          expect(paths).toEqual([`/works/${SEED}`, '/works']);
+          expect(structured).not.toHaveProperty('unmatched_references');
+          expect(text).not.toContain('nmatched');
+        }
+        expect(off.structured).toEqual(omitted.structured);
+        expect(off.text).toBe(omitted.text);
+      },
+    );
+
+    it('returns for cited_by what it returns for references', async () => {
+      const references = await walk({ include_unmatched: true });
+      const citedBy = await walk({ include_unmatched: true, direction: 'cited_by' });
+      expect(citedBy.unmatched).toEqual(references.unmatched);
+      expect(citedBy.notice).toBe(references.notice);
+    });
+
+    it.each(['references', 'citations'])(
+      'says an unmatched_offset on its own pages nothing, with direction %s',
+      async (direction) => {
+        const { notice, paths, result } = await walk({ direction, unmatched_offset: 5 });
+        expect(result.isError).toBeFalsy();
+        expect(paths).toEqual([`/works/${SEED}`, '/works']);
+        expect(notice).toContain(
+          '`unmatched_offset` 5 was not used: it pages the unmatched references, which `include_unmatched: true` with `direction: "references"` returns.',
+        );
+      },
+    );
+
+    it.each([-1, 2.5])('refuses unmatched_offset %d before any request', async (offset) => {
+      const { paths, structured } = await walk({
+        include_unmatched: true,
+        unmatched_offset: offset,
+      });
+      expect(paths).toEqual([]);
+      expect(structured.error?.code).toBe(JsonRpcErrorCode.InvalidParams);
+    });
+  });
+
+  describe('what the list says of the walk', () => {
+    const capped = { ...seedRecord, referenced_works_count: 5000 };
+
+    it.each([
+      ['a plain walk', {}],
+      ['cited_by', { direction: 'cited_by' }],
+      ['a filtered walk', { filters: { publication_year: '2016' } }],
+      ['a later page', { cursor: 'c2' }],
+    ])('says OpenAlex stops at 5,000 references, on %s', async (_label, args) => {
+      const { notice, paths, text } = await walk(args, {
+        seed: capped,
+        page: walkPage(5000),
+      });
+      expect(notice).toBe(CAPPED(SEED));
+      expect(quotedNotice(text).quoted).toBe(CAPPED(SEED));
+      expect(paths).toHaveLength(2);
+    });
+
+    it.each([
+      ['4,999 references', { ...capped, referenced_works_count: 4999 }, 4999, {}],
+      ['a citations walk', capped, 1981, { direction: 'citations' }],
+      ['a related_to walk', capped, 1, { direction: 'related_to' }],
+      ['no count', { ...capped, referenced_works_count: null }, 39, {}],
+    ])('does not on %s', async (_label, seed, count, args) => {
+      const { notice } = await walk(args, { seed, page: walkPage(count) });
+      expect(notice).not.toContain('5,000');
+    });
+
+    it('gives both numbers when the list links more works than the walk can reach', async () => {
+      const references = Array.from({ length: 6186 }, (_, i) => link(i + 1));
+      const { notice, unmatched } = await walk(
+        { include_unmatched: true },
+        {
+          seed: capped,
+          page: walkPage(4992),
+          list: { references: [...references, line(1), link(1)] },
+        },
+      );
+      expect(notice).toContain(
+        'records 5,000 references (`referenced_works_count`), more than the 4,992 this walk matches.',
+      );
+      expect(notice).toContain(
+        `The whole reference list of the seed work ${SEED} links 6,186 works, but OpenAlex counts 5,000 as its references (\`referenced_works_count\`), the most it keeps for one work. The others are missing from this walk and from \`meta.count\`.`,
+      );
+      expect(notice).not.toContain(CAPPED(SEED));
+      expect(unmatched).toMatchObject({ total: 1, printed_total: 1 });
+    });
+
+    it('does not when the list shows that a tally of 5,000 is complete', async () => {
+      const references = Array.from({ length: 5000 }, (_, i) => link(i + 1));
+      const { notice } = await walk(
+        { include_unmatched: true },
+        { seed: capped, page: walkPage(5000), list: { references: [...references, line(1)] } },
+      );
+      expect(notice).toBe('');
+    });
+
+    it.each([
+      ['no lines', [], 0],
+      ['links with no printed line', [link(1), link(2)], 2],
+    ])('says a list of %s cannot show what went unmatched', async (_label, references, count) => {
+      const { notice, text, unmatched } = await walk(
+        { include_unmatched: true },
+        {
+          seed: { ...seedRecord, referenced_works_count: count },
+          page: walkPage(count, count === 0 ? [] : [edge]),
+          list: { references },
+        },
+      );
+      expect(unmatched).toEqual({ total: 0, printed_total: 0, next_offset: null, items: [] });
+      expect(notice).toContain(NO_LIST);
+      expect(text).toContain('**0 unmatched of 0 printed**');
+    });
+
+    it('says OpenAlex matched none of a printed list, and does not question the seed', async () => {
+      const { notice, unmatched } = await walk(
+        { include_unmatched: true },
+        {
+          seed: { ...seedRecord, referenced_works_count: 0 },
+          page: walkPage(0, []),
+          list: { references: [line(1), line(2)] },
+        },
+      );
+      expect(unmatched).toMatchObject({ total: 2, printed_total: 2 });
+      expect(notice).toBe(
+        `OpenAlex matched none of the 2 printed references of the seed work ${SEED} to a work, so this walk has no edges. They are in \`unmatched_references\`.`,
+      );
+    });
+
+    it('says nothing of the kind when every printed line was matched', async () => {
+      const { notice, unmatched } = await walk(
+        { include_unmatched: true },
+        {
+          seed: { ...seedRecord, referenced_works_count: 1 },
+          page: walkPage(1),
+          list: { references: [line(1, 'Matched', 'https://openalex.org/W1')] },
+        },
+      );
+      expect(unmatched).toMatchObject({ total: 0, printed_total: 1 });
+      expect(notice).toBe('');
+    });
+
+    it('keeps the list complete, and says so, when OpenAlex stops the walk', async () => {
+      const { notice, structured, unmatched } = await walk(
+        { include_unmatched: true },
+        { page: walkPage(12, [edge], { timed_out: true }) },
+      );
+      expect(structured.meta.timed_out).toBe(true);
+      expect(unmatched?.items).toHaveLength(10);
+      expect(notice).toMatch(/^OpenAlex stopped this query after 5 seconds/);
+      expect(notice).toContain(
+        '`unmatched_references` came from a request of its own and is complete.',
+      );
+      expect(notice).not.toContain('records 42 references');
+    });
+
+    it('says nothing about a complete list on a walk that was not stopped', async () => {
+      const { notice } = await walk({ include_unmatched: true });
+      expect(notice).not.toContain('request of its own');
+    });
+  });
+
+  describe('failures and limits', () => {
+    it('fails the call when the list fails, under a reason the tool declares', async () => {
+      const { structured, text } = await walk(
+        { include_unmatched: true },
+        { list: { references: 'gone' } },
+      );
+      expect(structured.error?.data.reason).toBe('upstream_unavailable');
+      expect(getCitationGraphTool.errors?.map((e) => e.reason)).toContain('upstream_unavailable');
+      expect(text).toContain('OpenAlex answered with a reference list this server cannot read.');
+    });
+
+    it('fails as the walk does, and ends the list request, when the walk is refused', async () => {
+      const list = vi.fn(
+        (signal?: AbortSignal | null) =>
+          new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(signal.reason));
+          }),
+      );
+      const { structured } = await walk(
+        { include_unmatched: true, filters: { nope: '1' } },
+        {
+          list,
+          page: () =>
+            new Response(
+              JSON.stringify({
+                error: 'Invalid query parameters error.',
+                message: 'nope is not a valid field.',
+              }),
+              { status: 400 },
+            ),
+        },
+      );
+      expect(structured.error?.data.reason).toBe('upstream_invalid_params');
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(list.mock.calls[0]?.[0]?.aborted).toBe(true);
+    });
+
+    it('settles a hung list within the 50 s call deadline', async () => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const hang = (signal?: AbortSignal | null) =>
+        new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(signal.reason));
+        });
+      const seedAskedAt: number[] = [];
+      let settledAt = 0;
+      const calling = walk(
+        { include_unmatched: true },
+        {
+          // The seed takes about 20 s, and the list's own retry budget about 33 s, past 50 together.
+          seed: async (signal) => {
+            seedAskedAt.push(Date.now());
+            if (seedAskedAt.length === 1) return hang(signal);
+            await new Promise((resolve) => setTimeout(resolve, 9_000));
+            return Response.json(seedRecord);
+          },
+          list: hang,
+        },
+      ).finally(() => {
+        settledAt = Date.now();
+      });
+      while (settledAt === 0) await vi.advanceTimersByTimeAsync(1_000);
+      const { structured } = await calling;
+      expect(structured.error?.data).toMatchObject({
+        reason: 'upstream_timeout',
+        path: `/works/${SEED}/references`,
+      });
+      const elapsed = settledAt - (seedAskedAt[0] ?? 0);
+      expect(elapsed).toBeGreaterThan(45_000);
+      // The clock moves a second at a time.
+      expect(elapsed).toBeLessThanOrEqual(51_000);
+    });
+
+    it('counts the list toward the ceiling, naming a per_page that fits both lists', async () => {
+      // The one edge leaves 100,000 bytes, which 100 lines of 2,000 characters do not fit in.
+      const upstream = {
+        list: { references: Array.from({ length: 150 }, (_, i) => line(i + 1, 'x'.repeat(2_000))) },
+        page: walkPage(1, [{ ...edge, note: 'x'.repeat(7_900_000) }]),
+        seed: { ...seedRecord, referenced_works_count: 1 },
+      };
+      const alone = await walk({ per_page: 100 }, upstream);
+      expect(alone.result.isError).toBeFalsy();
+
+      const args = { include_unmatched: true, unmatched_offset: 3 };
+      const refused = await walk({ ...args, per_page: 100 }, upstream);
+      expect(refused.structured.error?.data).toMatchObject({
+        reason: 'response_too_large',
+        largestFitting: { input: 'per_page' },
+        recovery: {
+          hint: expect.stringContaining(
+            '`per_page` cuts `unmatched_references` to the same size, and its `next_offset` continues it; leaving `include_unmatched` off drops it.',
+          ),
+        },
+      });
+      expect(refused.structured.error?.message).toMatch(
+        /^This record and 100 unmatched reference\(s\) would return /,
+      );
+
+      const largest = refused.structured.error?.data.largestFitting as
+        | { value: number }
+        | undefined;
+      const value = largest?.value ?? 0;
+      const fits = await walk({ ...args, per_page: value }, upstream);
+      expect(fits.unmatched?.items).toHaveLength(value);
+      expect(fits.unmatched?.next_offset).toBe(value + 3);
+      expect(utf8Bytes(JSON.stringify(fits.structured))).toBeLessThanOrEqual(8_000_000);
+      expect(utf8Bytes(fits.text)).toBeLessThanOrEqual(8_000_000);
+      const over = await walk({ ...args, per_page: value + 1 }, upstream);
+      expect(over.structured.error?.data.reason).toBe('response_too_large');
+    });
+  });
+
+  it('describes both inputs by what they return, what sizes them, and what leaves them alone', () => {
+    const { include_unmatched, per_page, unmatched_offset } = getCitationGraphTool.input.shape;
+    expect(include_unmatched.description).toMatch(/matched to no work/);
+    expect(include_unmatched.description).toMatch(/`references`/);
+    expect(include_unmatched.description).toMatch(/free/);
+    expect(unmatched_offset.description).toMatch(/next_offset/);
+    expect(unmatched_offset.description).toMatch(/`cursor`/);
+    expect(per_page.description).toMatch(/unmatched_references/);
+    const entry = getCitationGraphTool.errors?.find(
+      (e) => e.reason === 'unmatched_without_references',
+    );
+    expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError });
+    expect(entry).not.toHaveProperty('thrownBy');
+  });
+});
+
+/**
+ * The works that review the seed. OpenAlex names them only in its links, and lists at most 100 works
+ * by ID, so a seed with more takes another route, which no answer may show. (gh #197)
+ */
+describe('reviews (gh #197)', () => {
+  const FEW = ['W4244523272', 'W4233084407', 'W4237451325', 'W4247503312'];
+  /** As many as the most-reviewed work has. */
+  const MANY = Array.from({ length: 171 }, (_, i) => `W${4_390_000_001 + i}`);
+  const url = (id: string) => `https://openalex.org/${id}`;
+  const refusal = (status: number, body: object) => () =>
+    new Response(JSON.stringify(body), { status });
+
+  interface Upstream {
+    /** Reviews the works list leaves out: ruled out by the filters or the view. */
+    leftOut?: readonly string[];
+    links?: StubbedAnswer;
+    linksMeta?: object;
+    /** Overrides the works list's answer to a request. */
+    list?: (request: URL) => StubbedAnswer | undefined;
+    listMeta?: object;
+    /** Overrides the query object's answer. */
+    query?: StubbedAnswer;
+    recorded?: number;
+    seedId?: string;
+  }
+
+  /** The works a request names, by whichever route: the last `openalex` clause, or the OR branch. */
+  const namedWorks = ({ init, url: sent }: SentRequest): string[] => {
+    if (init?.method !== 'POST') {
+      return (/openalex:([^,]*)$/.exec(sent.searchParams.get('filter') ?? '')?.[1] ?? '').split(
+        '|',
+      );
+    }
+    const { oqo } = JSON.parse(String(init.body)) as {
+      oqo: { filter_rows: { filters?: { column_id: string; value: string }[] }[] };
+    };
+    return (oqo.filter_rows.at(-1)?.filters ?? []).map(({ value }) => value);
+  };
+
+  /** One call on a seed `reviews` links to, through the real service. */
+  async function walk(
+    reviews: readonly string[],
+    args: Record<string, unknown> = {},
+    upstream: Upstream = {},
+  ) {
+    const { leftOut = [], recorded = reviews.length, seedId = 'W2045435533' } = upstream;
+    const answerNamed = (request: SentRequest, params: URLSearchParams) => {
+      const matched = namedWorks(request).filter((id) => !leftOut.includes(id));
+      const perPage = Number(params.get('per_page'));
+      return {
+        meta: {
+          count: matched.length,
+          page: null,
+          per_page: perPage,
+          next_cursor: matched.length > perPage ? 'c2' : null,
+          ...upstream.listMeta,
+        },
+        results: matched.slice(0, perPage).map((id) => ({ id: url(id), display_name: id })),
+      };
+    };
+    const requests: SentRequest[] = await useStubbedOpenAlex((sent, init) => {
+      if (sent.pathname.startsWith('/works/')) {
+        return { id: url(seedId), display_name: 'Seed', reviewed_by_count: recorded };
+      }
+      if (sent.pathname === '/links') {
+        return (
+          upstream.links ?? {
+            meta: {
+              count: reviews.length,
+              per_page: 200,
+              next_cursor: null,
+              ...upstream.linksMeta,
+            },
+            results: reviews.map((id) => ({ origin: url(id), target: url(seedId) })),
+          }
+        );
+      }
+      if (sent.pathname === '/works') {
+        return upstream.list?.(sent) ?? answerNamed({ init, url: sent }, sent.searchParams);
+      }
+      if (sent.pathname === '/query') {
+        const { oxurl } = JSON.parse(String(init?.body)) as { oxurl: string };
+        const asked = new URL(oxurl, 'https://api.openalex.org').searchParams;
+        const [column_id, value] = (asked.get('filter') ?? '').split(':');
+        return {
+          oqo: {
+            get_rows: 'works',
+            ...(asked.has('corpus') && { corpus: asked.get('corpus') }),
+            filter_rows: [{ column_id, value, operator: 'has' }],
+          },
+        };
+      }
+      return sent.pathname === '/'
+        ? (upstream.query ?? answerNamed({ init, url: sent }, sent.searchParams))
+        : undefined;
+    });
+    const result = await runToolContract(getCitationGraphTool, {
+      seed_id: seedId,
+      direction: 'reviews',
+      select: ['id'],
+      ...args,
+    } as never);
+    const structured = result.structuredContent as {
+      error?: { code: number; message: string; data: Record<string, unknown> };
+      meta: Record<string, unknown>;
+      notice?: string;
+      results: { id: string }[];
+    };
+    return {
+      ids: (structured.results ?? []).map(({ id }) => id.replace('https://openalex.org/', '')),
+      notice: structured.notice ?? '',
+      requests,
+      result,
+      /** Each request as its method, path, and how many works it names. */
+      sent: requests.map((request) => {
+        const lists = ['/works', '/'].includes(request.url.pathname);
+        return `${request.init?.method ?? 'GET'} ${request.url.pathname}${lists ? ` ${namedWorks(request).length}` : ''}`;
+      }),
+      structured,
+      text: textOf(result),
+    };
+  }
+
+  const bodyOf = (request: SentRequest | undefined) => JSON.parse(String(request?.init?.body));
+  const paramsOf = (request: SentRequest | undefined) => {
+    const params = Object.fromEntries(new URLSearchParams(queryOf(request?.url)));
+    return params as Record<string, string>;
+  };
+
+  describe('up to 100 reviews', () => {
+    it('lists the works OpenAlex links as reviews, in one works request', async () => {
+      const { ids, notice, requests, sent, structured, text } = await walk(FEW, {
+        sort: '-publication_date',
+        cursor: 'c9',
+        per_page: 3,
+      });
+      expect(sent).toEqual(['GET /works/W2045435533', 'GET /links', 'GET /works 4']);
+      expect(paramsOf(requests[1])).toMatchObject({
+        filter: 'target:W2045435533,link_type:review',
+      });
+      expect(paramsOf(requests[2])).toEqual({
+        filter: `openalex:${FEW.join('|')}`,
+        sort: 'publication_date:desc',
+        select: 'id,display_name',
+        per_page: '3',
+        cursor: 'c9',
+      });
+      expect(ids).toEqual(FEW.slice(0, 3));
+      expect(structured.meta).toEqual({ count: 4, per_page: 3, next_cursor: 'c2' });
+      expect(structured).toMatchObject({
+        echo: 'seed_id="W2045435533" | direction=reviews | sort="-publication_date"',
+        totalCount: 4,
+      });
+      expect(notice).toBe('');
+      expect(text).toContain('**4 edge(s) — 3 per page** — next cursor: `c2`');
+      for (const id of ids) expect(text).toContain(url(id));
+    });
+
+    it('takes exactly 100 in that one request, and 101 in none', async () => {
+      const at = await walk(MANY.slice(0, 100));
+      expect(at.sent.slice(2)).toEqual(['GET /works 100']);
+      const past = await walk(MANY.slice(0, 101));
+      expect(past.sent.slice(2)).toEqual(['POST / 101']);
+      expect(past.structured.meta.count).toBe(101);
+    });
+
+    it('narrows the reviews by a caller’s own openalex filter, as a condition of its own', async () => {
+      const { requests } = await walk(FEW, {
+        filters: { openalex: 'W4244523272', publication_year: '2016' },
+      });
+      expect(paramsOf(requests[2]).filter).toBe(
+        `openalex:W4244523272,publication_year:2016,openalex:${FEW.join('|')}`,
+      );
+    });
+
+    it('looks up the reviews of the work a merged-away seed became', async () => {
+      const { notice, requests } = await walk(
+        FEW,
+        { seed_id: 'W4298487478' },
+        { seedId: 'W83951533' },
+      );
+      expect(paramsOf(requests[1]).filter).toBe('target:W83951533,link_type:review');
+      expect(notice).toContain('W4298487478 was merged into W83951533');
+    });
+  });
+
+  describe('over 100 reviews', () => {
+    it('lists them all as one query, in the caller’s order, projection, and page', async () => {
+      const { ids, notice, requests, sent, structured } = await walk(MANY, {
+        sort: '-publication_date',
+        cursor: 'c9',
+        per_page: 25,
+      });
+      expect(sent).toEqual(['GET /works/W2045435533', 'GET /links', 'POST / 171']);
+      expect(paramsOf(requests[2])).toEqual({ cursor: 'c9', per_page: '25' });
+      expect(bodyOf(requests[2])).toEqual({
+        oqo: {
+          get_rows: 'works',
+          filter_rows: [
+            { join: 'or', filters: MANY.map((value) => ({ column_id: 'ids.openalex', value })) },
+          ],
+        },
+        select: 'id,display_name',
+        sort: 'publication_date:desc',
+      });
+      expect(ids).toEqual(MANY.slice(0, 25));
+      expect(structured.meta).toEqual({ count: 171, per_page: 25, next_cursor: 'c2' });
+      expect(notice).toBe('');
+    });
+
+    it('sends no select for a whole record, and no sort when none was given', async () => {
+      const { requests } = await walk(MANY, { select: ['*'] });
+      expect(Object.keys(bodyOf(requests[2]))).toEqual(['oqo']);
+      expect(paramsOf(requests[2])).toEqual({ cursor: '*', per_page: '25' });
+    });
+
+    it('applies the caller’s filters in the works list, then lists what they leave', async () => {
+      const leftOut = [MANY[3], MANY[150]] as string[];
+      const view = { corpus: 'all', include_pulled: false, include_parts: true };
+      const { requests, sent, structured } = await walk(
+        MANY,
+        { filters: { publication_year: '!2016..2018' }, sort: 'fwci', cursor: 'c9', ...view },
+        { leftOut },
+      );
+      expect(sent.slice(2)).toEqual(['GET /works 100', 'GET /works 71', 'POST / 169']);
+      for (const [index, batch] of [MANY.slice(0, 100), MANY.slice(100)].entries()) {
+        expect(paramsOf(requests[index + 2])).toEqual({
+          filter: `publication_year:!2016-2018,openalex:${batch.join('|')}`,
+          corpus: 'all',
+          include_pulled: 'false',
+          include_parts: 'true',
+          select: 'id,display_name',
+          per_page: '100',
+          cursor: '*',
+        });
+      }
+      expect(namedWorks(requests[4] as SentRequest)).toEqual(
+        MANY.filter((id) => !leftOut.includes(id)),
+      );
+      // The view goes where OpenAlex reads it for a query: `corpus` in it, the others in the URL.
+      expect(bodyOf(requests[4]).oqo.corpus).toBe('all');
+      expect(paramsOf(requests[4])).toEqual({
+        include_pulled: 'false',
+        include_parts: 'true',
+        cursor: 'c9',
+        per_page: '25',
+      });
+      expect(bodyOf(requests[4]).sort).toBe('fwci');
+      expect(structured.meta.count).toBe(169);
+    });
+
+    it('lists what the filters leave as any works list once that is 100 or fewer', async () => {
+      const { ids, requests, sent, structured } = await walk(
+        MANY,
+        { filters: { type: 'peer-review' }, sort: 'fwci', cursor: 'c9', per_page: 5 },
+        { leftOut: MANY.slice(0, 160) },
+      );
+      expect(sent.slice(2)).toEqual(['GET /works 100', 'GET /works 71', 'GET /works 11']);
+      expect(paramsOf(requests[4])).toEqual({
+        filter: `type:peer-review,openalex:${MANY.slice(160).join('|')}`,
+        sort: 'fwci',
+        select: 'id,display_name',
+        per_page: '5',
+        cursor: 'c9',
+      });
+      expect(ids).toEqual(MANY.slice(160, 165));
+      expect(structured.meta.count).toBe(11);
+    });
+
+    it('sends a text search on with the works, since it sets their order', async () => {
+      const { requests, sent } = await walk(MANY, {
+        filters: { publication_year: '2024', 'title.search': 'sugar palm' },
+        corpus: 'all',
+      });
+      expect(sent.slice(2)).toEqual([
+        'GET /works 100',
+        'GET /works 71',
+        'POST /query',
+        'POST / 171',
+      ]);
+      expect(bodyOf(requests[4])).toEqual({
+        oxurl: '/works?filter=title.search%3Asugar+palm&corpus=all',
+      });
+      const { oqo } = bodyOf(requests[5]);
+      expect(oqo.corpus).toBe('all');
+      expect(oqo.filter_rows).toHaveLength(2);
+      expect(oqo.filter_rows[0]).toEqual({
+        column_id: 'title.search',
+        value: 'sugar palm',
+        operator: 'has',
+      });
+    });
+
+    it('carries the merged-away IDs the filters named, which a query’s answer leaves out', async () => {
+      const merged_ids = [{ id: url('W4298487478'), merge_into_id: url('W83951533') }];
+      const list = (request: URL) => ({
+        meta: { count: 60, per_page: 100, next_cursor: null, merged_ids },
+        results: (/openalex:([^,]*)$/.exec(request.searchParams.get('filter') ?? '')?.[1] ?? '')
+          .split('|')
+          .slice(0, 60)
+          .map((id) => ({ id: url(id), display_name: id })),
+      });
+      const { sent, structured, text } = await walk(
+        MANY,
+        { filters: { referenced_works: 'W4298487478' } },
+        { list },
+      );
+      expect(sent.at(-1)).toBe('POST / 120');
+      expect(structured.meta.merged_ids).toEqual(merged_ids);
+      expect(text).toContain('W4298487478 merged into');
+    });
+  });
+
+  /**
+   * What OpenAlex answers each refused request with, by route (live, 2026-12-29). The filter is
+   * refused where it is applied; the sort and projection by the query first, in words of its own.
+   */
+  describe('a refused request fails the same on both routes', () => {
+    const invalid = (message: string) =>
+      refusal(400, { error: 'Invalid query parameters error.', message });
+    const validation = (type: string, message: string, location: string) =>
+      refusal(400, { validation: { valid: false, errors: [{ type, message, location }] } });
+
+    it.each<[string, Record<string, unknown>, string, StubbedAnswer, StubbedAnswer | undefined]>([
+      [
+        'an unknown filter field',
+        { filters: { nope: '1' } },
+        'upstream_invalid_params',
+        invalid(
+          'nope is not a valid field. Valid fields are underscore or hyphenated versions of: abstract.search',
+        ),
+        undefined,
+      ],
+      [
+        'a name where a filter takes an ID',
+        { filters: { 'authorships.author.id': 'Albert' } },
+        'upstream_invalid_id_value',
+        invalid("'Albert' is not a valid OpenAlex ID."),
+        undefined,
+      ],
+      [
+        'an unknown select field',
+        { select: ['id', 'nope'] },
+        'upstream_invalid_params',
+        invalid('nope is not a valid select field. Valid fields for select are: id, doi, title'),
+        validation(
+          'invalid_select_column',
+          "'nope' is not a selectable field on 'works'",
+          'select[1]',
+        ),
+      ],
+      [
+        'an unknown sort field',
+        { sort: '-nope' },
+        'upstream_invalid_params',
+        invalid(
+          'nope is not a valid field. Valid fields are underscore or hyphenated versions of: abstract.search',
+        ),
+        validation(
+          'invalid_column',
+          "'nope' is not a sortable column on 'works'",
+          'sort_by[0].column_id',
+        ),
+      ],
+      [
+        'a relevance sort with no search',
+        { sort: 'relevance_score' },
+        'upstream_sort_requires_search',
+        invalid(
+          'Must include a search query (such as ?search=example or /filter=fulltext.search:example) in order to sort by relevance_score.',
+        ),
+        validation(
+          'relevance_sort_requires_search',
+          "Sorting by 'relevance_score' requires a search clause (e.g. ?search=example or a *.search filter such as display_name.search:example).",
+          'sort_by[0].column_id',
+        ),
+      ],
+      [
+        'a sort only a paid plan has',
+        { sort: '-updated_date' },
+        'upstream_plan_required',
+        refusal(403, {
+          error: 'Plan upgrade required',
+          message:
+            'Sorting by "updated_date:desc" is part of daily sync, which comes with the Member+ and Partner plans.',
+        }),
+        refusal(403, {
+          error: 'Plan upgrade required',
+          message:
+            'OQL that filters or sorts by "updated_date" is part of daily sync, which comes with the Member+ and Partner plans.',
+        }),
+      ],
+    ])('%s', async (_label, args, reason, list, query) => {
+      const upstream = { list: () => list, ...(query && { query }) };
+      const few = await walk(FEW, args, upstream);
+      const many = await walk(MANY, args, upstream);
+
+      expect(few.structured.error?.data.reason).toBe(reason);
+      const withoutId = ({ code, data, message }: NonNullable<typeof few.structured.error>) => {
+        const { requestId: _requestId, ...rest } = data;
+        return { code, data: rest, message };
+      };
+      expect(few.structured.error).toBeDefined();
+      expect(many.structured.error && withoutId(many.structured.error)).toEqual(
+        few.structured.error && withoutId(few.structured.error),
+      );
+      expect(many.sent.slice(2)).toEqual(
+        query ? ['POST / 171', 'GET /works 100'] : ['GET /works 100', 'GET /works 71'],
+      );
+    });
+
+    it('keeps the query’s own refusal of what the works list takes', async () => {
+      const message = 'filter_rows holds more conditions than one query may.';
+      const { structured, sent } = await walk(
+        MANY,
+        {},
+        {
+          query: validation('invalid_body', message, 'filter_rows'),
+        },
+      );
+      expect(sent.slice(2)).toEqual(['POST / 171', 'GET /works 100']);
+      expect(structured.error).toMatchObject({
+        message,
+        data: { reason: 'upstream_invalid_params_other' },
+      });
+    });
+
+    it('asks the works list nothing about a failure that is no refusal', async () => {
+      const { structured, sent } = await walk(
+        MANY,
+        {},
+        {
+          query: refusal(429, { error: 'Rate limit', message: 'slow', reason: 'daily_budget' }),
+        },
+      );
+      expect(sent.slice(2)).toEqual(['POST / 171']);
+      expect(structured.error?.data.reason).toBe('upstream_budget_exhausted');
+    });
+  });
+
+  describe('a page that shows fewer than OpenAlex links', () => {
+    const GAP = (matched: number) =>
+      `The seed work W2045435533 records 2 reviews (\`reviewed_by_count\`), more than the ${matched} this walk matches. Not yet widened here, each bringing back works this view leaves out:`;
+    const [first, second] = ['W7105786664', 'W7083804720'];
+    const two = [first, second] as string[];
+
+    it('names corpus "all" and neither other input, which an ID list has already widened', async () => {
+      const { notice } = await walk(two, {}, { leftOut: [second as string] });
+      expect(notice).toBe(
+        `${GAP(1)} \`corpus: "all"\` (expansion-corpus works). The seed's count is OpenAlex's own tally, which no view is guaranteed to match.`,
+      );
+    });
+
+    it('says nothing once both are shown', async () => {
+      const { notice, requests } = await walk(two, { corpus: 'all' });
+      expect(paramsOf(requests[2]).corpus).toBe('all');
+      expect(notice).toBe('');
+    });
+
+    it.each([
+      [{ include_pulled: false }, ['corpus', 'include_pulled']],
+      [{ include_parts: false }, ['corpus', 'include_parts']],
+      [{ corpus: 'all', include_pulled: false }, ['include_pulled']],
+      [{ include_pulled: true, include_parts: true }, ['corpus']],
+    ])('names what %j leaves out', async (view, named) => {
+      const { notice } = await walk(two, view, { leftOut: [second as string] });
+      expect(notice.startsWith(GAP(1))).toBe(true);
+      expect(
+        [...notice.matchAll(/`(corpus|include_pulled|include_parts): /g)].map((m) => m[1]),
+      ).toEqual(named);
+    });
+
+    it('says every input is widened when none leaves a review out', async () => {
+      const { notice } = await walk(two, { corpus: 'all' }, { leftOut: [second as string] });
+      expect(notice).toContain('Every works view input is already widened.');
+    });
+
+    it('stays silent under filters and on a later page', async () => {
+      for (const args of [{ filters: { type: 'peer-review' } }, { cursor: 'c2' }]) {
+        const { notice } = await walk(two, args, { leftOut: [second as string] });
+        expect(notice).toBe('');
+      }
+    });
+  });
+
+  describe('a page with no reviews', () => {
+    const NONE =
+      'OpenAlex links no reviews to the seed work W2045435533. It has linked only part of the reviews it holds, so this does not show that the work was never reviewed.';
+
+    it.each([
+      [{}, 25],
+      [{ per_page: 500 }, 100],
+      [{ cursor: 'c2' }, 25],
+      [{ filters: { type: 'peer-review' } }, 25],
+    ])('says OpenAlex links none, and asks for no list, on %j', async (args, per_page) => {
+      const { notice, sent, structured, text } = await walk([], args);
+      expect(sent).toEqual(['GET /works/W2045435533', 'GET /links']);
+      expect(structured.meta).toEqual({ count: 0, per_page, next_cursor: null });
+      expect(structured).toMatchObject({ results: [], totalCount: 0 });
+      expect(notice).toContain(NONE);
+      expect(notice).not.toContain('Verify the seed_id');
+      expect(quotedNotice(text).quoted).toBe(notice);
+    });
+
+    it.each([
+      ['few', FEW, 4],
+      ['many', MANY, 171],
+    ])('says how many the filters ruled out, of %s', async (_label, reviews, linked) => {
+      const { notice, structured } = await walk(
+        reviews,
+        { filters: { publication_year: '1999' } },
+        { leftOut: reviews },
+      );
+      expect(structured.meta).toMatchObject({ count: 0, next_cursor: null });
+      expect(notice).toBe(
+        `OpenAlex links ${linked} reviews to the seed work W2045435533, but none matches this request: seed_id="W2045435533" | direction=reviews | filters={"publication_year":"1999"}. To see them, broaden \`filters\` or widen the works view with \`corpus: "all"\` (expansion-corpus works).`,
+      );
+    });
+
+    it('checks sort and select when the filters rule out every one of many', async () => {
+      const { requests, sent } = await walk(
+        MANY,
+        { filters: { publication_year: '1999' }, sort: 'fwci' },
+        { leftOut: MANY },
+      );
+      expect(sent.slice(2)).toEqual(['GET /works 100', 'GET /works 71', 'GET /works 100']);
+      expect(paramsOf(requests[4]).sort).toBe('fwci');
+    });
+
+    it('says once that the view left out every one', async () => {
+      const { notice } = await walk(FEW.slice(0, 1), {}, { leftOut: FEW });
+      expect(notice).toBe(
+        'OpenAlex links 1 review to the seed work W2045435533, but none matches this request: seed_id="W2045435533" | direction=reviews. To see them, widen the works view with `corpus: "all"` (expansion-corpus works).',
+      );
+    });
+
+    it('reads an empty page past the last one as the end of the walk', async () => {
+      const { notice } = await walk(FEW, { cursor: 'c2' }, { leftOut: FEW });
+      expect(notice).toMatch(/^Pagination exhausted for /);
+      expect(notice).not.toContain('links');
+    });
+  });
+
+  describe('a stopped request', () => {
+    const stopped = { timed_out: true };
+    it.each<[string, readonly string[], Record<string, unknown>, Upstream]>([
+      ['the links, which then name none', [], {}, { linksMeta: stopped, recorded: 3 }],
+      ['the links, which then name some', FEW, {}, { linksMeta: stopped, recorded: 9 }],
+      ['the list', FEW, {}, { listMeta: stopped, leftOut: FEW }],
+      ['the query', MANY, {}, { listMeta: stopped, recorded: 180 }],
+      [
+        'a request that applied the filters',
+        MANY,
+        { filters: { type: 'peer-review' } },
+        {
+          list: (sent) =>
+            sent.searchParams.get('per_page') === '100' && sent.href.includes(MANY[0] as string)
+              ? { meta: { count: 0, per_page: 100, next_cursor: null, ...stopped }, results: [] }
+              : undefined,
+        },
+      ],
+    ])(
+      'marks the page partial when OpenAlex stopped %s',
+      async (_label, reviews, args, upstream) => {
+        const { notice, structured, text } = await walk(reviews, args, upstream);
+        expect(structured.meta.timed_out).toBe(true);
+        expect(notice).toMatch(/^OpenAlex stopped this query after 5 seconds/);
+        expect(notice).not.toMatch(/links|records \d/);
+        expect(text).toContain('**Timed out:** true');
+      },
+    );
+
+    it('carries no flag when nothing was stopped', async () => {
+      for (const reviews of [[], FEW, MANY]) {
+        expect((await walk(reviews)).structured.meta).not.toHaveProperty('timed_out');
+      }
+    });
+  });
+
+  it.each(['cites', 'cited_by', 'related_to', 'cited_works'])(
+    'keeps %s reserved in filters, before any request',
+    async (key) => {
+      const { sent, structured } = await walk(FEW, { filters: { [key]: 'W1' } });
+      expect(sent).toEqual([]);
+      expect(structured.error?.data.reason).toBe('reserved_filter_key');
+    },
+  );
+
+  it('refuses include_unmatched before any request', async () => {
+    const { sent, structured } = await walk(FEW, { include_unmatched: true });
+    expect(sent).toEqual([]);
+    expect(structured.error?.data).toMatchObject({
+      reason: 'unmatched_without_references',
+      direction: 'reviews',
+    });
+  });
+
+  it('gives every request what the ones before it left of the 50 s', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const slow = (body: object) => () => {
+      vi.setSystemTime(Date.now() + 30_000);
+      return Response.json(body);
+    };
+    const { sent, structured } = await walk(
+      FEW,
+      {},
+      {
+        links: slow({
+          meta: { next_cursor: null },
+          results: FEW.map((id) => ({ origin: url(id) })),
+        }),
+        list: () => slow({ meta: { count: 4, per_page: 25, next_cursor: null }, results: [] }),
+      },
+    );
+    expect(sent).toHaveLength(3);
+    expect(structured.error).toBeUndefined();
+
+    const late = await walk(
+      FEW,
+      {},
+      {
+        links: () => {
+          vi.setSystemTime(Date.now() + 50_000);
+          return Response.json({ meta: { next_cursor: null }, results: [{ origin: url('W1') }] });
+        },
+      },
+    );
+    expect(late.sent).toEqual(['GET /works/W2045435533', 'GET /links']);
+    expect(late.structured.error?.data).toMatchObject({
+      reason: 'upstream_timeout',
+      path: '/works',
+    });
+  });
+
+  it('describes what reviews returns, costs, and leaves out', () => {
+    const { corpus, direction, include_parts, include_pulled } = getCitationGraphTool.input.shape;
+    expect(direction.description).toMatch(/"reviews": works that review seed_id/);
+    expect(getCitationGraphTool.description).toMatch(/`reviews`/);
+    for (const field of [corpus, include_parts, include_pulled]) {
+      expect(field.description).toMatch(/`reviews`/);
+    }
+    expect(getCitationGraphTool.enrichment?.notice.description).toMatch(/reviewed_by_count/);
+    expect(getCitationGraphTool.enrichment?.budget.description).toBeDefined();
   });
 });

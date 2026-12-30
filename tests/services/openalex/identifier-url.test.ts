@@ -1,12 +1,16 @@
 /**
  * @fileoverview Tests for the identifier-URL readers: every host, scheme, and case a DOI, ORCID,
- * ROR, PubMed, PubMed Central, or Wikidata URL is written in, and the look-alikes that are none of
- * them. Their timing shapes live in `security.test.ts`.
+ * ROR, PubMed, PubMed Central, or Wikidata URL is written in, a bare ROR, and the look-alikes that
+ * are none of them. Their timing shapes live in `security.test.ts`.
  * @module services/openalex/identifier-url.test
  */
 
 import { describe, expect, it } from 'vitest';
-import { readIdentifierUrl, readWikidataId } from '@/services/openalex/identifier-url.js';
+import {
+  isBareRor,
+  readIdentifierUrl,
+  readWikidataId,
+} from '@/services/openalex/identifier-url.js';
 
 const DOI = {
   scheme: 'doi',
@@ -169,6 +173,38 @@ describe('readIdentifierUrl (gh #172)', () => {
     'https://pmc.ncbi.nlm.nih.gov/articles/PMC/',
   ])('leaves %j unread', (value) => {
     expect(readIdentifierUrl(value)).toBeUndefined();
+  });
+});
+
+describe('isBareRor (gh #185)', () => {
+  it.each(['021nxhr62', '00f54p054', '00F54P054', '005781934', '059636586'])(
+    'reads %s as a ROR',
+    (value) => {
+      expect(isBareRor(value)).toBe(true);
+    },
+  );
+
+  it.each([
+    '',
+    '21491125',
+    '121nxhr62',
+    // `i`, `l`, `o`, and `u` are left out of the base32 a ROR is written in
+    '02inxhr62',
+    '02lnxhr62',
+    '02onxhr62',
+    '02unxhr62',
+    '021nxhr6',
+    '021nxhr6x',
+    '021nxhr622',
+    '021nxhr62/',
+    '021nxhr62?lang=en',
+    '021nxhr62\n',
+    ' 021nxhr62',
+    '021nxhr6２',
+    'ror:021nxhr62',
+    'https://ror.org/021nxhr62',
+  ])('does not read %j as one', (value) => {
+    expect(isBareRor(value)).toBe(false);
   });
 });
 

@@ -6,14 +6,20 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
+import { codeSpan, escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { idMerge, mergedIdNotice } from '@/mcp-server/tools/merged-ids.js';
 import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
-import { codeSpan, joinNotices } from '@/mcp-server/tools/record-page.js';
+import { joinNotices } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
+import { droppedWildcardNotice } from '@/mcp-server/tools/search-texts.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
-import { storedWikidataListNotice } from '@/services/openalex/filter-values.js';
+import {
+  PUBLIC_COUNTRY_GROUPS,
+  storedWikidataListNotice,
+  unmatchedRorNotice,
+} from '@/services/openalex/filter-values.js';
+import { isShortName, matchedByAlias } from '@/services/openalex/name-search.js';
 import {
   getOpenAlexService,
   type IdentifierResolution,
@@ -23,6 +29,7 @@ import {
   AUTOCOMPLETE_ENTITY_TYPES,
   type AutocompleteEntityType,
   type AutocompleteParams,
+  type AutocompleteResult,
   type EntityType,
 } from '@/services/openalex/types.js';
 
@@ -45,6 +52,7 @@ function orList(words: string[]): string {
 interface NameSearchInput {
   entity_type?: AutocompleteEntityType | undefined;
   filters?: Record<string, string> | undefined;
+  query: string;
 }
 
 /**
@@ -70,9 +78,16 @@ function noticeText(value: string | Record<string, string>): string {
   return escapeMarkdown(JSON.stringify(value));
 }
 
-/** Where a name search looked: ` among institutions with filters={…}`, or ` across all entity types`. */
+/**
+ * Where a name search looked: ` among institutions with filters={…}`, or ` across all entity types`.
+ * Empty for a short name with no entity_type, whose search covers only some of the types:
+ * `secondLookupNotice()` follows with which.
+ */
 function nameSearchScope(input: NameSearchInput): string {
-  const types = input.entity_type ? ` among ${input.entity_type}` : ' across all entity types';
+  if (input.entity_type === undefined) {
+    return isShortName(input.query) ? '' : ' across all entity types';
+  }
+  const types = ` among ${input.entity_type}`;
   return hasFilters(input) ? `${types} with filters=${noticeText(input.filters)}` : types;
 }
 
@@ -80,15 +95,68 @@ function nameSearchScope(input: NameSearchInput): string {
  * What to try after a name search matched nothing. Filters come first when they applied, since
  * one may exclude the match; omitting entity_type is never offered alongside them, as filters
  * apply to a name search only with entity_type. With no entity_type, a typed search is the
- * suggestion: cross-type autocomplete misses names a one-type search finds (`p53` among keywords).
+ * suggestion: cross-type autocomplete misses names a one-type search finds. A short name is told
+ * so by `secondLookupNotice()`, beside the types its search left out.
  */
-function nameMissAdvice(input: NameSearchInput): string {
+function nameMissAdvice(input: NameSearchInput): string | undefined {
   if (hasFilters(input)) {
     return 'Loosen or drop filters first — they may exclude the match — then try a shorter name or alternate spelling.';
+  }
+  if (isShortName(input.query)) {
+    return input.entity_type
+      ? 'Try an alternate spelling or a longer form of the name, or omit entity_type, which searches a name this short among authors, institutions, countries, licenses, and sources.'
+      : undefined;
   }
   return input.entity_type
     ? 'Try a shorter name, alternate spelling, or omit entity_type to search across all types.'
     : 'Try a shorter name or alternate spelling, or pass entity_type to search one type — a one-type search can find names the cross-type search misses.';
+}
+
+/**
+ * What a name search's second request found or failed to, to follow what its matches mean. A short
+ * name needs it on every outcome, since the types OpenAlex left out may hold what the caller
+ * meant; a pulled check only when it failed, since the works it leaves unmarked read as sound.
+ */
+function secondLookupNotice({
+  pulledCheckFailedReason,
+  results,
+  shortName,
+}: AutocompleteResult): string | undefined {
+  if (pulledCheckFailedReason !== undefined) {
+    return `The works among these matches could not be checked for retracted, withdrawn, or removed ones (reason ${pulledCheckFailedReason}), so none is marked — pass a work's ID as \`query\` to check it.`;
+  }
+  if (shortName === undefined) return;
+  const { failedReason, sourceMatches } = shortName;
+  let lookup = 'only the top source match (with any other of the same name) was added';
+  if (failedReason !== undefined) {
+    lookup = `the source lookup run beside that search failed upstream (reason ${failedReason}), so a journal of this name may be missing`;
+  } else if (sourceMatches === 0) {
+    lookup = 'a source lookup found none with works';
+  }
+  const sources = failedReason === undefined && sourceMatches === 0 ? '' : 'sources, ';
+  const longer = results.length === 0 ? ', or try a longer form of the name' : '';
+  return `With no entity_type, OpenAlex searches a name of five characters or fewer only among authors, institutions, countries, and licenses, and ${lookup} — pass entity_type to search ${sources}works, topics, keywords, publishers, or funders${longer}.`;
+}
+
+/**
+ * For a list led by a country, license, or other filter value that OpenAlex found by another name:
+ * no entity matched, and the leading row need not be what the caller meant (`EU` is in the
+ * description of ten countries, led by the United Kingdom).
+ */
+function aliasMatchNotice(query: string, [first]: AutocompleteResult['results']) {
+  return first && matchedByAlias(first, query)
+    ? `The first match, ${escapeMarkdown(first.display_name ?? first.id)}, is not named ${noticeText(query)}: OpenAlex found it by another name or its description, so check that it is what you mean.`
+    : undefined;
+}
+
+/**
+ * A wildcard OpenAlex dropped from a `.search` filter of a name search. The name itself goes to
+ * autocomplete, which is no stemmed search.
+ */
+function filterWildcardNotice(nameSearch: AutocompleteParams | undefined): string | undefined {
+  if (nameSearch?.entityType === undefined) return;
+  const { entityType, filters } = nameSearch;
+  return droppedWildcardNotice({ entityType, filters });
 }
 
 /** An identifier scheme as a notice names it: `openalex` → `OpenAlex ID`, `doi` → `DOI`. */
@@ -116,7 +184,7 @@ function arxivMissNotice(missed: string, miss: IdentifierResolution['arxivMiss']
     return `${missed} by its DOI, and ${miss.candidates.length} works hold an arXiv location at its landing page: ${miss.candidates.join(', ')} — pass one as \`query\` to resolve it.`;
   }
   return miss.fallbackFailedReason === 'upstream_budget_exhausted'
-    ? `${missed} by its DOI, and the landing-page lookup that finds a work without that DOI was refused (reason upstream_budget_exhausted) — call again after the daily budget refills at midnight UTC.`
+    ? `${missed} by its DOI, and the landing-page lookup that finds a work without that DOI was refused (reason upstream_budget_exhausted) — call again after the budget refills, which it does once a day.`
     : `${missed} by its DOI, and the landing-page lookup that finds a work without that DOI failed upstream (reason ${miss.fallbackFailedReason}) — call again to complete it.`;
 }
 
@@ -130,21 +198,24 @@ function idMissNotice(
   nameFallback: IdentifierResolution['nameFallback'],
   matched: number,
   input: NameSearchInput,
-): string {
+): string | undefined {
   if (!nameFallback) {
-    return `${missed}. It was not searched as a name: filters apply to a name search only with entity_type — pass entity_type to search one type by name with these filters, or drop filters to search every type.`;
+    return `${missed}. It was not searched as a name: filters apply to a name search only with entity_type — pass entity_type to search one type by name with these filters, or drop filters to search by name without them.`;
   }
   if (nameFallback.failedReason !== undefined) {
     return `${missed}, and the name search it fell back to failed upstream (reason ${nameFallback.failedReason}) — call again to complete it.`;
   }
   return matched > 0
     ? `${missed}, so it was searched as a name${nameSearchScope(input)} instead.`
-    : `${missed}, and as a name it matched nothing${nameSearchScope(input)}. ${nameMissAdvice(input)}`;
+    : joinNotices([
+        `${missed}, and as a name it matched nothing${nameSearchScope(input)}.`,
+        nameMissAdvice(input),
+      ]);
 }
 
 export const resolveNameTool = tool('openalex_resolve_name', {
   description:
-    "Resolve a name or an identifier to an OpenAlex ID. ALWAYS use this before filtering by entity — names are ambiguous, IDs are not. A name returns up to 10 autocomplete matches with disambiguation hints. An identifier — OpenAlex ID, DOI, ORCID, ROR, PMID, PMCID, ISSN, or arXiv ID, bare or in URL form — resolves directly to the record it addresses instead of running a name search. An arXiv ID resolves to its work under any entity_type, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Short names share the bare OpenAlex ID shape (keyword p53 reads as publisher ID P53), so a bare OpenAlex ID that resolves nothing is searched as a name next. Two identifiers can address more than one entity type: a ROR names an organization's institution, funder, and publisher records alike, so it returns each one that exists (institution first) unless entity_type picks one of those three; and a Crossref Funder Registry DOI (10.13039/…) resolves to the funder unless entity_type is works. An award ID (G…, bare or as an OpenAlex URL) is not looked up, since OpenAlex has no award autocomplete: it returns no matches and a notice naming the openalex_search_entities call that opens the award. Under entity_type, a bare G… is searched as a name of that type instead.",
+    "Resolve a name or an identifier to an OpenAlex ID. ALWAYS use this before filtering by entity — names are ambiguous, IDs are not. A name returns up to 10 autocomplete matches with disambiguation hints; with no entity_type they can include a country, license, SDG, work type, or language, each naming in `filter_key` the works filter its ID goes in. A name of five characters or fewer with no entity_type is searched only among authors, institutions, countries, and licenses, with the top source match added after those 10: pass entity_type to find a short name of another entity type. A work OpenAlex marks pulled (retracted, withdrawn, or removed) carries `is_pulled: true`, found by name or identifier. An identifier — OpenAlex ID, DOI, ORCID, ROR, PMID, PMCID, ISSN, or arXiv ID, bare or in URL form — resolves directly to the record it addresses instead of running a name search. An arXiv ID resolves to its work under any entity_type, found by its arXiv landing page when OpenAlex holds no work under its arXiv DOI, one billed list request. Short names share the bare OpenAlex ID shape (keyword p53 reads as publisher ID P53), so a bare OpenAlex ID that resolves nothing is searched as a name next. Two identifiers can address more than one entity type: a ROR names an organization's institution, funder, and publisher records alike, so it returns each one that exists (institution first) unless entity_type picks one of those three; and a Crossref Funder Registry DOI (10.13039/…) resolves to the funder unless entity_type is works. An award ID (G…, bare or as an OpenAlex URL) is not looked up, since OpenAlex has no award autocomplete: it returns no matches and a notice naming the openalex_search_entities call that opens the award. Under entity_type, a bare G… is searched as a name of that type instead.",
   sourceUrl:
     'https://github.com/cyanheads/openalex-mcp-server/blob/main/src/mcp-server/tools/definitions/resolve-name.tool.ts',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -159,9 +230,9 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     {
       reason: 'filters_without_entity_type',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A name `query` passed `filters` without `entity_type`. Filter fields belong to one entity type, and a name search across every type takes no filters.',
+      when: 'A name `query` passed `filters` without `entity_type`. Filter fields belong to one entity type, and a name search without one takes no filters.',
       recovery:
-        'Add entity_type naming the type the filter fields belong to, or drop `filters` to search every entity type by name.',
+        'Add entity_type naming the type the filter fields belong to, or drop `filters` to search by name without them.',
     },
     {
       reason: 'rate_limited',
@@ -178,7 +249,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       when: 'The OpenAlex daily usage budget is spent (HTTP 429).',
       retryable: false,
       recovery:
-        "This server's daily OpenAlex budget is spent and refills at midnight UTC — retrying before then will not succeed.",
+        "This server's daily OpenAlex budget is spent, so retrying now will not succeed. It refills once a day at a fixed time, and the error's retryAfter is the seconds until then.",
       thrownBy: 'service',
     },
     {
@@ -250,9 +321,8 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     {
       reason: 'invalid_country_code',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that cannot be a country code, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
-      recovery:
-        'Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for records with no country.',
+      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that is neither a country code nor a collection ID, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
+      recovery: `Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for records with no country. A group of countries goes in as its collection ID: ${PUBLIC_COUNTRY_GROUPS}. Publishers country_codes and funders country_code take no collection ID.`,
       thrownBy: 'service',
     },
     {
@@ -295,6 +365,13 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       thrownBy: 'service',
     },
     {
+      reason: 'collection_not_found',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'A `filters` value names a collection ("col_…") that OpenAlex does not hold, or that is private to another account (HTTP 404).',
+      recovery: `Copy the collection ID exactly, since its case counts; a private collection reads as missing unless this server's OpenAlex API key owns it. OpenAlex's public country groups: ${PUBLIC_COUNTRY_GROUPS}.`,
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_invalid_id_value',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'A `filters` entry expecting an entity ID received a value that is not an OpenAlex ID — usually a name (HTTP 400).',
@@ -320,6 +397,14 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       thrownBy: 'service',
     },
     {
+      reason: 'request_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'OpenAlex refused a request over the 8,190 bytes it reads (HTTP 400), whichever input carries the length. Bytes are counted after percent-encoding: a quote, a parenthesis, or a "|" takes three, and a letter outside ASCII six or more.',
+      recovery:
+        'Split the longest "|" list in `filters`, which holds at most 100 values, across several calls and merge the matches, or shorten its text.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_wildcard_requires_exact',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a * or ? wildcard in a stemmed works .search filter that has a .search.exact form (HTTP 400).',
@@ -332,7 +417,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a * wildcard with fewer than three characters before it in a .search filter value (HTTP 400).',
       recovery:
-        'Put at least three characters before the `*` in the filter value (micro*), or remove a `*` that is part of a name or title such as "A* search".',
+        'Put at least three characters before the `*` in the filter value (micro*), or remove a `*` that is part of a name, such as A* alone or in quotes.',
       thrownBy: 'service',
     },
     {
@@ -347,7 +432,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
   inputAliases: { name: 'query', filter: 'filters', entity: 'entity_type' },
   input: z.object({
     entity_type: optionalEnum(AUTOCOMPLETE_ENTITY_TYPES).describe(
-      'Entity type to search. Awards are not among them: OpenAlex has no award autocomplete, so search awards with openalex_search_entities. Omit for cross-entity search (useful when entity type is unknown). With an identifier `query` it narrows only an identifier that can address more than one type: a ROR to institutions, funders, or publishers (omit it to get every one of the three that exists), and a Funder Registry DOI (10.13039/…) to works instead of the funder. Every other identifier resolves as the type it belongs to, whatever this names — except under keywords, where a bare OpenAlex ID shape ("P53") is searched as a keyword name, since keyword IDs are slugs.',
+      'Entity type to search. Awards are not among them: OpenAlex has no award autocomplete, so search awards with openalex_search_entities. Omit to search across entity types when the type is unknown, except for a name of five characters or fewer (spaces count): OpenAlex then searches only authors, institutions, countries, and licenses, and the server adds the top source match alone, so name the type to find a short name of another one ("p53" under keywords). With an identifier `query` it narrows only an identifier that can address more than one type: a ROR to institutions, funders, or publishers (omit it to get every one of the three that exists), and a Funder Registry DOI (10.13039/…) to works instead of the funder. Every other identifier resolves as the type it belongs to, whatever this names — except under keywords, where a bare OpenAlex ID shape ("P53") is searched as a keyword name, since keyword IDs are slugs.',
     ),
     query: z
       .string()
@@ -358,7 +443,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     filters: filtersInput({ nativeString: false })
       .optional()
       .describe(
-        'Narrow autocomplete results with a filter record object, using the openalex_search_entities filter keys and value syntax (`year` and `cited_works` read as `publication_year` and `cites` on works); native string input is unavailable here. On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Example: restrict to a specific country or publication year range. Country fields take ISO 3166-1 alpha-2 codes ({"country_code": "DE"} on institutions) and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, geo.city, geo.region, awards.funder_display_name, locations.raw_type) matches as one phrase ({"geo.city": "New York"} on institutions; a comma, as in "University of California, Berkeley", is part of it, and double quotes of its own must be paired), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Requires entity_type — filter fields belong to one entity type, so a name search across every type takes none, and a name query passing filters without entity_type is rejected. Applies to name queries only — an identifier lookup returns the records it addresses regardless.',
+        'Narrow autocomplete results with a filter record object, using the openalex_search_entities filter keys and value syntax (`year` and `cited_works` read as `publication_year` and `cites` on works); native string input is unavailable here. On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Example: restrict to a specific country or publication year range. Country fields take ISO 3166-1 alpha-2 codes ({"country_code": "DE"} on institutions) and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that is neither a country code nor a collection ID is rejected. A collection ID matches any country in the collection, alone, negated, or in a "|" list ("col_LV29j8URoX" is the EU27, "col_WrLDEu2hj4" the OECD; the error for an unknown country lists the rest), except on publishers `country_codes` and funders `country_code`. A multi-word value on a field matched as whole text (display_name, geo.city, geo.region, awards.funder_display_name, locations.raw_type) matches as one phrase ({"geo.city": "New York"} on institutions; a comma, as in "University of California, Berkeley", is part of it, and double quotes of its own must be paired), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Requires entity_type — filter fields belong to one entity type, so a name search without one takes none, and a name query passing filters without entity_type is rejected. Applies to name queries only — an identifier lookup returns the records it addresses regardless.',
       ),
   }),
   output: z.object({
@@ -370,7 +455,9 @@ export const resolveNameTool = tool('openalex_resolve_name', {
             external_id: z
               .string()
               .nullable()
-              .describe('Canonical external ID (DOI, ORCID, ROR, ISSN).'),
+              .describe(
+                'Canonical external ID (DOI, ORCID, ROR, ISSN); from a name search, also a Wikipedia URL (topics), a Wikidata URL (publishers), an ISO 3166-1 alpha-2 code (countries), or a UN metadata URL (SDGs). null when OpenAlex gives none, as on every license, work type, and language.',
+              ),
             display_name: z
               .string()
               .nullable()
@@ -380,7 +467,19 @@ export const resolveNameTool = tool('openalex_resolve_name', {
             entity_type: z
               .string()
               .describe(
-                'Entity type — one of: work, author, source, institution, topic, keyword, publisher, funder.',
+                'Entity type — one of: work, author, source, institution, topic, keyword, publisher, funder. A name search with no entity_type can also return a country, license, sdg (UN Sustainable Development Goal), type (work type), or language: each is a value to filter works by, under its `filter_key`, not an entity openalex_search_entities opens by ID.',
+              ),
+            filter_key: z
+              .string()
+              .optional()
+              .describe(
+                'The works filter this row\'s `id` is a value of: pass {"<filter_key>": "<id>"} as `filters` under entity_type "works" in openalex_search_entities or openalex_analyze_trends, with the `id` as returned. Present only on a country, license, sdg, type, or language.',
+              ),
+            is_pulled: z
+              .literal(true)
+              .optional()
+              .describe(
+                'Present, as true, only on a work OpenAlex marks pulled: retracted, withdrawn, or removed. OpenAlex leaves such works out of its default searches and counts, which include_pulled on the other tools brings back. When a name search could not check its works, none carries this and `notice` says so.',
               ),
             cited_by_count: z
               .number()
@@ -393,7 +492,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
               .string()
               .nullable()
               .describe(
-                'Disambiguation context as plain text — last institution (authors), host organization (sources), place or country (institutions); author names (works) from a name search, publication year from an identifier lookup. null when the record carries none.',
+                'Disambiguation context as plain text — last institution (authors), host organization (sources), place or country (institutions); author names (works) from a name search, publication year from an identifier lookup; from a name search, a description (topics, keywords, some funders, countries, licenses, SDGs, work types). null when OpenAlex gives none, as on every language.',
               ),
           })
           .describe(
@@ -401,7 +500,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
           ),
       )
       .describe(
-        'Matches: up to 10 autocomplete matches for a name; for an identifier, the record it addresses — for a ROR, up to three, institution then funder then publisher — or none.',
+        'Matches. For a name, up to 10 autocomplete matches; a country, license, SDG, work type, or language that OpenAlex found by another name or its description comes after the others. A name of five characters or fewer with no entity_type then gets the top source match and any other source of that name. For an identifier, the record it addresses — for a ROR, up to three, institution then funder then publisher — or none.',
       ),
   }),
 
@@ -414,19 +513,19 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
+        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when the works a name search matched could not be checked for retracted, withdrawn, or removed ones (so none is marked), when a name of five characters or fewer was searched with no entity_type (names the types searched and whether a source was added), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
       ),
     budget: z
       .object({
         costUsd: z
           .number()
           .describe(
-            'USD this call spent. Autocomplete is priced at the floor — resolving a name before filtering costs far less than the failed searches an ambiguous name causes. An arXiv ID found by its landing page bills one list request.',
+            'USD this call spent. OpenAlex bills no name search and no identifier lookup, so this is 0 but for an arXiv ID whose arXiv DOI OpenAlex does not hold: finding it by its landing page bills one list request, match or not.',
           ),
         remainingUsd: z.number().describe("USD left in today's OpenAlex budget after this call."),
         resetsInSeconds: z
           .number()
-          .describe('Seconds until the daily budget refills (midnight UTC).'),
+          .describe('Seconds until the daily budget refills, once a day at a fixed time.'),
         prepaidRemainingUsd: z
           .number()
           .optional()
@@ -496,7 +595,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       if (!nameSearch) {
         throw ctx.fail(
           'filters_without_entity_type',
-          '`filters` applies to a name search only with entity_type — filter fields belong to one entity type, and a search across every type takes none.',
+          '`filters` applies to a name search only with entity_type — filter fields belong to one entity type, and a search without one takes none.',
         );
       }
       const result = await service.autocomplete(nameSearch, ctx);
@@ -506,33 +605,42 @@ export const resolveNameTool = tool('openalex_resolve_name', {
         resolvedVia: 'autocomplete',
         matchCount: result.results.length,
       });
-      const wikidataNotice = storedWikidataListNotice(nameSearch.filters);
+      const filterNotice = joinNotices([
+        storedWikidataListNotice(nameSearch.filters),
+        unmatchedRorNotice(result.unmatchedRorKeys),
+        filterWildcardNotice(nameSearch),
+      ]);
+      const miss: (string | undefined)[] = [];
       if (result.results.length === 0) {
-        const award =
-          awardId === undefined
-            ? ''
-            : ` ${query} is also shaped like an OpenAlex award ID — open the award with ${openAwardCall(awardId)}.`;
-        setNotice(
-          joinNotices([
-            wikidataNotice,
-            `No matches for ${query}${nameSearchScope(input)}. ${nameMissAdvice(input)}${award}`,
-          ]),
-        );
-      } else {
-        setNotice(wikidataNotice);
+        miss.push(`No matches for ${query}${nameSearchScope(input)}.`);
+        // An award ID without entity_type is not searched as a name, so it is not told to omit it.
+        if (awardId === undefined || hasFilters(input)) miss.push(nameMissAdvice(input));
+        if (awardId !== undefined) {
+          miss.push(
+            `${query} is also shaped like an OpenAlex award ID — open the award with ${openAwardCall(awardId)}.`,
+          );
+        }
       }
-      return result;
+      setNotice(
+        joinNotices([
+          filterNotice,
+          ...miss,
+          aliasMatchNotice(input.query, result.results),
+          secondLookupNotice(result),
+        ]),
+      );
+      return { results: result.results };
     }
 
     // A bare OpenAlex ID shape is also a short name's, so one that resolves nothing is searched
     // as a name next — unless filters came without entity_type, which no name search takes.
-    const { arxiv, arxivMiss, results, failedEntityTypes, nameFallback } =
-      await service.resolveIdentifier(
-        identifier,
-        ctx,
-        identifier.mayBeName === true ? nameSearch : undefined,
-        input.query,
-      );
+    const found = await service.resolveIdentifier(
+      identifier,
+      ctx,
+      identifier.mayBeName === true ? nameSearch : undefined,
+      input.query,
+    );
+    const { arxiv, arxivMiss, results, failedEntityTypes, nameFallback, unmatchedRorKeys } = found;
     ctx.log.info('Name resolved', {
       query: input.query,
       entityType: identifier.entityTypes.join(','),
@@ -549,7 +657,11 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       setNotice(
         joinNotices([
           nameFallback && storedWikidataListNotice(nameSearch?.filters),
+          unmatchedRorNotice(unmatchedRorKeys),
+          nameFallback && filterWildcardNotice(nameSearch),
           idMissNotice(missed, nameFallback, results.length, input),
+          aliasMatchNotice(input.query, results),
+          secondLookupNotice(found),
         ]),
       );
       return { results };
@@ -616,8 +728,10 @@ export const resolveNameTool = tool('openalex_resolve_name', {
     for (const r of result.results) {
       // Untrimmed: edge whitespace escapes to references, which `**` still opens and closes beside.
       const name = r.display_name === null ? '(untitled)' : escapeMarkdown(r.display_name);
-      lines.push(`**${name}** (${escapeMarkdown(r.entity_type)})`);
+      const pulled = r.is_pulled ? ' — is_pulled: true (retracted, withdrawn, or removed)' : '';
+      lines.push(`**${name}** (${escapeMarkdown(r.entity_type)})${pulled}`);
       const details: string[] = [escapeMarkdown(r.id, 'line-start')];
+      if (r.filter_key) details.push(`works filter ${codeSpan(r.filter_key)}`);
       if (r.external_id) details.push(escapeMarkdown(r.external_id));
       details.push(`${r.cited_by_count} citations`);
       if (r.works_count !== null) details.push(`${r.works_count} works`);

@@ -4,8 +4,9 @@
  */
 
 /**
- * The entity types OpenAlex autocompletes by name: `/autocomplete/<type>` serves each, and
- * cross-entity `/autocomplete` returns matches of these types only.
+ * The entity types OpenAlex autocompletes by name: `/autocomplete/<type>` serves each. Cross-entity
+ * `/autocomplete` also returns countries, licenses, SDGs, work types, and languages, which are
+ * values of a works filter (see `AutocompleteRecord.filter_key`).
  */
 export const AUTOCOMPLETE_ENTITY_TYPES = [
   'works',
@@ -28,6 +29,21 @@ export type AutocompleteEntityType = (typeof AUTOCOMPLETE_ENTITY_TYPES)[number];
 export const ENTITY_TYPES = [...AUTOCOMPLETE_ENTITY_TYPES, 'awards'] as const;
 
 export type EntityType = (typeof ENTITY_TYPES)[number];
+
+/** The start of every OpenAlex ID written as a URL, ahead of the bare `W…`, `A…`, … ID. */
+export const OPENALEX_ID_PREFIX = 'https://openalex.org/';
+
+/** A work's OpenAlex ID as OpenAlex sends it, with the bare `W…` ID captured. */
+export const OPENALEX_WORK_URL = /^https:\/\/openalex\.org\/(W\d+)$/;
+
+export function isEntityType(value: string): value is EntityType {
+  return (ENTITY_TYPES as readonly string[]).includes(value);
+}
+
+/** Is an unvalidated upstream value a JSON object? */
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
 
 /**
  * Default `select` fields applied to searches and single-entity lookups alike when the caller
@@ -163,14 +179,35 @@ export interface SearchParams extends WorksView {
   page?: number | undefined;
   perPage?: number | undefined;
   query?: string | undefined;
+  /**
+   * Ask OpenAlex to reorder the top 100 of a relevance-sorted works search by how well each work
+   * answers it, and select the `rerank_score` it gives each. A page it reranks costs twice what the
+   * search does, so only a caller's own request sets this.
+   */
+  rerank?: boolean | undefined;
   sample?: number | undefined;
   searchMode?: 'keyword' | 'exact' | 'semantic' | undefined;
   seed?: string | undefined;
   select?: string[] | undefined;
   sort?: string | undefined;
+  /**
+   * The only works a works list may hold, as bare `W…` IDs, at least one: a condition of its own
+   * beside `filters`, so a caller's `openalex` filter narrows them. Any number is one list to page,
+   * sort, and count. Naming works brings back pulled ones and components, as an ID filter does.
+   */
+  workIds?: readonly string[] | undefined;
 }
 
-export interface SearchResult {
+/** What a request's filters gave up to fit the length OpenAlex accepts. */
+export interface FilterFit {
+  /**
+   * The filter keys, as the caller wrote them, whose bare RORs went out bare on a field that matches
+   * a ROR only as its URL, so they matched nothing. Absent when no key's did.
+   */
+  unmatchedRorKeys?: string[];
+}
+
+export interface SearchResult extends FilterFit {
   /** Set on an `id` lookup that read the `id` as an arXiv ID: how it reached the work. */
   arxiv?: ArxivResolution;
   meta: {
@@ -179,8 +216,25 @@ export interface SearchResult {
     next_cursor: string | null;
     /** Present only on a list response OpenAlex reported a merged-away ID on (gh #155). */
     merged_ids?: MergedId[];
+    /** Why OpenAlex did not rerank the page, in its own words (`past_window`). */
+    rerank_reason?: string;
+    /**
+     * Whether this page's order came from OpenAlex's reranker. Present only when OpenAlex said so:
+     * under `rerank`, and on a page whose `cursor` continues a reranked walk.
+     */
+    reranked?: boolean;
+    /**
+     * Present only when OpenAlex stopped a request this result is built from after 5 seconds and
+     * answered with what it had found by then: `count`, `results`, or both are partial.
+     */
+    timed_out?: true;
   };
   results: EntityRecord[];
+  /**
+   * The one of a sample's two requests that OpenAlex stopped, when the other finished: the `draw`
+   * that fills `results`, or the population `count`. Absent when both were stopped or neither was.
+   */
+  stoppedSampleRequest?: 'draw' | 'count';
 }
 
 /**
@@ -222,6 +276,14 @@ export interface AnalyzeParams extends WorksView {
   /** Request the missing-value bucket on every field of `groupBy`. */
   includeUnknown?: boolean | undefined;
   /**
+   * Statistics to compute over every group and over the whole filtered set. OpenAlex computes none
+   * beside a missing-value bucket: `openalex_analyze_trends` rejects that pair before any request,
+   * as it does the bucket beside `minCount` or a median or percent `rankBy`.
+   */
+  measures?: readonly Measure[] | undefined;
+  /** Leave out every group with fewer entities, at every level. */
+  minCount?: number | undefined;
+  /**
    * Sort order for groups. Omit (or `"count"`) for count-descending — the top-N groups by
    * count, matching OpenAlex's native default. Pass `"key"` to enumerate all distinct values
    * of one field in key-ascending order with cursor pagination, or to sort every level of a
@@ -234,13 +296,27 @@ export interface AnalyzeParams extends WorksView {
   order?: 'count' | 'key' | undefined;
   perPage?: number | undefined;
   /**
-   * Rank groups by a statistic of a number field, descending, at every level. Never set beside
-   * `order` or `cursor`: `openalex_analyze_trends` rejects both pairs before any request.
+   * Rank groups by a statistic, descending, at every level. Never set beside `order` or `cursor`:
+   * `openalex_analyze_trends` rejects both pairs before any request.
    */
-  rankBy?: RankBy | undefined;
+  rankBy?: Measure | undefined;
 }
 
-export interface AnalyzeResult {
+/** What one page of groups leaves out. */
+export interface GroupCoverage {
+  /** Nested lists that held more than `perPage` groups and were cut to that many. */
+  cutLists: number;
+  /** `omittedGroups` rests on OpenAlex's own total, which can be off by a group in several hundred. */
+  estimated: boolean;
+  /** Top-level groups left out; null when some were and OpenAlex gave no usable total. */
+  omittedGroups: number | null;
+  /** OpenAlex sent only part of a several-field answer, so a nested list of any length can be cut. */
+  partialNesting: boolean;
+}
+
+export interface AnalyzeResult extends FilterFit {
+  /** Set only on groups that came through the query object, and not on a key walk. */
+  coverage?: GroupCoverage;
   groups: GroupRecord[];
   meta: {
     count: number;
@@ -248,7 +324,17 @@ export interface AnalyzeResult {
     next_cursor: string | null;
     /** Present only when OpenAlex reported a merged-away ID the filters named (gh #155). */
     merged_ids?: MergedId[];
+    /**
+     * Present only when OpenAlex stopped the aggregation after 5 seconds and answered with what it
+     * had counted by then: `count` and `groups` are partial.
+     */
+    timed_out?: true;
   };
+  /**
+   * The statistics asked for, over the whole filtered set. Set only on groups that came through the
+   * query object, when `measures` or `rankBy` asked for one.
+   */
+  summary?: MeasureValues;
 }
 
 /**
@@ -263,8 +349,19 @@ export type AutocompleteParams =
       query: string;
     };
 
-export interface AutocompleteResult {
+export interface AutocompleteResult extends FilterFit {
+  /**
+   * Why the check for pulled works among a name search's `results` failed, so that none of them is
+   * marked. Absent when it answered, or had no work to check.
+   */
+  pulledCheckFailedReason?: string;
   results: AutocompleteRecord[];
+  /**
+   * Set on a search with no entity type for a name so short that OpenAlex takes it to only some of
+   * the types (`isShortName`): how many source matches the lookup beside it found to list at the
+   * end of `results`, and why that lookup failed when it did.
+   */
+  shortName?: { failedReason?: string; sourceMatches: number };
 }
 
 export interface EntityRecord {
@@ -278,28 +375,36 @@ export interface EntityRecord {
   [key: string]: unknown;
 }
 
-/** The statistics OpenAlex ranks aggregation groups by (`sort=<field>.<stat>:desc`). */
-export const RANK_STATS = ['sum', 'mean', 'min', 'max'] as const;
+/**
+ * The statistics OpenAlex computes over a group. `percent` takes a true/false field and the others a
+ * number field; `min` and `max` also take a date, except in a ranking alone.
+ */
+export const MEASURE_STATS = ['mean', 'median', 'sum', 'min', 'max', 'percent'] as const;
 
-export type RankStat = (typeof RANK_STATS)[number];
+export type MeasureStat = (typeof MEASURE_STATS)[number];
 
-/** A ranking of aggregation groups: `stat` of the number field `field` over each group. */
-export interface RankBy {
+/** A statistic to compute over each group: `stat` of the field `field`. */
+export interface Measure {
   field: string;
-  stat: RankStat;
+  stat: MeasureStat;
 }
 
-/** The statistic a ranked aggregation computes for one group. */
-export interface GroupMetric {
-  /** OpenAlex's key for the value: `<stat>_<field>`, dots as underscores (`sum_cited_by_count`). */
+/**
+ * A statistic as OpenAlex computes it: a string for the `min` or `max` of a date. Null when none of
+ * the entities has a value for the field; a `sum` is 0 there, never null. A ranking alone gives the
+ * same null or 0 on every group of a field OpenAlex does not aggregate that way.
+ */
+export type StatisticValue = number | string | null;
+
+/** One statistic over a group's entities. */
+export interface MeasureValue {
+  /** `<stat>_<field>`, the field as the caller named it, dots as underscores (`sum_cited_by_count`). */
   name: string;
-  /**
-   * Under `mean`, `min`, and `max`, null when none of the group's entities has a value for the
-   * field, and on every group for a field OpenAlex does not aggregate; a `sum` is 0 there, never
-   * null.
-   */
-  value: number | null;
+  value: StatisticValue;
 }
+
+/** Statistics keyed by `MeasureValue.name`, over a group's entities or the whole filtered set. */
+export type MeasureValues = Record<string, StatisticValue>;
 
 export interface GroupRecord {
   count: number;
@@ -317,11 +422,13 @@ export interface GroupRecord {
   key: string;
   /** Null when OpenAlex has no display label; the group key remains available. */
   key_display_name: string | null;
+  /** The statistics `measures` asked for, in its order: on every group, at every level. */
+  measures?: MeasureValues;
   /**
    * Set on every group, at every level, of an aggregation ranked by `rankBy` — unless OpenAlex
    * returned the statistic on no group, for a group_by it does not rank by.
    */
-  metric?: GroupMetric;
+  metric?: MeasureValue;
 }
 
 export interface AutocompleteRecord {
@@ -334,7 +441,14 @@ export interface AutocompleteRecord {
   display_name: string | null;
   entity_type: string;
   external_id: string | null;
+  /**
+   * The works filter `id` is a value of. Set only on a country, license, SDG, work type, or
+   * language, which cross-entity autocomplete alone returns and no by-ID lookup here opens.
+   */
+  filter_key?: string;
   hint: string | null;
   id: string;
+  /** Set on a work OpenAlex marks pulled: retracted, withdrawn, or removed. */
+  is_pulled?: true;
   works_count: number | null;
 }

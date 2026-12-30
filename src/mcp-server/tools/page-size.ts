@@ -24,12 +24,14 @@ type CountInput = 'per_page' | 'sample' | 'slice.limit';
  * is accepted and clamped, so the integer check is a refinement typed `integer` for the JSON
  * Schema rather than `.int()`, which Zod 4 emits with `maximum: 9007199254740991`. Strict mode
  * advertises and enforces the cap. Resolves lazily so environment parsing remains at
- * application setup, including schema discovery.
+ * application setup, including schema discovery. Without a `maximum` there is no cap to do either.
  */
-export function countSchema(minimum: number, maximum: number) {
+export function countSchema(minimum: number, maximum?: number) {
   return z.lazy(() => {
     const bounded = z.number().min(minimum);
-    return (getServerConfig().clampPerPage ? bounded : bounded.max(maximum))
+    return (
+      maximum === undefined || getServerConfig().clampPerPage ? bounded : bounded.max(maximum)
+    )
       .refine(Number.isInteger, 'Expected an integer')
       .meta({ type: 'integer' });
   });

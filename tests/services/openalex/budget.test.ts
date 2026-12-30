@@ -29,7 +29,7 @@ describe('parseUpstreamBudget', () => {
   });
 
   it('ignores the credit-denominated headers', () => {
-    // `x-ratelimit-remaining` is a count against a separate 1000-credit ceiling, not dollars.
+    // `x-ratelimit-remaining` is the same budget in credits of $0.0001, not dollars.
     const budget = parseUpstreamBudget(new Headers(SINGLETON_HEADERS));
     expect(budget?.remainingUsd).not.toBe(699);
   });

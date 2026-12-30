@@ -464,3 +464,25 @@ function escapeText(s: string, edges: LineEdges): string {
   parts.push(s.slice(copied));
   return parts.join('');
 }
+
+/**
+ * Byte-exact copy of the framework's inline code span (`codeSpan` in mcp-ts-core's formatting
+ * utils, which the package does not export), the form a one-line trailer string takes: the
+ * fence runs one backtick past the value's longest backtick run, and a space pads each side when
+ * a backtick touches an end or the value both begins and ends with a space. The echo is always
+ * one line — caller text in it is JSON-encoded — so the fenced-block form never applies here.
+ * Authored code spans around one-line values use it too, so a backtick in the value cannot close
+ * the span early.
+ */
+export function codeSpan(value: string): string {
+  let longestRun = 0;
+  for (const [run] of value.matchAll(/`+/g)) longestRun = Math.max(longestRun, run.length);
+  const fence = '`'.repeat(longestRun + 1);
+  const pad =
+    value.startsWith('`') ||
+    value.endsWith('`') ||
+    (value.startsWith(' ') && value.endsWith(' ') && /[^ ]/.test(value))
+      ? ' '
+      : '';
+  return `${fence}${pad}${value}${pad}${fence}`;
+}

@@ -11,13 +11,25 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
+import { codeSpan, escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { renderMergedIds } from '@/mcp-server/tools/merged-ids.js';
+import { TIMED_OUT_LINE } from '@/mcp-server/tools/partial-result.js';
 import {
   type ArrayWindowView,
   renderEntityRecord,
 } from '@/mcp-server/tools/render-entity-record.js';
-import type { EntityRecord, EntityType, MergedId } from '@/services/openalex/types.js';
+import { renderReranked } from '@/mcp-server/tools/rerank.js';
+import {
+  renderUnmatched,
+  shortenUnmatched,
+  type UnmatchedReferences,
+} from '@/mcp-server/tools/unmatched-references.js';
+import {
+  type EntityRecord,
+  type EntityType,
+  type MergedId,
+  OPENALEX_ID_PREFIX,
+} from '@/services/openalex/types.js';
 
 /** Per-surface ceiling: serialized `structuredContent`, and summed `content[]` text. */
 export const RESPONSE_CEILING_BYTES = 8_000_000;
@@ -45,8 +57,10 @@ const CAPPED_AUTHOR_FIELDS = ['authorships', 'author_list'] as const;
  */
 export const BUDGET_FIELD_ALLOWANCE_BYTES = 256;
 
+/** `a`, `a and b`, `a, b, and c`: a list as a notice or an error message writes it. */
+export const LIST_FORMAT = new Intl.ListFormat('en-US', { type: 'conjunction' });
+
 const CONTINUATION_TOOL = 'openalex_search_entities';
-const OPENALEX_ID_PREFIX = 'https://openalex.org/';
 const NATIVE_OPENALEX_ID = /^[A-Z]\d+$/;
 
 /**
@@ -98,8 +112,16 @@ export interface RecordPage {
     merged_ids?: MergedId[] | undefined;
     next_cursor: string | null;
     per_page: number;
+    /** OpenAlex's reason for not reranking the page. */
+    rerank_reason?: string | undefined;
+    /** Present only when OpenAlex said whether it reranked the page (gh #194). */
+    reranked?: boolean | undefined;
+    /** Present only when OpenAlex stopped the query early, so the page is partial (gh #186). */
+    timed_out?: true | undefined;
   };
   results: EntityRecord[];
+  /** Present only on a `references` walk that asked for the references OpenAlex could not match. */
+  unmatched_references?: UnmatchedReferences | undefined;
   windows?: ArrayWindow[] | undefined;
 }
 
@@ -166,8 +188,10 @@ function windowViewsByRecord(
 }
 
 /**
- * `format()` for a record page: a count header, the merged-away IDs OpenAlex reported, each
- * record, then each window. `noun` names what `meta.count` counts ("result(s)", "edge(s)").
+ * `format()` for a record page: a count header, that the page is partial when OpenAlex stopped the
+ * query early, whether OpenAlex reranked it, the merged-away IDs OpenAlex reported, each record,
+ * each window, then any unmatched references, a list of their own. `noun` names what `meta.count`
+ * counts ("result(s)", "edge(s)").
  */
 export function formatRecordPage(page: RecordPage, noun: string): { type: 'text'; text: string }[] {
   const countLabel = `${page.meta.count} ${noun} — ${page.meta.per_page} per page`;
@@ -176,12 +200,15 @@ export function formatRecordPage(page: RecordPage, noun: string): { type: 'text'
       ? `**${countLabel}** — next cursor: \`${page.meta.next_cursor}\``
       : `**${countLabel}**`,
   ];
+  if (page.meta.timed_out) lines.push('', TIMED_OUT_LINE);
+  if (page.meta.reranked !== undefined) lines.push('', renderReranked(page.meta));
   if (page.meta.merged_ids) lines.push('', renderMergedIds(page.meta.merged_ids));
   const views = windowViewsByRecord(page.windows);
   for (const record of page.results) {
     lines.push(...renderEntityRecord(record, views.get(bareId(record.id))));
   }
   if (page.windows?.length) lines.push('', ...page.windows.map(renderWindow));
+  if (page.unmatched_references) lines.push(...renderUnmatched(page.unmatched_references));
   return [{ type: 'text', text: lines.join('\n') }];
 }
 
@@ -206,28 +233,6 @@ function joinTrailerFields(fields: readonly string[]): string {
     text += field;
   }
   return text;
-}
-
-/**
- * Byte-exact copy of the framework's inline code span (`codeSpan` in mcp-ts-core's formatting
- * utils, which the package does not export), the form a one-line trailer string takes: the
- * fence runs one backtick past the value's longest backtick run, and a space pads each side when
- * a backtick touches an end or the value both begins and ends with a space. The echo is always
- * one line — caller text in it is JSON-encoded — so the fenced-block form never applies here.
- * Authored code spans around one-line values use it too, so a backtick in the value cannot close
- * the span early.
- */
-export function codeSpan(value: string): string {
-  let longestRun = 0;
-  for (const [run] of value.matchAll(/`+/g)) longestRun = Math.max(longestRun, run.length);
-  const fence = '`'.repeat(longestRun + 1);
-  const pad =
-    value.startsWith('`') ||
-    value.endsWith('`') ||
-    (value.startsWith(' ') && value.endsWith(' ') && /[^ ]/.test(value))
-      ? ' '
-      : '';
-  return `${fence}${pad}${value}${pad}${fence}`;
 }
 
 /**
@@ -435,6 +440,8 @@ export interface RecordPageRequest extends PageContext {
    */
   path: 'list' | 'lookup';
   records: readonly EntityRecord[];
+  /** A page of unmatched references, which `per_page` sizes as it does `records`. */
+  unmatchedReferences?: UnmatchedReferences | undefined;
   /**
    * Top-level fields `select` returned whole for nested names (`open_access` for `is_oa`), which
    * the refusal names: the caller asked for less than the response carries.
@@ -457,7 +464,10 @@ function widenedSelectHint(fields: readonly string[] | undefined): string {
  * largest page that fits. Returns new arrays, never the caller's mutated.
  */
 export function buildRecordPage(request: RecordPageRequest): PageOutcome {
-  const { continuation, entityType, meta, noun, path, records } = request;
+  const { continuation, entityType, meta, noun, path, records, unmatchedReferences } = request;
+  const unmatchedShown = unmatchedReferences?.items.length ?? 0;
+  /** The least `per_page` that holds the whole page. */
+  const whole = Math.max(records.length, unmatchedShown);
   const cap =
     entityType === 'works'
       ? path === 'list'
@@ -474,7 +484,14 @@ export function buildRecordPage(request: RecordPageRequest): PageOutcome {
       fields.map((field) => capWindow(entityType, record, field)),
     );
     return {
-      page: { meta, results, ...(windows.length > 0 && { windows }) },
+      page: {
+        meta,
+        results,
+        ...(windows.length > 0 && { windows }),
+        ...(unmatchedReferences && {
+          unmatched_references: shortenUnmatched(unmatchedReferences, kept),
+        }),
+      },
       notice: joinNotices([
         ...request.notices,
         capNotice(path === 'list' ? capped.length : 0, windows),
@@ -494,17 +511,18 @@ export function buildRecordPage(request: RecordPageRequest): PageOutcome {
   const bytesFor = (kept: number): SurfaceBytes => {
     const { page, notice } = pageFor(kept);
     const frame = measurePage({ ...page, results: [] }, noun, { ...request, notice });
-    // `kept` records carry `kept - 1` commas, not `kept`.
-    const bytes = { structured: frame.structured - (kept > 0 ? 1 : 0), text: frame.text };
-    for (const size of sizes.slice(0, kept)) {
+    // The records shown carry one comma fewer than there are of them.
+    const shown = sizes.slice(0, kept);
+    const bytes = { structured: frame.structured - (shown.length > 0 ? 1 : 0), text: frame.text };
+    for (const size of shown) {
       bytes.structured += size.structured;
       bytes.text += size.text;
     }
     return bytes;
   };
 
-  const bytes = bytesFor(records.length);
-  if (withinCeiling(bytes)) return { kind: 'page', ...pageFor(records.length) };
+  const bytes = bytesFor(whole);
+  if (withinCeiling(bytes)) return { kind: 'page', ...pageFor(whole) };
 
   const widened = widenedSelectHint(request.widenedFields);
   const [record] = records;
@@ -524,8 +542,16 @@ export function buildRecordPage(request: RecordPageRequest): PageOutcome {
     );
   }
 
-  const fits = largestFitting(records.length - 1, (kept) => withinCeiling(bytesFor(kept)));
-  const subject = records.length === 1 ? 'This record' : `These ${records.length} records`;
+  const fits = largestFitting(whole - 1, (kept) => withinCeiling(bytesFor(kept)));
+  const recordsShown = records.length === 1 ? 'This record' : `These ${records.length} records`;
+  const subject =
+    unmatchedShown > 0
+      ? `${recordsShown} and ${unmatchedShown} unmatched reference(s)`
+      : recordsShown;
+  const unmatchedHint =
+    unmatchedShown > 0
+      ? ' `per_page` cuts `unmatched_references` to the same size, and its `next_offset` continues it; leaving `include_unmatched` off drops it.'
+      : '';
   if (fits === 0) {
     return tooLarge(
       subject,
@@ -543,7 +569,7 @@ export function buildRecordPage(request: RecordPageRequest): PageOutcome {
       continuation === 'page' && page > 1
         ? `per_page ${fits} is the most of these records that fit, but page boundaries move with per_page, so \`page: ${page}\` at that size holds other records; walk the listing from page 1 at per_page ${fits}, or narrow \`select\` to the fields you need.`
         : `Rerun with per_page ${fits}, the most of these records that fit, and continue ${continuation === 'cursor' ? 'from the cursor that page returns' : 'with the next `page`'}; or narrow \`select\` to the fields you need.`
-    }${widened}`,
+    }${unmatchedHint}${widened}`,
     { input: 'per_page', value: fits },
   );
 }

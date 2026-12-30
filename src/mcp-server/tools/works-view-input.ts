@@ -37,15 +37,17 @@ export function worksViewParts(input: WorksViewInput): { name: string; rendered:
  * The `works_only_input` failure for a call on `entityType`, or undefined when there is none.
  * Only works have an expansion corpus, pulled works, or components, so every other entity type
  * answers a set works view input with an HTTP 400 and the call fails before any request. `scope`
- * names what the inputs apply to in the tool's own words ("works", "works lists").
+ * names what the inputs apply to in the tool's own words ("works", "works lists"), and
+ * `otherInputs` the inputs of the tool's own that the call set and only works take.
  */
 export function worksOnlyFailure(
   entityType: string,
   input: WorksViewInput,
   scope: string,
+  otherInputs: readonly string[] = [],
 ): { message: string; data: { entityType: string; inputs: string[] } } | undefined {
   if (entityType === 'works') return;
-  const inputs = worksViewParts(input).map((part) => part.name);
+  const inputs = [...worksViewParts(input).map((part) => part.name), ...otherInputs];
   if (inputs.length === 0) return;
   const named = inputs.map((name) => `\`${name}\``).join(', ');
   return {

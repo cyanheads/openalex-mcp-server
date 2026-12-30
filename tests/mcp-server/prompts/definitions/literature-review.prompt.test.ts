@@ -117,6 +117,7 @@ describe('literatureReviewPrompt', () => {
     const trace = step(await generatedText(), '**Trace citations**');
     expect(trace).toContain('direction "citations" to find subsequent work that cites it');
     expect(trace).toContain('direction "references" to find foundational work it references');
+    expect(trace).toContain('Direction "reviews" lists the peer reviews and book reviews');
     expect(trace).not.toMatch(/"cites"|"cited_by"/);
   });
 

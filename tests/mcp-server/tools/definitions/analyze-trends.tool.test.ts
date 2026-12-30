@@ -12,9 +12,15 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AnalyzeResult } from '@/services/openalex/types.js';
 import {
+  answerFor,
+  bareRorFilters,
+  expectCountryGroupRecoveries,
   expectFilterPreflightFailure,
+  expectUnknownCollectionFailure,
   FILTER_PREFLIGHT_CASES,
   STORED_WIKIDATA_LIST_NOTICE,
+  UNKNOWN_COLLECTION,
+  UNMATCHED_ROR_NOTICE,
   wikidataPages,
 } from '../../../helpers/filter-preflight.js';
 import { bulletTree, nodeTypes, nonAutolinks, renderedText } from '../../../helpers/markdown.js';
@@ -559,7 +565,7 @@ describe('analyzeTrendsTool', () => {
 
     it.each([
       ['upstream_wildcard_requires_exact', 'microplastic*', REQUIRES_EXACT],
-      ['upstream_wildcard_prefix_too_short', 'A* search', PREFIX_TOO_SHORT],
+      ['upstream_wildcard_prefix_too_short', 'A*', PREFIX_TOO_SHORT],
     ])('%s carries its declared recovery on both surfaces', async (reason, value, message) => {
       const declared = analyzeTrendsTool.errors?.find((e) => e.reason === reason);
       expect(declared, `${reason} missing from the contract`).toMatchObject({
@@ -710,33 +716,28 @@ describe('analyzeTrendsTool', () => {
   });
 
   /**
-   * A supplied-but-blank `cursor` was dropped by a truthiness check, so the request restarted
-   * the key-ascending traversal at the first page while the tool read the parameter's presence
-   * as a continuation and reported a genuine zero-group first call as exhausted. (gh #80)
+   * A blank `cursor` is a form client's first call, not a continuation: the parameter's presence
+   * must not select key order or turn a genuine zero-group first call into an exhausted walk.
+   * (gh #80, gh #199)
    */
   describe('blank cursor (gh #80)', () => {
-    it('rejects a blank cursor on the error envelope before the round trip', async () => {
-      // The resolved value is what makes `not.toHaveBeenCalled()` load-bearing: without it a
-      // forwarded call would still fail, just for a different reason.
-      mockAnalyze.mockResolvedValue(sampleResult);
-
-      const result = await runToolContract(analyzeTrendsTool, {
-        entity_type: 'works',
-        group_by: 'publication_year',
-        order: 'key',
-        per_page: 2,
-        cursor: '',
+    it('reads a blank cursor as the first page, whose empty result is no match', async () => {
+      const args = { entity_type: 'works', group_by: 'publication_year', per_page: 2 } as const;
+      mockAnalyze.mockResolvedValue({
+        meta: { count: 0, groups_count: 0, next_cursor: null },
+        groups: [],
       });
 
-      expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        error: { code: JsonRpcErrorCode.InvalidParams },
-      });
-      expect(mockAnalyze).not.toHaveBeenCalled();
-    });
+      const first = await runToolContract(analyzeTrendsTool, args);
+      const blank = await runToolContract(analyzeTrendsTool, { ...args, cursor: '' });
+      const later = await runToolContract(analyzeTrendsTool, { ...args, cursor: 'IlsxMDBd' });
 
-    it('documents that a blank cursor is rejected rather than read as the first page', () => {
-      expect(analyzeTrendsTool.input.shape.cursor.description ?? '').toMatch(/empty string/i);
+      expect(blank.structuredContent).toEqual(first.structuredContent);
+      expect(blank.content).toEqual(first.content);
+      const notice = (result: typeof first) =>
+        (result.structuredContent as { notice?: string }).notice;
+      expect(notice(blank)).not.toContain('Pagination exhausted');
+      expect(notice(later)).toContain('Pagination exhausted');
     });
   });
 
@@ -819,7 +820,7 @@ describe('analyzeTrendsTool', () => {
     });
 
     it.each([
-      { field: 'cited_by_count', stat: 'median' },
+      { field: 'cited_by_count', stat: 'stddev' },
       { field: '   ', stat: 'sum' },
       { field: 'cited_by_count' },
     ])('rejects rank_by %j at the schema', (rankBy) => {
@@ -908,7 +909,7 @@ describe('analyzeTrendsTool', () => {
           group('company', 8, 0, 'sum_summary_stats_h_index'),
           group('education', 1, 0, 'sum_summary_stats_h_index'),
         ],
-        "Every group on this page has sum_summary_stats_h_index = 0, so they tie and come back in OpenAlex's key order, not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. A ranked page has no continuation; any omitted group has sum_summary_stats_h_index ≤ 0. Narrow with `filters` or raise `per_page` (max 200).",
+        "Every group on this page has sum_summary_stats_h_index = 0, so they tie and come back in OpenAlex's key order, not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. Pass the same field and stat in `measures` too for the real one. A ranked page has no continuation; any omitted group has sum_summary_stats_h_index ≤ 0. Narrow with `filters` or raise `per_page` (max 200).",
       ],
       [
         'a full page under max tied at one value',
@@ -1011,34 +1012,37 @@ describe('analyzeTrendsTool', () => {
      */
     const NOT_RANKED =
       "OpenAlex returned no max_summary_stats_h_index value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order.";
+    /** `measures` computes the fields a ranking alone gets no value for. (live, 2026-12-29) */
+    const TO_MEASURE =
+      'A ranking alone gets no mean, min, or max of some fields, and a sum of 0. Pass the same field and stat in `measures` too, which computes them.';
     it.each([
       [
         'a short page',
         { field: 'summary_stats.h_index', stat: 'max' },
         'max_summary_stats_h_index',
         2,
-        `${NOT_RANKED} No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.`,
+        `${NOT_RANKED} ${TO_MEASURE}`,
       ],
       [
         'a full page under max',
         { field: 'summary_stats.h_index', stat: 'max' },
         'max_summary_stats_h_index',
         3,
-        `${NOT_RANKED} No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.`,
+        `${NOT_RANKED} ${TO_MEASURE}`,
       ],
       [
         'a full page under mean',
         { field: 'fwci', stat: 'mean' },
         'mean_fwci',
         3,
-        "OpenAlex returned no mean_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. Under mean, OpenAlex lists groups without a value ahead of every value, so groups that have one may follow past per_page (3). Narrow with `filters` or raise `per_page` (max 200).",
+        "OpenAlex returned no mean_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. Under mean, OpenAlex lists groups without a value ahead of every value, so groups that have one may follow past per_page (3). Pass the same field and stat in `measures` too: that lists groups without a value last, and computes some fields a ranking alone does not.",
       ],
       [
         'a short page under min',
         { field: 'fwci', stat: 'min' },
         'min_fwci',
         1,
-        "OpenAlex returned no min_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.",
+        `OpenAlex returned no min_fwci value for any group on this page, so the groups are not ranked by it: they come back in OpenAlex's key order. ${TO_MEASURE}`,
       ],
     ] as const)(
       'withdraws the ranking from %s whose groups all lack the statistic, on both surfaces',
@@ -1091,12 +1095,12 @@ describe('analyzeTrendsTool', () => {
       [
         'mean',
         null,
-        'OpenAlex returned no mean_apc_paid_value_usd value for any group on this page, so the groups are not ranked by it. No group has one: OpenAlex computes no mean, min, or max of some fields, and sums them as 0. Rank by another number field.',
+        `OpenAlex returned no mean_apc_paid_value_usd value for any group on this page, so the groups are not ranked by it. ${TO_MEASURE}`,
       ],
       [
         'sum',
         0,
-        'Every group on this page has sum_apc_paid_value_usd = 0, so they tie and are not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total.',
+        'Every group on this page has sum_apc_paid_value_usd = 0, so they tie and are not ranked by it. OpenAlex sums a field it does not aggregate as 0 on every group, so this 0 may not be a real total. Pass the same field and stat in `measures` too for the real one.',
       ],
     ] as const)(
       'claims no order for a true/false field whose groups share one %s',
@@ -1242,7 +1246,9 @@ describe('analyzeTrendsTool', () => {
         }).success;
       expect(parse(null)).toBe(true);
       expect(parse(1.5)).toBe(true);
-      expect(parse('1.5')).toBe(false);
+      // The max of a date, which only a call with measures or a minimum size can rank by.
+      expect(parse('2023-12-29')).toBe(true);
+      expect(parse(true)).toBe(false);
     });
 
     /**
@@ -1527,7 +1533,7 @@ describe('analyzeTrendsTool', () => {
           { key: 'Q46', key_display_name: 'Europe', count: 13397996 },
         ]);
         const notice =
-          'OpenAlex returned no sum_works_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric.';
+          'OpenAlex returned no sum_works_count for this group_by, so the groups are not ranked by it: they come back in count order, with no metric. Pass the same field and stat in `measures` too to rank them by it.';
         expect(structured.notice).toBe(notice);
         const text = textOf(result);
         expect(text).toContain(notice);
@@ -1978,6 +1984,260 @@ describe('analyzeTrendsTool', () => {
         merged_ids: [PAIR],
       });
       expect(textOf(result)).toContain(MERGED_LINE);
+    });
+  });
+
+  /**
+   * OpenAlex stops a slow `group_by` after 5 seconds and answers with the groups it had counted by
+   * then, so a page can lack groups of any size and rank: every notice, and the heading, that reads
+   * it as complete gives way to one notice saying it is partial. Notices about the request stay,
+   * and a complete page is unchanged. (gh #186)
+   */
+  describe('timed-out aggregations (gh #186)', () => {
+    const PARTIAL =
+      'OpenAlex stopped this query after 5 seconds, so the count, the groups, and every statistic are partial: groups can be missing, and the figures and order of those shown can differ on the next call. A null `next_cursor` or a short page does not mean that every group was returned. To let OpenAlex finish, narrow the request with `filters`.';
+    const LINE =
+      '**Timed out:** true — OpenAlex stopped this query after 5 seconds, so this answer is partial.';
+    type Group = AnalyzeResult['groups'][number];
+    const group = (key: string, count: number, extra: Partial<Group> = {}): Group => ({
+      key,
+      key_display_name: key,
+      count,
+      ...extra,
+    });
+    const ranked = (key: string, name: string, value: number | null): Group =>
+      group(key, 5, { metric: { name, value } });
+    const years = [group('2021', 40), group('2020', 35)];
+
+    async function analyze(
+      timedOut: boolean,
+      args: Record<string, unknown>,
+      groups: Group[],
+      next_cursor: string | null = null,
+    ) {
+      mockAnalyze.mockResolvedValue({
+        meta: {
+          count: 75,
+          groups_count: groups.length,
+          next_cursor,
+          ...(timedOut && { timed_out: true }),
+        },
+        groups,
+      });
+      const result = await runToolContract(analyzeTrendsTool, {
+        entity_type: 'works',
+        group_by: 'publication_year',
+        ...args,
+      } as never);
+      expect(result.isError).toBeFalsy();
+      const structured = result.structuredContent as {
+        meta: Record<string, unknown>;
+        notice?: string;
+      };
+      const [body = ''] = textOf(result).split('\n\n**Query:**');
+      return { meta: structured.meta, notice: structured.notice ?? '', body, text: textOf(result) };
+    }
+
+    const FWCI_MEAN = { rank_by: { field: 'fwci', stat: 'mean' } };
+    const FWCI_MAX = { rank_by: { field: 'fwci', stat: 'max' } };
+
+    /** [what the notice reads into the page, input, groups, a sentence of the complete notice] */
+    it.each<[string, Record<string, unknown>, Group[], string]>([
+      ['no groups on a first call', {}, [], 'No groups returned for'],
+      ['no groups under a cursor that opens a walk', { cursor: '*' }, [], 'No groups returned for'],
+      ['the end of a walk', { cursor: 'c9' }, [], 'Pagination exhausted for'],
+      [
+        'the stop conditions of a key-ordered walk',
+        { order: 'key', per_page: 2 },
+        years,
+        "Showing 2 groups in key-ascending order. OpenAlex can wrap a key-ordered walk to earlier groups. Stop when a page's first key repeats an earlier key, or when a page is short or empty.",
+      ],
+      [
+        'the one page of a key-ordered cross-tab',
+        { group_by: 'publication_year,type', order: 'key', per_page: 2 },
+        years.map((year) => ({ ...year, groups: [group('article', 9)] })),
+        'no further page exists, and groups past per_page (2) at any level are not returned.',
+      ],
+      [
+        'the largest count an omitted group can have',
+        { per_page: 2 },
+        years,
+        'Smallest shown has count = 35; any omitted group has count ≤ 35.',
+      ],
+      [
+        'the largest count an omitted top-level group can have',
+        { group_by: 'publication_year,type', per_page: 2 },
+        years.map((year) => ({ ...year, groups: [group('article', 9), group('review', 1)] })),
+        'any omitted top-level group has count ≤ 35. Each nested level is also capped at per_page (2) by count',
+      ],
+      [
+        'a full nested level under a short top level',
+        { group_by: 'publication_year,type', per_page: 2 },
+        [group('2021', 40, { groups: [group('article', 9), group('review', 1)] })],
+        'so a nested list of 2 groups may omit smaller ones.',
+      ],
+      [
+        'the largest value an omitted ranked group can have',
+        { ...FWCI_MEAN, per_page: 2 },
+        [ranked('2021', 'mean_fwci', 9), ranked('2020', 'mean_fwci', 8)],
+        'Lowest shown has mean_fwci = 8; any omitted group has mean_fwci ≤ 8.',
+      ],
+      [
+        'a ranking whose omitted groups have no value',
+        { ...FWCI_MAX, per_page: 2 },
+        [ranked('2021', 'max_fwci', 9), ranked('2020', 'max_fwci', null)],
+        'so the omitted groups have no value either.',
+      ],
+      [
+        'a field no group has a value of',
+        { ...FWCI_MAX, per_page: 5 },
+        [ranked('2021', 'max_fwci', null), ranked('2020', 'max_fwci', null)],
+        'A ranking alone gets no mean, min, or max of some fields',
+      ],
+      [
+        'a full page of groups without a value',
+        { ...FWCI_MEAN, per_page: 2 },
+        [ranked('2021', 'mean_fwci', null), ranked('2020', 'mean_fwci', null)],
+        'so groups that have one may follow past per_page (2).',
+      ],
+      [
+        'groups without a value at the head of a ranking',
+        { ...FWCI_MEAN, per_page: 5 },
+        [ranked('2021', 'mean_fwci', null), ranked('2020', 'mean_fwci', 8)],
+        'The first 1 groups have a null mean_fwci',
+      ],
+      [
+        'a tie',
+        { ...FWCI_MEAN, per_page: 5 },
+        [ranked('2021', 'mean_fwci', 3), ranked('2020', 'mean_fwci', 3)],
+        'Every group on this page has mean_fwci = 3, so they tie',
+      ],
+      [
+        'a nested list no group of which has a value',
+        { group_by: 'publication_year,type', ...FWCI_MEAN, per_page: 5 },
+        [
+          { ...ranked('2021', 'mean_fwci', 9), groups: [ranked('article', 'mean_fwci', null)] },
+          { ...ranked('2020', 'mean_fwci', 8), groups: [ranked('article', 'mean_fwci', 8)] },
+        ],
+        '1 nested list holds only groups with a null mean_fwci',
+      ],
+      [
+        'a ranking that came back with no statistic',
+        { group_by: 'version', ...FWCI_MEAN },
+        [group('publishedVersion', 9), group('acceptedVersion', 2)],
+        'OpenAlex returned no mean_fwci for this group_by, so the groups are not ranked by it',
+      ],
+      [
+        'every group of a true/false field',
+        { group_by: 'is_oa', per_page: 1 },
+        [group('true', 40), group('false', 35)],
+        'returned all 2 groups, with none omitted.',
+      ],
+    ])('replaces %s', async (_label, args, groups, complete) => {
+      const whole = await analyze(false, args, groups);
+      expect(whole.notice).toContain(complete);
+      expect(whole.meta).not.toHaveProperty('timed_out');
+      expect(whole.text).not.toContain('Timed out');
+
+      const partial = await analyze(true, args, groups);
+      expect(partial.notice).toBe(PARTIAL);
+      expect(partial.meta.timed_out).toBe(true);
+      expect(partial.body.startsWith(`${LINE}\n\n`)).toBe(true);
+      expect(quotedNotice(partial.text).quoted).toBe(PARTIAL);
+    });
+
+    it('keeps only the fact of a cursor that was not sent', async () => {
+      const args = { group_by: 'authorships.institutions.continent', cursor: 'c2' };
+      const groups = [group('Q46', 40), group('Q48', 35)];
+      expect((await analyze(false, args, groups)).notice).toBe(
+        '`cursor` was not applied: OpenAlex returns every group of this group_by on one page, in count order, so there is no further page.',
+      );
+      expect((await analyze(true, args, groups)).notice).toBe(
+        `\`cursor\` was not applied: OpenAlex does not page this group_by by cursor. ${PARTIAL}`,
+      );
+    });
+
+    it('keeps the notices about the request and the countries cap', async () => {
+      const { notice } = await analyze(
+        true,
+        { group_by: 'authorships.countries', filters: { is_oa: true }, per_page: 500 },
+        [group('US', 40)],
+      );
+      const kept = [
+        'per_page 500 exceeds the maximum of 200; using per_page 200.',
+        'is_oa',
+        PARTIAL,
+        'only the first 100 authorships of each work',
+      ].map((sentence) => notice.indexOf(sentence));
+      expect(kept).not.toContain(-1);
+      expect(kept).toEqual(kept.toSorted((a, b) => a - b));
+    });
+
+    it('names the full-text filter the caller sent, and never offers to split group counts', async () => {
+      const { notice } = await analyze(
+        true,
+        { filters: { 'fulltext.search.exact': '"publ* hous*" OR "soci* hous*"' } },
+        years,
+      );
+      expect(notice).toContain(
+        'To let OpenAlex finish, use fewer wildcards, or search titles and abstracts only, with a `title_and_abstract.search.exact` filter in place of `fulltext.search.exact`; a heavy search can need both.',
+      );
+      expect(notice).not.toContain('split');
+    });
+
+    describe('text', () => {
+      it('counts the entities without calling them the total', async () => {
+        expect((await analyze(false, {}, years)).body).toBe(
+          '75 total entities across 2 groups on this page:\n\n2020: 35\n2021: 40\n',
+        );
+        expect((await analyze(true, {}, years)).body).toBe(
+          `${LINE}\n\n75 entities across 2 groups on this page:\n\n2020: 35\n2021: 40\n`,
+        );
+      });
+
+      it.each<[string, Group[], string]>([
+        [
+          'ranked',
+          [ranked('2021', 'mean_fwci', 9), ranked('2020', 'mean_fwci', 8)],
+          ', ranked by mean_fwci, descending',
+        ],
+        [
+          'not ranked for want of a value',
+          [ranked('2021', 'mean_fwci', null)],
+          ', not ranked (no group has a mean_fwci value)',
+        ],
+        [
+          'not ranked for a tie',
+          [ranked('2021', 'mean_fwci', 3), ranked('2020', 'mean_fwci', 3)],
+          ', not ranked (every group has mean_fwci 3)',
+        ],
+      ])('does not call a page %s', async (_label, groups, clause) => {
+        const heading = `entities across ${groups.length} groups on this page`;
+        expect((await analyze(false, FWCI_MEAN, groups)).body).toContain(`${heading}${clause}:`);
+        const { body } = await analyze(true, FWCI_MEAN, groups);
+        expect(body).toContain(`75 ${heading}:`);
+        expect(body).not.toContain('ranked');
+        // The statistic each group carries stays: it is what OpenAlex computed so far.
+        expect(body).toContain('· mean_fwci');
+      });
+
+      it('returns next_cursor as OpenAlex sent it, with no advice to stop on a short page', async () => {
+        const args = { order: 'key', per_page: 5 };
+        const whole = await analyze(false, args, years, 'IjE4NzUi');
+        expect(whole.body).toContain('Upstream next_cursor: `IjE4NzUi`. OpenAlex can wrap');
+        const partial = await analyze(true, args, years, 'IjE4NzUi');
+        expect(partial.meta.next_cursor).toBe('IjE4NzUi');
+        expect(partial.body.trimEnd().endsWith('Upstream next_cursor: `IjE4NzUi`.')).toBe(true);
+      });
+
+      it('does not say that an empty page found no groups', async () => {
+        expect((await analyze(false, {}, [])).body).toBe(
+          'No groups found. (count=75, groups_count=0)\n',
+        );
+        expect((await analyze(true, {}, [])).body).toBe(
+          `${LINE}\n\nNo groups found by then. (count=75, groups_count=0)\n`,
+        );
+      });
     });
   });
 
@@ -2575,7 +2835,7 @@ describe('analyzeTrendsTool', () => {
           },
           OA.map((g) => ({ ...g, mean_apc_paid_value_usd: null })),
         );
-        expect(notice).toContain('No group has one:');
+        expect(notice).toContain('A ranking alone gets no mean, min, or max of some fields');
         expect(notice).not.toContain('may follow');
       });
 
@@ -2588,7 +2848,7 @@ describe('analyzeTrendsTool', () => {
         [
           'type ranked by a statistic no group carries',
           { group_by: 'type', per_page: 3, rank_by: { field: 'cited_by_count', stat: 'sum' } },
-          'they come back in count order, with no metric. Showing the top 3 groups by count.',
+          'they come back in count order, with no metric. Pass the same field and stat in `measures` too to rank them by it. Showing the top 3 groups by count.',
         ],
         [
           'primary_location.version under order "key"',
@@ -3409,7 +3669,7 @@ describe('analyzeTrendsTool', () => {
       const fetchMock = vi.fn((input: unknown) => {
         const url = new URL(String(input));
         return url.hostname === 'api.openalex.org' && url.pathname === `/${entityType}`
-          ? Promise.resolve(new Response(JSON.stringify({ meta: { count: 0 }, group_by: [] })))
+          ? Promise.resolve(answerFor(url, { meta: { count: 0 }, group_by: [] }))
           : Promise.reject(new Error(`unmocked fetch: ${url.href}`));
       });
       vi.stubGlobal('fetch', fetchMock);
@@ -3519,6 +3779,30 @@ describe('analyzeTrendsTool', () => {
       expect(entry).toMatchObject({ code: JsonRpcErrorCode.ValidationError, thrownBy: 'service' });
     });
 
+    it.each(['col_LV29j8URoX', '!col_LV29j8URoX', 'col_LV29j8URoX|GB'])(
+      'sends the country group %s as written (gh #189)',
+      async (value) => {
+        const { fetchMock, result } = await run({ 'authorships.institutions.country_code': value });
+        expect(result.isError).toBeFalsy();
+        expect(new URL(String(fetchMock.mock.calls[0]?.[0])).searchParams.get('filter')).toBe(
+          `authorships.institutions.country_code:${value}`,
+        );
+      },
+    );
+
+    it('fails a collection OpenAlex does not hold as a filter value to fix (gh #189)', async () => {
+      const { result } = await run({
+        'authorships.institutions.country_code': `${UNKNOWN_COLLECTION}|GB`,
+      });
+      expectUnknownCollectionFailure(result, analyzeTrendsTool, (failed) =>
+        renderedText(textOf(failed)),
+      );
+    });
+
+    it('lists the country groups in both recoveries that take one (gh #189)', () => {
+      expectCountryGroupRecoveries(analyzeTrendsTool);
+    });
+
     it('fails a value mixing "|" with an AND "+" before any request (gh #107)', async () => {
       const { fetchMock, result } = await run({
         'authorships.institutions.country_code': 'DE|FR+US',
@@ -3595,6 +3879,22 @@ describe('analyzeTrendsTool', () => {
       const short = await run({ 'ids.wikidata': wikidataPages(25) }, 'funders');
       expect(short.result.isError).toBeFalsy();
       expect(textOf(short.result)).not.toContain('every spelling');
+    });
+
+    it('sends a bare ROR as its URL, and says so when a list has no room for them (gh #185)', async () => {
+      const short = await run(bareRorFilters('a'), 'funders');
+      expect(short.result.isError).toBeFalsy();
+      expect(String(short.fetchMock.mock.calls[0]?.[0])).toContain('https%3A%2F%2Fror.org%2F');
+      expect(textOf(short.result)).not.toContain('longer than OpenAlex accepts');
+
+      const { fetchMock, result } = await run(bareRorFilters(), 'funders');
+      expect(result.isError).toBeFalsy();
+      expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('ror.org');
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(UNMATCHED_ROR_NOTICE),
+      });
+      expect(result.structuredContent).not.toHaveProperty('unmatchedRorKeys');
+      expect(textOf(result)).toContain(UNMATCHED_ROR_NOTICE);
     });
 
     /** The rewrite table lives in the service suite; these prove this tool reaches it. */

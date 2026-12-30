@@ -1,42 +1,58 @@
 /**
- * @fileoverview One-hop citation graph traversal: citations / references / related_to from a seed
- * work, with the seed's own retraction and pull status.
+ * @fileoverview One-hop citation graph traversal: citations / references / reviews / related_to from
+ * a seed work, with the seed's own retraction and pull status, and on request the references of its
+ * printed list that OpenAlex matched to no work.
  * @module mcp-server/tools/definitions/citation-graph.tool
  */
 
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { type Context, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdown } from '@/mcp-server/tools/escape-markdown.js';
 import { discloseFilterRepairs, filtersInput } from '@/mcp-server/tools/filters-input.js';
 import { idMerge, mergedIdsOutputSchema } from '@/mcp-server/tools/merged-ids.js';
 import { optionalEnum, unwrapOptionalEnum } from '@/mcp-server/tools/optional-enum.js';
 import { clampPageSize, pageSizeSchema } from '@/mcp-server/tools/page-size.js';
+import { partialResultNotice, timedOutOutputSchema } from '@/mcp-server/tools/partial-result.js';
 import {
   buildRecordPage,
   formatRecordPage,
+  LIST_FORMAT,
   windowsOutputSchema,
 } from '@/mcp-server/tools/record-page.js';
 import { renderBudgetTrailer } from '@/mcp-server/tools/render-budget.js';
+import { droppedWildcardNotice } from '@/mcp-server/tools/search-texts.js';
 import {
   describeSelect,
   recordSelectStringConversion,
   selectInput,
 } from '@/mcp-server/tools/select-input.js';
 import {
+  noneMatchedNotice,
+  noPrintedListNotice,
+  pageUnmatched,
+  referenceCapNotice,
+  unmatchedReferencesOutputSchema,
+} from '@/mcp-server/tools/unmatched-references.js';
+import {
   type WorksViewInput,
   worksView,
   worksViewParts,
 } from '@/mcp-server/tools/works-view-input.js';
 import { arxivResolutionNotice } from '@/services/openalex/arxiv-id.js';
-import { quoteCallerText } from '@/services/openalex/filter-values.js';
+import { PUBLIC_COUNTRY_GROUPS, quoteCallerText } from '@/services/openalex/filter-values.js';
+import { countdown } from '@/services/openalex/openalex-client.js';
 import {
   buildSearchFilter,
   getOpenAlexService,
   translateFilterKey,
 } from '@/services/openalex/openalex-service.js';
-import { CORPUS_VALUES, type EntityRecord } from '@/services/openalex/types.js';
-
-const OPENALEX_URL_PREFIX = 'https://openalex.org/';
+import {
+  CORPUS_VALUES,
+  type EntityRecord,
+  OPENALEX_ID_PREFIX,
+  type SearchParams,
+  type SearchResult,
+} from '@/services/openalex/types.js';
 
 /**
  * How long the seed lookup — up to three requests for an arXiv ID — and the graph page may take
@@ -56,12 +72,16 @@ type GraphFilter = (typeof GRAPH_FILTERS)[number];
  * `citations` and `references` say what they return. `cites` and `cited_by`, OpenAlex's own names
  * for the same two walks, read the other way round in plain English (gh #24) and stay as synonyms.
  */
-const DIRECTIONS = ['citations', 'references', ...GRAPH_FILTERS] as const;
+const DIRECTIONS = ['citations', 'references', 'reviews', ...GRAPH_FILTERS] as const;
 type Direction = (typeof DIRECTIONS)[number];
 
-const DIRECTION_FILTER: Record<Direction, GraphFilter> = {
+/** What a direction walks: one of the filters, or the seed's review links, which no filter reaches. */
+type Walk = GraphFilter | 'reviews';
+
+const DIRECTION_WALK: Record<Direction, Walk> = {
   citations: 'cites',
   references: 'cited_by',
+  reviews: 'reviews',
   cites: 'cites',
   cited_by: 'cited_by',
   related_to: 'related_to',
@@ -71,13 +91,14 @@ const RESERVED_FILTER_KEYS: ReadonlySet<string> = new Set<string>(GRAPH_FILTERS)
 
 /**
  * What the seed lookup selects, still one unbilled by-ID request: `id` confirms the seed, the
- * counts are its own tallies of the works citing it and the works it cites, and the status fields
- * say whether OpenAlex marks it retracted, withdrawn, or removed.
+ * counts are its own tallies of the works citing it, the works it cites, and the works reviewing
+ * it, and the status fields say whether OpenAlex marks it retracted, withdrawn, or removed.
  */
 const SEED_SELECT = [
   'id',
   'cited_by_count',
   'referenced_works_count',
+  'reviewed_by_count',
   'is_retracted',
   'is_pulled',
   'pull_notice_works',
@@ -112,7 +133,7 @@ function seedStatusNotice(workId: string, seed: EntityRecord): string | undefine
     (entry: unknown) => {
       if (typeof entry !== 'object' || entry === null || !('id' in entry)) return [];
       if (typeof entry.id !== 'string') return [];
-      const id = escapeMarkdown(entry.id.replace(OPENALEX_URL_PREFIX, ''));
+      const id = escapeMarkdown(entry.id.replace(OPENALEX_ID_PREFIX, ''));
       return 'link_type' in entry && typeof entry.link_type === 'string'
         ? [`${id} (${escapeMarkdown(entry.link_type)})`]
         : [id];
@@ -125,30 +146,55 @@ function seedStatusNotice(workId: string, seed: EntityRecord): string | undefine
   return `OpenAlex marks the seed work ${escapeMarkdown(workId)} as ${status}.${named}`;
 }
 
-/** The seed's own tally for each walk that has one: the works citing it, and the works it cites. */
-const SEED_TALLY: Partial<Record<GraphFilter, { field: string; noun: string }>> = {
+/** The seed's own tally for each walk that has one. */
+const SEED_TALLY: Partial<Record<Walk, { field: string; noun: string }>> = {
   cites: { field: 'cited_by_count', noun: 'citing works' },
   cited_by: { field: 'referenced_works_count', noun: 'references' },
+  reviews: { field: 'reviewed_by_count', noun: 'reviews' },
 };
 
-/** Each works view input at the value that widens the default view, and what it brings back. */
-const WIDENINGS: readonly { widened: (view: WorksViewInput) => boolean; label: string }[] = [
-  { widened: (view) => view.corpus === 'all', label: '`corpus: "all"` (expansion-corpus works)' },
+/**
+ * Each works view input at the value that widens the default view, and what it brings back. A
+ * `reviews` walk lists works by ID, which brings back pulled works and components unasked, so there
+ * those two leave works out only when `false`.
+ */
+const WIDENINGS: readonly {
+  label: string;
+  narrowsReviews: (view: WorksViewInput) => boolean;
+  widened: (view: WorksViewInput) => boolean;
+}[] = [
   {
-    widened: (view) => view.include_pulled === true,
-    label: '`include_pulled: true` (retracted, withdrawn, or removed works)',
+    label: '`corpus: "all"` (expansion-corpus works)',
+    narrowsReviews: (view) => view.corpus !== 'all',
+    widened: (view) => view.corpus === 'all',
   },
   {
-    widened: (view) => view.include_parts === true,
+    label: '`include_pulled: true` (retracted, withdrawn, or removed works)',
+    narrowsReviews: (view) => view.include_pulled === false,
+    widened: (view) => view.include_pulled === true,
+  },
+  {
     label: '`include_parts: true` (components of other works)',
+    narrowsReviews: (view) => view.include_parts === false,
+    widened: (view) => view.include_parts === true,
   },
 ];
 
-const LIST_FORMAT = new Intl.ListFormat('en-US', { type: 'conjunction' });
+/** The works view inputs that could still bring works back to a walk, as one list, or ''. */
+function openWidenings(walk: Walk, view: WorksViewInput): string {
+  return LIST_FORMAT.format(
+    WIDENINGS.filter(({ narrowsReviews, widened }) =>
+      walk === 'reviews' ? narrowsReviews(view) : !widened(view),
+    ).map(({ label }) => label),
+  );
+}
+
+const hasFilters = (filters: Record<string, string> | undefined): boolean =>
+  Object.keys(filters ?? {}).length > 0;
 
 /**
- * A first, unfiltered `cites`/`cited_by` page matching fewer edges than the seed's own tally for
- * that walk: both numbers, and the works view inputs the call has not widened. Filters or a later
+ * A first, unfiltered page matching fewer edges than the seed's own tally for that walk: both
+ * numbers, and the works view inputs the call has not widened. Filters or a later
  * page make the two counts incomparable, and `related_to` has no tally. The tally is OpenAlex's
  * own count, which even the widest view can exceed (1,798 works cite W2741809807 under
  * `corpus=all` against a `cited_by_count` of 1,794), so the notice never promises to close it.
@@ -163,15 +209,16 @@ function countGapNotice(
   },
   matched: number,
 ): string | undefined {
-  const tally = SEED_TALLY[DIRECTION_FILTER[input.direction]];
-  if (!tally || input.cursor !== undefined || Object.keys(input.filters ?? {}).length > 0) return;
+  const walk = DIRECTION_WALK[input.direction];
+  const tally = SEED_TALLY[walk];
+  if (!tally || input.cursor !== undefined || hasFilters(input.filters)) return;
   const recorded = seed[tally.field];
   if (typeof recorded !== 'number' || recorded <= matched) return;
-  const open = WIDENINGS.filter((widening) => !widening.widened(input)).map((w) => w.label);
+  const open = openWidenings(walk, input);
   const widen =
-    open.length === 0
+    open === ''
       ? 'Every works view input is already widened.'
-      : `Not yet widened here, each bringing back works the default view leaves out: ${LIST_FORMAT.format(open)}.`;
+      : `Not yet widened here, each bringing back works ${walk === 'reviews' ? 'this' : 'the default'} view leaves out: ${open}.`;
   return `The seed work ${escapeMarkdown(workId)} records ${recorded.toLocaleString('en-US')} ${tally.noun} (\`${tally.field}\`), more than the ${matched.toLocaleString('en-US')} this walk matches. ${widen} The seed's count is OpenAlex's own tally, which no view is guaranteed to match.`;
 }
 
@@ -188,20 +235,81 @@ function buildCitationEcho(
     sort?: string | undefined;
   },
 ): string {
-  const filter = DIRECTION_FILTER[input.direction];
-  const direction = filter === input.direction ? filter : `${input.direction} (${filter})`;
+  const walk = DIRECTION_WALK[input.direction];
+  const direction = walk === input.direction ? walk : `${input.direction} (${walk})`;
   const parts = [`seed_id=${JSON.stringify(input.seed_id)}`, `direction=${direction}`];
-  if (input.filters && Object.keys(input.filters).length > 0) {
-    parts.push(`filters=${JSON.stringify(input.filters)}`);
-  }
+  if (hasFilters(input.filters)) parts.push(`filters=${JSON.stringify(input.filters)}`);
   parts.push(...worksViewParts(input).map((part) => part.rendered));
   if (input.sort) parts.push(`sort=${JSON.stringify(input.sort)}`);
   return parts.join(' | ');
 }
 
+/** One page of a walk. */
+interface WalkedPage {
+  /** How many reviews OpenAlex links to the seed, whatever the page holds of them. `reviews` only. */
+  linkedReviews?: number;
+  result: SearchResult;
+}
+
+/**
+ * One page of the works that review the seed. OpenAlex's links name them, and the works list then
+ * holds them alone; with none linked there is no list to ask for.
+ */
+async function walkReviews(
+  workId: string,
+  page: SearchParams & { perPage: number },
+  ctx: Context,
+  timeLeft: () => number,
+): Promise<WalkedPage> {
+  const service = getOpenAlexService();
+  const { timedOut, workIds } = await service.reviews(workId, ctx, { deadlineMs: timeLeft() });
+  const { meta, ...rest }: SearchResult =
+    workIds.length === 0
+      ? { meta: { count: 0, per_page: page.perPage, next_cursor: null }, results: [] }
+      : await service.search({ ...page, workIds, deadlineMs: timeLeft() }, ctx);
+  return {
+    linkedReviews: workIds.length,
+    result: { ...rest, meta: { ...meta, ...(timedOut && { timed_out: true as const }) } },
+  };
+}
+
+/**
+ * Why a page holds no edges, and what to do about it. On a `cursor` continuation (`*` opens a walk)
+ * the walk already returned every edge it had, so advice to verify the seed would send the caller
+ * after a seed that is fine; so would that advice on a seed whose links OpenAlex answered. A notice
+ * is authored Markdown, so the caller text `echo` repeats is escaped in it.
+ */
+function emptyPageNotice(
+  workId: string,
+  echo: string,
+  input: WorksViewInput & {
+    cursor?: string | undefined;
+    filters?: Record<string, string> | undefined;
+  },
+  linkedReviews: number | undefined,
+): string {
+  const seed = `the seed work ${escapeMarkdown(workId)}`;
+  if (linkedReviews === 0) {
+    return `OpenAlex links no reviews to ${seed}. It has linked only part of the reviews it holds, so this does not show that the work was never reviewed.`;
+  }
+  if (input.cursor !== undefined && input.cursor !== '*') {
+    return `Pagination exhausted for ${escapeMarkdown(echo)} — the previous page held the last edge, so this one came back empty. Stop paging rather than broadening filters or changing direction.`;
+  }
+  if (linkedReviews === undefined) {
+    return `No edges for ${escapeMarkdown(echo)}. Verify the seed_id with openalex_resolve_name, broaden filters, or try a different direction.`;
+  }
+  const linked = `OpenAlex links ${linkedReviews.toLocaleString('en-US')} review${linkedReviews === 1 ? '' : 's'} to ${seed}, but none matches this request: ${escapeMarkdown(echo)}.`;
+  const open = openWidenings('reviews', input);
+  const remedies = [
+    hasFilters(input.filters) ? 'broaden `filters`' : undefined,
+    open === '' ? undefined : `widen the works view with ${open}`,
+  ].filter((remedy) => remedy !== undefined);
+  return remedies.length === 0 ? linked : `${linked} To see them, ${remedies.join(' or ')}.`;
+}
+
 export const getCitationGraphTool = tool('openalex_get_citation_graph', {
   description:
-    "Walk the citation graph one hop from a seed work. `direction` picks the edge: `citations`, the works that cite the seed; `references`, the works the seed cites; or `related_to`, OpenAlex's algorithmically-related works. `cites` is a synonym of `citations` and `cited_by` of `references` — OpenAlex's own filter names, which invert the common English reading. Results use the works schema; combine with filters/sort to narrow further. A page holds `per_page` works and `next_cursor` continues it. Edges come from OpenAlex's default works view, which leaves out the expansion corpus, pulled works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it.",
+    "Walk the citation graph one hop from a seed work. `direction` picks the edge: `citations`, the works that cite the seed; `references`, the works the seed cites; `reviews`, the peer reviews and book reviews of the seed; or `related_to`, OpenAlex's algorithmically-related works. `cites` is a synonym of `citations` and `cited_by` of `references` — OpenAlex's own filter names, which invert the common English reading. Results use the works schema; combine with filters/sort to narrow further. A page holds `per_page` works and `next_cursor` continues it. `include_unmatched` adds the references of the seed that OpenAlex matched to no work. Edges come from OpenAlex's default works view, which leaves out the expansion corpus, pulled works, and components of other works; `corpus`, `include_pulled`, and `include_parts` widen it. A `reviews` walk leaves out the expansion corpus alone.",
   sourceUrl:
     'https://github.com/cyanheads/openalex-mcp-server/blob/main/src/mcp-server/tools/definitions/citation-graph.tool.ts',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
@@ -228,7 +336,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       when: 'The OpenAlex daily usage budget is spent (HTTP 429).',
       retryable: false,
       recovery:
-        "This server's daily OpenAlex budget is spent and refills at midnight UTC — retrying before then will not succeed.",
+        "This server's daily OpenAlex budget is spent, so retrying now will not succeed. It refills once a day at a fixed time, and the error's retryAfter is the seconds until then.",
       thrownBy: 'service',
     },
     {
@@ -279,7 +387,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'A filter value contains a comma, which collides with the OpenAlex filter separator, on a field that takes no phrase. Free-text search filters (any `.search` key, such as title.search or abstract.search.exact) and fields matched as whole text (display_name, awards.funder_display_name, awards.funder_award_id, authorships.institutions.geo.city, authorships.institutions.geo.region, raw_affiliation_strings, biblio fields, raw_type fields such as locations.raw_type) are exempt: a comma there is sent quoted, as part of the phrase.',
       recovery:
-        'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search.',
+        'Use `|` for OR within a filter value (e.g. "2020|2021"), or move a phrase that contains commas into a free-text search filter such as title.search or raw_affiliation_strings.search.exact.',
       thrownBy: 'service',
     },
     {
@@ -293,9 +401,8 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     {
       reason: 'invalid_country_code',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that cannot be a country code, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
-      recovery:
-        'Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for works with no country.',
+      when: 'A country filter (a key ending in country_code, country_codes, or countries) holds a segment that is neither a country code nor a collection ID, such as a misspelled name, an unassigned number, "unknown", or two codes joined by a space ("DE US").',
+      recovery: `Pass the country as an ISO 3166-1 alpha-2 code such as DE, US, or GB (an alpha-3 code, numeric code, or English name is converted), or null for works with no country. A group of countries goes in as its collection ID: ${PUBLIC_COUNTRY_GROUPS}.`,
       thrownBy: 'service',
     },
     {
@@ -338,6 +445,13 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       thrownBy: 'service',
     },
     {
+      reason: 'collection_not_found',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'A filter value names a collection ("col_…") that OpenAlex does not hold, or that is private to another account (HTTP 404). The seed work was found.',
+      recovery: `Copy the collection ID exactly, since its case counts; a private collection reads as missing unless this server's OpenAlex API key owns it. OpenAlex's public country groups: ${PUBLIC_COUNTRY_GROUPS}.`,
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_invalid_id_value',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'An entity-ID filter received a value that is not an OpenAlex ID — usually a name (HTTP 400).',
@@ -362,6 +476,14 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       thrownBy: 'service',
     },
     {
+      reason: 'request_too_long',
+      code: JsonRpcErrorCode.InvalidParams,
+      when: 'OpenAlex refused a request over the 8,190 bytes it reads (HTTP 400), whichever filter carries the length. Bytes are counted after percent-encoding: a quote, a parenthesis, or a "|" takes three, and a letter outside ASCII six or more.',
+      recovery:
+        'Split the longest "|" list in `filters`, which holds at most 100 values, across several calls and merge their results, or shorten its text. A "!" list cannot be split this way, since each call would return what another excludes.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'upstream_wildcard_requires_exact',
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a * or ? wildcard in a stemmed works .search filter that has a .search.exact form (HTTP 400).',
@@ -374,7 +496,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a * wildcard with fewer than three characters before it in a .search filter value (HTTP 400).',
       recovery:
-        'Put at least three characters before the `*` in the filter value (micro*), or remove a `*` that is part of a name or title such as "A* search".',
+        'Put at least three characters before the `*` in the filter value (micro*), or remove a `*` that is part of a name, such as A* alone or in quotes.',
       thrownBy: 'service',
     },
     {
@@ -383,6 +505,13 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       when: 'filters contains cites/cited_by/related_to, or an alias of one such as cited_works — the direction parameter reserves those keys.',
       recovery:
         'Remove the reserved key from filters, or restate the relationship through direction.',
+    },
+    {
+      reason: 'unmatched_without_references',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "`include_unmatched` is true with a direction other than `references` or `cited_by`. The unmatched references are lines of the seed work's own reference list, which no other direction walks.",
+      recovery:
+        'Set direction: "references" to list what seed_id cites and could not be matched, or leave include_unmatched off.',
     },
     {
       reason: 'id_type_mismatch',
@@ -426,27 +555,27 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     direction: z
       .enum(DIRECTIONS)
       .describe(
-        '"citations": works that cite seed_id (incoming citations). "references": works that seed_id cites (its reference list). "related_to": OpenAlex algorithmically-related works (~8-30 typical, may be empty for less-cited seeds). "cites" is a synonym of "citations" and "cited_by" of "references": OpenAlex\'s filter names, which invert the common English reading.',
+        '"citations": works that cite seed_id (incoming citations). "references": works that seed_id cites (its reference list). "reviews": works that review seed_id, the peer reviews and book reviews OpenAlex links to it, for one list request more than the other directions cost; most works have none. "related_to": OpenAlex algorithmically-related works (~8-30 typical, may be empty for less-cited seeds). "cites" is a synonym of "citations" and "cited_by" of "references": OpenAlex\'s filter names, which invert the common English reading.',
       ),
     filters: filtersInput({ nativeString: false })
       .optional()
       .describe(
-        'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that cannot be a country code is rejected. A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings, locations.raw_type) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and double quotes of its own must be paired), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
+        'Additional filter record object to narrow the graph, using the same value syntax as openalex_search_entities; native string input is unavailable here. Example: publication_year=">2020", is_oa="true". On numeric fields, `>=N`, `<=N`, `a..b`, `a..`, and `..b` are inclusive ranges, sent as OpenAlex\'s hyphen ranges (`N-`, `-N`, `a-b`); a negative bound, a reversed range, or, on most numeric fields, a `!` before a comparison or an open range is rejected. Boolean values, non-negative numbers, nested objects (`{"authorships":{"author":{"id":"A1"}}}` reads as `authorships.author.id`), and a key wrapped in quotes are read as string values under dotted keys and disclosed in `notice`, except that a non-negative whole number at the top level is sent as its decimal text without a notice. null, arrays, empty objects, negative or exponent numbers, and two keys naming one field are rejected. Country fields take ISO 3166-1 alpha-2 codes ("DE") and `language` takes ISO 639-1 codes ("en"); alpha-3, numeric, ISO 639-2, and English-name forms are converted — a multi-word name is one value, so "South Korea|Japan" ORs two countries — and a value that is neither a country code nor a collection ID is rejected. A collection ID matches any country in the collection, alone, negated, or in a "|" list ("col_LV29j8URoX" is the EU27, "col_WrLDEu2hj4" the OECD; the error for an unknown country lists the rest). A multi-word value on a field matched as whole text (display_name, awards.funder_display_name, authorships.institutions.geo.city, raw_affiliation_strings, locations.raw_type) matches as one phrase ("National Science Foundation"; a comma, as in "University of California, Berkeley", is part of it, and double quotes of its own must be paired), "!" and "|" included, but cannot be ANDed with "+" in the same field. A value sent unquoted must have paired double quotes; balanced search phrases remain valid. Filters are checked before the seed lookup. A value mixing "|" with an AND operator — a "+", or a space on a field where words mean AND — is rejected, since OpenAlex drops every "|" alternative that ANDs more than one value; put the AND in a second key instead. Do not include cites/cited_by/related_to, nor an alias of one such as cited_works — those keys are set by the `direction` parameter.',
       ),
     corpus: optionalEnum(CORPUS_VALUES).describe(
-      'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count` or `referenced_works_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
+      'Which works corpus the graph page draws from. Omitted, OpenAlex\'s default view applies: the curated core, leaving out the expansion corpus (a one-time layer of mostly dataset and single-repository records, `is_xpac`), pulled works, and components of other works — so a walk can match fewer edges than the seed\'s own `cited_by_count`, `referenced_works_count`, or `reviewed_by_count`. "core" is that default; "expansion" walks only expansion works; "all" walks core and expansion together. No value brings back pulled works — `include_pulled` does — and `include_parts` brings back components. A `reviews` walk holds pulled works and components already, so there only the expansion corpus is left out. The seed lookup answers under any view. A `cursor` does not carry it: send the same value on every page, since a page fetched without it comes from the default view.',
     ),
     include_pulled: z
       .boolean()
       .optional()
       .describe(
-        "true brings back pulled works — retracted, withdrawn, or removed — which OpenAlex's default view leaves out of the graph page under every `corpus`; false keeps them out even where a filter would bring them back (`is_retracted`, `is_pulled`, `pull_notice_works`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
+        "true brings back pulled works — retracted, withdrawn, or removed — which OpenAlex's default view leaves out of the graph page under every `corpus`; false keeps them out even where a filter would bring them back (`is_retracted`, `is_pulled`, `pull_notice_works`, or an ID filter such as `openalex` or `doi`) or where the direction is `reviews`, which holds them unless this is false. Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
       ),
     include_parts: z
       .boolean()
       .optional()
       .describe(
-        "true brings back components of other works — a figure or data file with its own DOI, a book's front matter, single records of a data series — which OpenAlex's default view leaves out of the graph page; false keeps them out even where a filter would bring them back (`has_parent_work`, `parent_works`, `lineage`, or an ID filter such as `openalex` or `doi`). Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
+        "true brings back components of other works — a figure or data file with its own DOI, a book's front matter, single records of a data series — which OpenAlex's default view leaves out of the graph page; false keeps them out even where a filter would bring them back (`has_parent_work`, `parent_works`, `lineage`, or an ID filter such as `openalex` or `doi`) or where the direction is `reviews`, which holds them unless this is false. Omitted, the default view applies. A `cursor` does not carry it: send the same value on every page.",
       ),
     sort: z
       .string()
@@ -462,14 +591,28 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
     per_page: pageSizeSchema(100)
       .default(25)
       .describe(
-        'Results per page. Default 25; a larger value returns at most 100 and says so (rejected instead on a server set to OPENALEX_CLAMP_PER_PAGE=false).',
+        'Results per page. Default 25; a value over 100 returns 100 and says so (rejected instead on a server set to OPENALEX_CLAMP_PER_PAGE=false). With `include_unmatched` it also sizes the page of `unmatched_references`.',
+      ),
+    include_unmatched: z
+      .boolean()
+      .default(false)
+      .describe(
+        "true adds `unmatched_references`: the lines of seed_id's reference list that OpenAlex matched to no work, which no walk returns. Only with direction `references` or `cited_by`; any other is rejected. The list is free, but OpenAlex sends it whole on every call, up to a few megabytes for the longest, so leave this off on calls that only page `results`. `cursor`, `filters`, `sort`, `select`, and the works view inputs do not affect it.",
+      ),
+    unmatched_offset: z
+      .number()
+      .int()
+      .min(0)
+      .default(0)
+      .describe(
+        '0-based index of the first unmatched reference to return, with `include_unmatched: true`: pass back `unmatched_references.next_offset`. It pages that list alone, and `cursor` pages `results` alone, so either can move without the other.',
       ),
     cursor: z
       .string()
       .min(1)
       .optional()
       .describe(
-        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call — an empty string is rejected, since a supplied-but-blank cursor is a caller mistake rather than a request for the first page. A cursor does not carry `corpus`, `include_pulled`, or `include_parts`: send the values the first page used with every cursor.',
+        'Pagination cursor from a previous response. Pass to get the next page. Omit it on the first call. A cursor does not carry `corpus`, `include_pulled`, or `include_parts`: send the values the first page used with every cursor.',
       ),
   }),
   output: z.object({
@@ -487,8 +630,9 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
           .string()
           .nullable()
           .describe(
-            'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists, except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page.',
+            'Cursor for the next page; pass it back unchanged as `cursor`. null when no further page exists, except on a final page that exactly fills `per_page`: OpenAlex still returns a cursor there, and it leads to an empty page. On a page marked `timed_out`, null is not the end of the edges.',
           ),
+        timed_out: timedOutOutputSchema,
         merged_ids: mergedIdsOutputSchema,
       })
       .describe('Result metadata including pagination.'),
@@ -513,6 +657,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
         'Works on the citation graph in this direction. Text values are plain text — HTML entities decoded, HTML/JATS/MathML markup removed — except identifier and URL fields such as `id`, `doi`, `ids`, and `*_url`, returned exactly as OpenAlex stores them; an abstract arrives reconstructed as `abstract` (null when OpenAlex has none), and a selected `author_list` as one `{id, display_name, orcid}` entry per author. Possibly capped author arrays are in `windows`.',
       ),
     windows: windowsOutputSchema,
+    unmatched_references: unmatchedReferencesOutputSchema,
   }),
 
   // Agent-facing context for the success path — the query as parsed (seed + direction),
@@ -529,19 +674,19 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       .string()
       .optional()
       .describe(
-        "Guidance notice. Set when per_page was clamped (requested and applied sizes), the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID seed's version was dropped or the seed was found by its billed landing-page lookup, when the seed's OpenAlex ID was merged into another work, which the edges are walked from (naming both IDs; merged IDs the filters name are in `meta.merged_ids` instead), when the seed work is retracted, or withdrawn or removed, as OpenAlex marks it (naming the notice works OpenAlex links to it; the status describes the seed, not its edges), when a first page of a citations or references walk with no filters matches fewer edges than the seed's own `cited_by_count` or `referenced_works_count` (both numbers, and the works view inputs not yet widened, which may still not close the gap), when no edges are returned — a first call suggests verifying the seed_id, broadening filters, or trying a different direction; a cursor continuation says the walk is already past its last edge — and when a work carries exactly 100 authorships or author_list entries (possibly capped). Absent otherwise.",
+        "Guidance notice. Set when per_page was clamped (requested and applied sizes), the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), a `select` name was widened to its top-level parent or a comma-joined name was split, an arXiv ID seed's version was dropped or the seed was found by its billed landing-page lookup, when the seed's OpenAlex ID was merged into another work, which the edges are walked from (naming both IDs; merged IDs the filters name are in `meta.merged_ids` instead), when the seed work is retracted, or withdrawn or removed, as OpenAlex marks it (naming the notice works OpenAlex links to it; the status describes the seed, not its edges), when a first page of a citations, references, or reviews walk with no filters matches fewer edges than the seed's own `cited_by_count`, `referenced_works_count`, or `reviewed_by_count` (both numbers, and the works view inputs not yet widened, which may still not close the gap), when a references walk cannot reach every reference because OpenAlex keeps at most 5,000 for one work (with `include_unmatched`, also how many works the whole list links), when OpenAlex holds no printed reference list to look for unmatched references in, when `unmatched_offset` was sent without `include_unmatched`, when no edges are returned — a first call suggests verifying the seed_id, broadening filters, or trying a different direction; a reviews walk says instead that OpenAlex links no reviews to the seed, or how many it links that this request left out; a cursor continuation says the walk is already past its last edge — when OpenAlex stopped the walk early (`meta.timed_out`), in place of the count comparison and the no-edges advice (what is partial, and how to let it finish), and when a work carries exactly 100 authorships or author_list entries (possibly capped). Absent otherwise.",
       ),
     budget: z
       .object({
         costUsd: z
           .number()
           .describe(
-            'USD this call spent, covering every upstream request — the seed lookup (up to three for an arXiv ID, one of them a billed landing-page lookup) and the graph page itself. The seed lookup is unbilled unless seed_id carries characters past the identifier itself (`W2741809807#x` still resolves to W2741809807), which OpenAlex bills like one list request, or is an arXiv ID found by its landing page.',
+            'USD this call spent, covering every upstream request — the seed lookup (up to three for an arXiv ID, one of them a billed landing-page lookup), the graph page itself, and for `reviews` the lookup of the links that name them, billed like one list request. On a seed with over 100 reviews, `filters` are applied in a list request of their own for every 100, billed as a search when a `.search` filter is among them. The seed lookup is unbilled unless seed_id carries characters past the identifier itself (`W2741809807#x` still resolves to W2741809807), which OpenAlex bills like one list request, or is an arXiv ID found by its landing page.',
           ),
         remainingUsd: z.number().describe("USD left in today's OpenAlex budget after this call."),
         resetsInSeconds: z
           .number()
-          .describe('Seconds until the daily budget refills (midnight UTC).'),
+          .describe('Seconds until the daily budget refills, once a day at a fixed time.'),
         prepaidRemainingUsd: z
           .number()
           .optional()
@@ -591,6 +736,15 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       );
     }
 
+    const walk = DIRECTION_WALK[input.direction];
+    if (input.include_unmatched && walk !== 'cited_by') {
+      throw ctx.fail(
+        'unmatched_without_references',
+        `include_unmatched lists the references of seed_id that OpenAlex could not match, and direction "${input.direction}" does not walk its references.`,
+        { direction: input.direction },
+      );
+    }
+
     // A filter value the graph search would refuse fails here, before the seed lookup's request.
     if (input.filters) buildSearchFilter('works', input.filters);
 
@@ -605,7 +759,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
      * (a 404 bubbles from the service as `entity_not_found` too) and good seeds with empty graphs
      * return honest empty results. The same request reads the seed's own status (`SEED_SELECT`).
      */
-    const startedAt = Date.now();
+    const timeLeft = countdown(CALL_DEADLINE_MS);
     const seedLookup = await service.search(
       { entityType: 'works', id: input.seed_id, select: SEED_SELECT, deadlineMs: CALL_DEADLINE_MS },
       ctx,
@@ -618,27 +772,42 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
         { seedId: input.seed_id },
       );
     }
-    const workId = seedRecord.id.replace(OPENALEX_URL_PREFIX, '');
+    const workId = seedRecord.id.replace(OPENALEX_ID_PREFIX, '');
     const pageSize = clampPageSize(input.per_page, 100, 'openalex_get_citation_graph', ctx);
 
-    const mergedFilters: Record<string, string> = {
-      ...(input.filters ?? {}),
-      [DIRECTION_FILTER[input.direction]]: workId,
+    const page = {
+      entityType: 'works' as const,
+      filters: input.filters,
+      ...worksView(input),
+      sort: input.sort,
+      select: input.select?.value,
+      perPage: pageSize.applied,
+      cursor: input.cursor,
+    };
+    const walkPage = async (): Promise<WalkedPage> => {
+      if (walk === 'reviews') return walkReviews(workId, page, ctx, timeLeft);
+      const filters = { ...input.filters, [walk]: workId };
+      return { result: await service.search({ ...page, filters, deadlineMs: timeLeft() }, ctx) };
     };
 
-    const result = await service.search(
-      {
-        entityType: 'works',
-        filters: mergedFilters,
-        ...worksView(input),
-        sort: input.sort,
-        select: input.select?.value,
-        perPage: pageSize.applied,
-        cursor: input.cursor,
-        deadlineMs: CALL_DEADLINE_MS - (Date.now() - startedAt),
-      },
-      ctx,
-    );
+    // A walk that fails has failed the call, so the list still on its way is ended with it.
+    const walkFailed = new AbortController();
+    const [walked, list] = await Promise.allSettled([
+      walkPage().catch((error: unknown) => {
+        walkFailed.abort();
+        throw error;
+      }),
+      input.include_unmatched
+        ? service.referenceList(workId, ctx, {
+            deadlineMs: timeLeft(),
+            signal: walkFailed.signal,
+          })
+        : undefined,
+    ]);
+    if (walked.status === 'rejected') throw walked.reason;
+    if (list.status === 'rejected') throw list.reason;
+    const { linkedReviews, result } = walked.value;
+    const referenceList = list.value;
 
     ctx.log.info('Citation graph fetched', {
       seedId: input.seed_id,
@@ -649,15 +818,14 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
 
     const echo = buildCitationEcho(input);
     ctx.enrich({ echo, totalCount: result.meta.count });
-    // An empty page on a `cursor` continuation (`*` opens a walk) means the walk already returned
-    // every edge it had, so the verify-the-seed advice would send the caller after a seed that is
-    // fine. A notice is authored Markdown, so the caller text the echo repeats is escaped in it.
-    const emptyNotice =
-      result.results.length > 0
-        ? undefined
-        : input.cursor === undefined || input.cursor === '*'
-          ? `No edges for ${escapeMarkdown(echo)}. Verify the seed_id with openalex_resolve_name, broaden filters, or try a different direction.`
-          : `Pagination exhausted for ${escapeMarkdown(echo)} — the previous page held the last edge, so this one came back empty. Stop paging rather than broadening filters or changing direction.`;
+    // A page OpenAlex stopped early shows neither an empty graph, nor the end of the walk, nor a gap
+    // to the seed's own tally, so one notice takes the place of all three.
+    const partialNotice =
+      result.meta.timed_out &&
+      partialResultNotice({ entityType: 'works', holds: 'records', filters: input.filters });
+    const empty = result.results.length === 0;
+    // An empty page of reviews has a notice of its own that gives the number OpenAlex links.
+    const comparesToTally = !partialNotice && !(empty && walk === 'reviews');
 
     const selected = describeSelect('works', input.select?.value);
 
@@ -667,6 +835,7 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
         count: result.meta.count,
         per_page: result.meta.per_page,
         next_cursor: result.meta.next_cursor,
+        ...(result.meta.timed_out && { timed_out: result.meta.timed_out }),
         ...(result.meta.merged_ids && { merged_ids: result.meta.merged_ids }),
       },
       noun: EDGE_NOUN,
@@ -677,13 +846,31 @@ export const getCitationGraphTool = tool('openalex_get_citation_graph', {
       notices: [
         pageSize.notice,
         filterRepairs,
+        droppedWildcardNotice({ entityType: 'works', filters: input.filters }),
+        input.unmatched_offset > 0 && !input.include_unmatched
+          ? `\`unmatched_offset\` ${input.unmatched_offset} was not used: it pages the unmatched references, which \`include_unmatched: true\` with \`direction: "references"\` returns.`
+          : undefined,
         seedLookup.arxiv && arxivResolutionNotice(seedLookup.arxiv),
         mergedSeedNotice(input.seed_id, seedRecord),
         seedStatusNotice(workId, seedRecord),
-        countGapNotice(workId, seedRecord, input, result.meta.count),
+        comparesToTally ? countGapNotice(workId, seedRecord, input, result.meta.count) : undefined,
+        walk === 'cited_by'
+          ? referenceCapNotice(workId, seedRecord.referenced_works_count, referenceList)
+          : undefined,
         ...selected.notices,
-        emptyNotice,
+        partialNotice ??
+          (empty
+            ? ((referenceList && noneMatchedNotice(workId, referenceList)) ??
+              emptyPageNotice(workId, echo, input, linkedReviews))
+            : undefined),
+        referenceList && noPrintedListNotice(workId, referenceList),
+        // The partial notice speaks of "the count and the records", which this list is not among.
+        partialNotice && referenceList
+          ? '`unmatched_references` came from a request of its own and is complete.'
+          : undefined,
       ],
+      unmatchedReferences:
+        referenceList && pageUnmatched(referenceList, input.unmatched_offset, pageSize.applied),
       records: result.results,
       path: 'list',
       continuation: 'cursor',
