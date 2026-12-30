@@ -139,13 +139,13 @@ function secondLookupNotice({
 }
 
 /**
- * For a list led by a country, license, or other filter value that OpenAlex found by another name:
+ * For a list led by a country, license, or other filter value that OpenAlex did not find by whole words of its name:
  * no entity matched, and the leading row need not be what the caller meant (`EU` is in the
  * description of ten countries, led by the United Kingdom).
  */
 function aliasMatchNotice(query: string, [first]: AutocompleteResult['results']) {
   return first && matchedByAlias(first, query)
-    ? `The first match, ${escapeMarkdown(first.display_name ?? first.id)}, is not named ${noticeText(query)}: OpenAlex found it by another name or its description, so check that it is what you mean.`
+    ? `The first match, ${escapeMarkdown(first.display_name ?? first.id)}, is not named ${noticeText(query)}: OpenAlex found it by part of a word in its name, another name, or its description, so check that it is what you mean.`
     : undefined;
 }
 
@@ -401,7 +401,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       code: JsonRpcErrorCode.InvalidParams,
       when: 'OpenAlex refused a request over the 8,190 bytes it reads (HTTP 400), whichever input carries the length. Bytes are counted after percent-encoding: a quote, a parenthesis, or a "|" takes three, and a letter outside ASCII six or more.',
       recovery:
-        'Split the longest "|" list in `filters`, which holds at most 100 values, across several calls and merge the matches, or shorten its text.',
+        'Shorten `query`, or split the longest "|" list in `filters`, which holds at most 100 values, across several calls and merge the matches.',
       thrownBy: 'service',
     },
     {
@@ -500,7 +500,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
           ),
       )
       .describe(
-        'Matches. For a name, up to 10 autocomplete matches; a country, license, SDG, work type, or language that OpenAlex found by another name or its description comes after the others. A name of five characters or fewer with no entity_type then gets the top source match and any other source of that name. For an identifier, the record it addresses — for a ROR, up to three, institution then funder then publisher — or none.',
+        'Matches. For a name, up to 10 autocomplete matches; a country, license, SDG, work type, or language that OpenAlex found by part of a word in its name, another name, or its description comes after the others. A name of five characters or fewer with no entity_type then gets the top source match and any other source of that name. For an identifier, the record it addresses — for a ROR, up to three, institution then funder then publisher — or none.',
       ),
   }),
 
@@ -513,7 +513,7 @@ export const resolveNameTool = tool('openalex_resolve_name', {
       .string()
       .optional()
       .describe(
-        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when the works a name search matched could not be checked for retracted, withdrawn, or removed ones (so none is marked), when a name of five characters or fewer was searched with no entity_type (names the types searched and whether a source was added), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
+        'Guidance notice. Set when nothing matched (echoes the query, and the filters when a name search applied them, and suggests corrections), when a bare OpenAlex ID resolved nothing and the query was searched as a name instead (names both outcomes, or why the name search did not run or finish), when the works a name search matched could not be checked for retracted, withdrawn, or removed ones (so none is marked), when a name of five characters or fewer was searched with no entity_type (names the types searched and whether a source was added), when the first match is a country, license, or other filter value found by part of a word in its name, another name, or its description, when OpenAlex dropped a wildcard from a longer stemmed works search (it names the word and the exact search that expands it), when bare RORs went out as given because the request had no room for their URLs (it names the key), when an identifier query was passed name-search parameters that do not apply to it, when an OpenAlex ID resolved to the record it was merged into (naming both IDs), when one of the lookups for a ROR failed upstream (names the entity type whose record may be missing), when the query is an award ID (names the openalex_search_entities call that opens it), when the filters record was normalized (booleans, numbers, nested objects, or quoted keys; it names the keys), when a Wikidata list too long to send in every stored spelling went out in the spellings given alone (it names the key), or for an arXiv ID whose version was dropped, that was found by its billed landing-page lookup, that matched several works by its landing page, or whose landing-page lookup failed. Caller text in it is JSON-encoded and Markdown-escaped, the same string on both surfaces. Absent otherwise.',
       ),
     budget: z
       .object({

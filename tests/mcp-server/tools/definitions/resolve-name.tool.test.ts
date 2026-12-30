@@ -3225,7 +3225,7 @@ describe('resolveNameTool', () => {
       const eu = await runToolContract(resolveNameTool, { query: 'EU' });
       expect(eu.structuredContent).toMatchObject({
         notice: expect.stringContaining(
-          'The first match, Germany, is not named "EU": OpenAlex found it by another name or its description, so check that it is what you mean.',
+          'The first match, Germany, is not named "EU": OpenAlex found it by part of a word in its name, another name, or its description, so check that it is what you mean.',
         ),
       });
 
