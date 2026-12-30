@@ -1473,11 +1473,22 @@ describe('OpenAlexService', () => {
       });
 
       it.each([
-        ['an outage', 503, { error: 'Service Unavailable' }, 'upstream_unavailable'],
-        ['a burst throttle', 429, { error: 'Rate limit exceeded' }, 'rate_limited'],
+        ['an outage', 503, { error: 'Service Unavailable' }, 'upstream_unavailable', 3],
+        ['a burst throttle', 429, { error: 'Rate limit exceeded' }, 'rate_limited', 3],
+        [
+          'a query OpenAlex stopped as too slow',
+          504,
+          {
+            error: 'Gateway timeout',
+            message: 'Your query took longer than 9 seconds and was stopped before completing.',
+            reason: 'query_timeout',
+          },
+          'upstream_timeout',
+          1,
+        ],
       ])(
         'discloses %s on the name search as a failed fallback, not an error',
-        async (_label, status, body, failedReason) => {
+        async (_label, status, body, failedReason, attempts) => {
           vi.useFakeTimers();
           routeFetch({
             '/publishers/P53': html404,
@@ -1491,8 +1502,8 @@ describe('OpenAlexService', () => {
           await vi.runAllTimersAsync();
 
           await outcome;
-          // One lookup, then every attempt the retry budget allows at the name search.
-          expect(globalThis.fetch).toHaveBeenCalledTimes(4);
+          // One lookup, then every attempt the failure allows at the name search.
+          expect(globalThis.fetch).toHaveBeenCalledTimes(1 + attempts);
         },
       );
 
@@ -10034,10 +10045,7 @@ describe('OpenAlexService', () => {
         });
       }
 
-      it.each([
-        ['the 45 s deadline', undefined, 45_000],
-        ['a shorter deadline the call already has', 12_000, 12_000],
-      ])('settles the search and a hung check within %s', async (_label, deadlineMs, limitMs) => {
+      it('settles the search and a hung check within a deadline the call already has', async () => {
         vi.useFakeTimers();
         hangCheck(9_000);
         const service = await getService();
@@ -10045,7 +10053,7 @@ describe('OpenAlexService', () => {
         let settledAt = 0;
 
         const pending = service
-          .autocomplete({ query: TITLE }, createMockContext(), deadlineMs)
+          .autocomplete({ query: TITLE }, createMockContext(), 12_000)
           .finally(() => {
             settledAt = Date.now();
           });
@@ -10055,10 +10063,57 @@ describe('OpenAlexService', () => {
           results: [{ id: pulledWork.id }],
           pulledCheckFailedReason: 'upstream_timeout',
         });
-        // The check alone would run past 9 s + 33 s of its own attempts and backoff.
-        expect(settledAt - startedAt).toBeLessThanOrEqual(limitMs);
+        // The check's own 5 s would run to 14 s.
+        expect(settledAt - startedAt).toBeLessThanOrEqual(12_000);
         expect(settledAt - startedAt).toBeGreaterThan(9_000);
       });
+
+      it.each([
+        ['what is left of 45 s', 21, 45_000, 1],
+        ['no request once 45 s have passed', 25, 50_000, 0],
+      ])(
+        'waits out a throttled search, then gives the check %s',
+        async (_label, retryAfter, limitMs, checks) => {
+          vi.useFakeTimers();
+          let searches = 0;
+          vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+            if (isCheck(new URL(String(input)))) {
+              return new Promise((_resolve, reject) => {
+                const signal = init?.signal;
+                signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+              });
+            }
+            searches += 1;
+            return Promise.resolve(
+              searches < 3
+                ? new Response(JSON.stringify({ error: 'Rate limit exceeded' }), {
+                    status: 429,
+                    headers: { 'Retry-After': String(retryAfter) },
+                  })
+                : jsonResponse({ results: [pulledWork] }),
+            );
+          });
+          const service = await getService();
+          const startedAt = Date.now();
+          let settledAt = 0;
+
+          const pending = service
+            .autocomplete({ query: TITLE }, createMockContext())
+            .finally(() => {
+              settledAt = Date.now();
+            });
+          const outcome = expect(pending).resolves.toMatchObject({
+            results: [{ id: pulledWork.id }],
+            pulledCheckFailedReason: 'upstream_timeout',
+          });
+          await vi.runAllTimersAsync();
+
+          await outcome;
+          expect(settledAt - startedAt).toBeLessThanOrEqual(limitMs);
+          expect(settledAt - startedAt).toBeGreaterThanOrEqual(2_000 * retryAfter);
+          expect(sentUrls().filter(isCheck)).toHaveLength(checks);
+        },
+      );
 
       it('returns the rows 5 s after the search when the check hangs', async () => {
         vi.useFakeTimers();
@@ -10294,10 +10349,7 @@ describe('OpenAlexService', () => {
           signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
         });
 
-      it.each([
-        ['the call deadline', undefined, 45_000],
-        ['a shorter deadline the call already has', 12_000, 12_000],
-      ])('keeps the rows when a hung lookup meets %s', async (_label, deadlineMs, limitMs) => {
+      it('keeps the rows when a hung lookup meets a deadline shorter than its own 5 s', async () => {
         vi.useFakeTimers();
         vi.mocked(globalThis.fetch).mockImplementation((input, init) =>
           new URL(String(input)).pathname === '/autocomplete'
@@ -10308,7 +10360,7 @@ describe('OpenAlexService', () => {
         const startedAt = Date.now();
         let settledAt = 0;
         const pending = service
-          .autocomplete({ query: 'BMJ' }, createMockContext(), deadlineMs)
+          .autocomplete({ query: 'BMJ' }, createMockContext(), 3_000)
           .finally(() => {
             settledAt = Date.now();
           });
@@ -10317,7 +10369,33 @@ describe('OpenAlexService', () => {
           results: [{ id: institution.id }],
           shortName: { failedReason: 'upstream_timeout' },
         });
-        expect(settledAt - startedAt).toBeLessThanOrEqual(limitMs);
+        expect(settledAt - startedAt).toBeLessThanOrEqual(3_000);
+      });
+
+      it('waits out a throttled search of a short name for as long as OpenAlex asks', async () => {
+        vi.useFakeTimers();
+        let searches = 0;
+        vi.mocked(globalThis.fetch).mockImplementation((input) => {
+          if (new URL(String(input)).pathname !== '/autocomplete') {
+            return Promise.resolve(jsonResponse({ results: [] }));
+          }
+          searches += 1;
+          return Promise.resolve(
+            searches < 3
+              ? new Response(JSON.stringify({ error: 'Rate limit exceeded' }), {
+                  status: 429,
+                  headers: { 'Retry-After': '25' },
+                })
+              : jsonResponse({ results: [institution] }),
+          );
+        });
+        const service = await getService();
+        const outcome = expect(
+          service.autocomplete({ query: 'BMJ' }, createMockContext()),
+        ).resolves.toMatchObject({ results: [{ id: institution.id }] });
+        await vi.runAllTimersAsync();
+        await outcome;
+        expect(searches).toBe(3);
       });
 
       it('returns the rows within 5 s when the lookup hangs', async () => {
@@ -13432,6 +13510,17 @@ describe('OpenAlexService', () => {
           429,
           { error: 'Rate limit exceeded', message: 'Insufficient budget. Resets at 21:31 UTC.' },
           'upstream_budget_exhausted',
+          1,
+        ],
+        [
+          'a query OpenAlex stopped as too slow',
+          504,
+          {
+            error: 'Gateway timeout',
+            message: 'Your query took longer than 9 seconds and was stopped before completing.',
+            reason: 'query_timeout',
+          },
+          'upstream_timeout',
           1,
         ],
       ])(

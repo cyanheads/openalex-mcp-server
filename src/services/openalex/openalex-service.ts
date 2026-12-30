@@ -1120,7 +1120,8 @@ const MAX_REQUEST_URL_LENGTH = 8_190;
  * How long a request and the ones it leads to may take together, counted from the start of the
  * first: an identifier lookup and the name search `resolveIdentifier()` runs after a bare native-ID
  * miss, the landing-page lookup and refetch an arXiv DOI miss leads to (`workByArxivId`), and a
- * name search and its second request (`autocomplete`). One request's own worst case — three 10 s
+ * name search and its second request (`autocomplete`). It bounds what follows the first request,
+ * never the first itself. One request's own worst case — three 10 s
  * attempts and up to ~3.75 s of jittered backoff — is ~34 s, so a first request that settles inside
  * its retry budget still leaves the next one full attempt, and the call settles by 45 s, inside the
  * 60 s an MCP client waits. A lookup that ran past it (a long upstream `Retry-After`) leaves no
@@ -1203,15 +1204,27 @@ const ARXIV_BUDGET_EXHAUSTED_HINT =
   "No work carries this arXiv DOI, and the landing-page lookup that finds an arXiv work without one was refused: this server's daily OpenAlex budget is spent. Retry after the budget refills, which it does once a day.";
 
 /**
+ * The reason a failure that says nothing of the answer already in hand is reported under, or
+ * undefined for one to throw as classified. A query OpenAlex stopped as too slow counts beside the
+ * transient ones: it is `retryable: false` so that nothing resends it, not because the caller's
+ * call was wrong.
+ */
+function passingFailureReason(error: McpError): string | undefined {
+  return error.code === JsonRpcErrorCode.Timeout || defaultIsTransient(error)
+    ? NORMALIZED_THROW_BY_CODE[error.code]?.reason
+    : undefined;
+}
+
+/**
  * The reason to report a failed arXiv landing-page lookup under, or undefined for a failure to
- * throw as classified. A transient failure and a spent budget leave the DOI's miss standing, since
+ * throw as classified. A passing failure and a spent budget leave the DOI's miss standing, since
  * a later call can still find the work; a caller cancellation, and a request OpenAlex refused, are
  * not the lookup's to absorb.
  */
 function landingPageFailureReason(error: unknown, signal: AbortSignal): string | undefined {
   if (signal.aborted || !(error instanceof McpError)) return;
   if (error.data?.reason === BUDGET_EXHAUSTED_REASON) return BUDGET_EXHAUSTED_REASON;
-  return defaultIsTransient(error) ? NORMALIZED_THROW_BY_CODE[error.code]?.reason : undefined;
+  return passingFailureReason(error);
 }
 
 /**
@@ -1821,8 +1834,8 @@ class OpenAlexService {
   /**
    * The name search an identifier lookup falls back to after finding nothing, bounded by the
    * `remainingMs` the lookup left of the call's deadline. It is a best-effort second reading of
-   * the query, so a transient upstream failure — a timeout, the deadline running out, an outage,
-   * a burst throttle — comes back as `nameFallback.failedReason` for the caller to see, beside
+   * the query, so a passing upstream failure — a timeout, the deadline running out, a query
+   * stopped as too slow, an outage, a burst throttle — comes back as `nameFallback.failedReason` for the caller to see, beside
    * the lookup's own true miss. A caller cancellation, a request upstream rejected, a spent
    * budget, and anything unclassified are thrown: none of them is cured by calling again, and an
    * answer in their place would hide the error the caller needs to act on.
@@ -1839,10 +1852,7 @@ class OpenAlexService {
       const matches = await this.autocomplete(params, ctx, remainingMs);
       return { ...matches, nameFallback: {} };
     } catch (error) {
-      const reason =
-        error instanceof McpError && defaultIsTransient(error)
-          ? NORMALIZED_THROW_BY_CODE[error.code]?.reason
-          : undefined;
+      const reason = error instanceof McpError ? passingFailureReason(error) : undefined;
       if (ctx.signal.aborted || reason === undefined) throw error;
       ctx.log.notice('Name search after an identifier miss failed upstream', {
         query: params.query,
@@ -1854,7 +1864,8 @@ class OpenAlexService {
 
   /**
    * Autocomplete name resolution. `deadlineMs` bounds every request the search takes, retries
-   * included (see `request`).
+   * included (see `request`). Without it the first request waits as long as OpenAlex asks, and the
+   * second gets what is left of `FALLBACK_DEADLINE_MS`.
    *
    * OpenAlex leaves pulled works (retracted, withdrawn, or removed) out of a name search by default
    * and marks none on a row, so a search that can list works asks for them, then runs
@@ -1864,9 +1875,9 @@ class OpenAlexService {
   async autocomplete(
     params: AutocompleteParams,
     ctx: Context,
-    deadlineMs: number = FALLBACK_DEADLINE_MS,
+    deadlineMs?: number,
   ): Promise<AutocompleteResult> {
-    const timeLeft = countdown(deadlineMs);
+    const timeLeft = countdown(deadlineMs ?? FALLBACK_DEADLINE_MS);
     const path = params.entityType ? `/autocomplete/${params.entityType}` : '/autocomplete';
 
     const queryParams: Record<string, string> = {
@@ -1909,7 +1920,7 @@ class OpenAlexService {
     queryParams: Record<string, string>,
     query: string,
     ctx: Context,
-    deadlineMs: number,
+    deadlineMs: number | undefined,
   ): Promise<AutocompleteResult> {
     const searchFailed = new AbortController();
     const [search, lookup] = await Promise.allSettled([
@@ -1977,12 +1988,15 @@ class OpenAlexService {
     path: string,
     params: Record<string, string>,
     ctx: Context,
-    options: RequestOptions & { deadlineMs: number },
+    options: RequestOptions,
   ): Promise<{ rows: AutocompleteRow[] } | { failedReason: string }> {
     try {
       const body = await this.client.request(path, params, ctx, {
         ...options,
-        deadlineMs: Math.min(options.deadlineMs, SECOND_LOOKUP_DEADLINE_MS),
+        deadlineMs: Math.min(
+          options.deadlineMs ?? SECOND_LOOKUP_DEADLINE_MS,
+          SECOND_LOOKUP_DEADLINE_MS,
+        ),
       });
       if (isRecord(body) && Array.isArray(body.results)) return { rows: body.results };
       throw serviceUnavailable(`OpenAlex returned no results list for ${path}`, {
