@@ -133,6 +133,7 @@ describe('OpenAlex environment configuration', () => {
         filterRecordRepair: true,
         selectStringInput: true,
         blankOptionalEnum: true,
+        referenceCheck: true,
       });
     },
   );
@@ -162,6 +163,7 @@ describe('OpenAlex environment configuration', () => {
       filterRecordRepair: true,
       selectStringInput: true,
       blankOptionalEnum: true,
+      referenceCheck: true,
     });
   });
 
@@ -205,6 +207,7 @@ describe('OpenAlex environment configuration', () => {
     ['OPENALEX_FILTER_RECORD_REPAIR', 'filterRecordRepair'],
     ['OPENALEX_SELECT_STRING_INPUT', 'selectStringInput'],
     ['OPENALEX_BLANK_OPTIONAL_ENUM', 'blankOptionalEnum'],
+    ['OPENALEX_REFERENCE_CHECK', 'referenceCheck'],
   ] as const)('parses %s strictly, on by default', async (name, key) => {
     for (const [value, expected] of [
       ['', true],
@@ -222,5 +225,41 @@ describe('OpenAlex environment configuration', () => {
     vi.stubEnv(name, 'flase');
     const { getServerConfig } = await import('@/config/server-config.js');
     expect(() => getServerConfig()).toThrow(name);
+  });
+});
+
+describe('referenceCheckGate', () => {
+  it.each([
+    ['a-key', undefined, { keyed: true, switchedOn: true }],
+    ['a-key', 'true', { keyed: true, switchedOn: true }],
+    ['a-key', '', { keyed: true, switchedOn: true }],
+    ['a-key', 'false', { keyed: true, switchedOn: false }],
+    ['', undefined, { keyed: false, switchedOn: true }],
+    [`\${OPENALEX_API_KEY}`, undefined, { keyed: false, switchedOn: true }],
+    ['', 'off', { keyed: false, switchedOn: false }],
+  ])('reads key %j and switch %j as %j', async (key, value, expected) => {
+    vi.stubEnv('OPENALEX_API_KEY', key);
+    vi.stubEnv('OPENALEX_REFERENCE_CHECK', value);
+    const { referenceCheckGate } = await import('@/config/server-config.js');
+    expect(referenceCheckGate()).toEqual(expected);
+  });
+
+  /** It runs while definitions load, where a throw would skip `createApp()`'s startup banner. */
+  it('reads an invalid switch as off, and leaves it to the full parse to refuse', async () => {
+    vi.stubEnv('OPENALEX_API_KEY', 'a-key');
+    vi.stubEnv('OPENALEX_REFERENCE_CHECK', 'flase');
+    const { getServerConfig, referenceCheckGate } = await import('@/config/server-config.js');
+    expect(referenceCheckGate()).toEqual({ keyed: true, switchedOn: false });
+    expect(() => getServerConfig()).toThrow('OPENALEX_REFERENCE_CHECK');
+  });
+
+  it.each([
+    ['OPENALEX_CLAMP_PER_PAGE', 'flase'],
+    ['OPENALEX_BASE_URL', 'not-a-url'],
+  ])('is not stopped by an invalid %s', async (name, value) => {
+    vi.stubEnv('OPENALEX_API_KEY', 'a-key');
+    vi.stubEnv(name, value);
+    const { referenceCheckGate } = await import('@/config/server-config.js');
+    expect(referenceCheckGate()).toEqual({ keyed: true, switchedOn: true });
   });
 });

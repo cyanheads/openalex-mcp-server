@@ -16,7 +16,7 @@
     "OPENALEX_API_KEY": {
       "type": "string",
       "title": "OpenAlex API key",
-      "description": "Optional. OpenAlex account key (free from openalex.org/settings/api), sent as api_key= for keyed rate limits. Leave blank for anonymous access.",
+      "description": "Optional. OpenAlex account key (free from openalex.org/settings/api), sent as api_key= for keyed rate limits. Leave blank for anonymous access, without openalex_check_references.",
       "sensitive": true,
       "default": ""
     },
@@ -64,8 +64,14 @@
     },
     "OPENALEX_BLANK_OPTIONAL_ENUM": {
       "type": "string",
-      "title": "Blank optional enum input",
-      "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
+      "title": "Blank optional input",
+      "description": "Read an empty string sent by form clients for any optional input, not only an enum, as unset. Set false to reject it on inputs that do not accept one.",
+      "default": "true"
+    },
+    "OPENALEX_REFERENCE_CHECK": {
+      "type": "string",
+      "title": "Reference check tool",
+      "description": "Offer openalex_check_references, which bills the API key $0.001 for each reference checked. Set false to leave it out, such as when callers share the key.",
       "default": "true"
     }
   },
@@ -83,6 +89,7 @@
         "OPENALEX_FILTER_RECORD_REPAIR": "${user_config.OPENALEX_FILTER_RECORD_REPAIR}",
         "OPENALEX_SELECT_STRING_INPUT": "${user_config.OPENALEX_SELECT_STRING_INPUT}",
         "OPENALEX_BLANK_OPTIONAL_ENUM": "${user_config.OPENALEX_BLANK_OPTIONAL_ENUM}",
+        "OPENALEX_REFERENCE_CHECK": "${user_config.OPENALEX_REFERENCE_CHECK}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }

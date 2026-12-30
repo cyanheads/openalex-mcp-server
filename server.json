@@ -51,14 +51,21 @@
         },
         {
           "name": "OPENALEX_BLANK_OPTIONAL_ENUM",
-          "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
+          "description": "Read an empty string sent by form clients for any optional input, not only an enum, as unset. Set false to reject it on inputs that do not accept one.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "OPENALEX_REFERENCE_CHECK",
+          "description": "Offer openalex_check_references, which bills the API key $0.001 for each reference checked. Set false to leave it out, such as when callers share the key.",
           "format": "string",
           "isRequired": false,
           "default": "true"
         },
         {
           "name": "OPENALEX_API_KEY",
-          "description": "OpenAlex account API key, sent as api_key= - optional (free from https://openalex.org/settings/api). Without it, anonymous rate limits apply.",
+          "description": "OpenAlex account API key, sent as api_key= - optional (free from https://openalex.org/settings/api). Without it, anonymous rate limits apply and openalex_check_references is left out.",
           "format": "string",
           "isRequired": false
         },
@@ -124,7 +131,14 @@
         },
         {
           "name": "OPENALEX_BLANK_OPTIONAL_ENUM",
-          "description": "Read an empty string sent by form clients for an optional enum input as unset. Set false to reject it as an invalid option.",
+          "description": "Read an empty string sent by form clients for any optional input, not only an enum, as unset. Set false to reject it on inputs that do not accept one.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
+          "name": "OPENALEX_REFERENCE_CHECK",
+          "description": "Offer openalex_check_references, which bills the API key $0.001 for each reference checked. Set false to leave it out, such as when callers share the key.",
           "format": "string",
           "isRequired": false,
           "default": "true"
@@ -137,7 +151,7 @@
         },
         {
           "name": "OPENALEX_API_KEY",
-          "description": "OpenAlex account API key, sent as api_key= - optional (free from https://openalex.org/settings/api). Without it, anonymous rate limits apply.",
+          "description": "OpenAlex account API key, sent as api_key= - optional (free from https://openalex.org/settings/api). Without it, anonymous rate limits apply and openalex_check_references is left out.",
           "format": "string",
           "isRequired": false
         },

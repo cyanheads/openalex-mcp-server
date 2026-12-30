@@ -44,6 +44,18 @@ async function importEntryWithStubbedCreateApp() {
   return createApp;
 }
 
+/** What `disabledTool()` marked `openalex_check_references` with, or undefined where it is offered. */
+function checkReferencesGate(
+  createApp: Awaited<ReturnType<typeof importEntryWithStubbedCreateApp>>,
+) {
+  const [{ tools }] = createApp.mock.calls[0] as unknown as [
+    { tools: { name: string; __mcpDisabled?: { reason: string; hint: string } }[] },
+  ];
+  const registered = tools.filter(({ name }) => name === 'openalex_check_references');
+  expect(registered).toHaveLength(1);
+  return registered[0]?.__mcpDisabled;
+}
+
 describe('src/index.ts startup order', () => {
   /**
    * `tool()` emits each definition's input JSON Schema when its module is imported, and the count
@@ -57,6 +69,7 @@ describe('src/index.ts startup order', () => {
     const createApp = await importEntryWithStubbedCreateApp();
 
     expect(createApp).toHaveBeenCalledOnce();
+    expect(checkReferencesGate(createApp)).toBeUndefined();
     const { getServerConfig } = await import('@/config/server-config.js');
     expect(getServerConfig()).toMatchObject({ apiKey: 'test-key-probe', clampPerPage: false });
     const { searchEntitiesTool } = await import(
@@ -65,6 +78,46 @@ describe('src/index.ts startup order', () => {
     expect(
       z.toJSONSchema(searchEntitiesTool.input, { io: 'input' }).properties?.per_page,
     ).toMatchObject({ maximum: 100 });
+  });
+});
+
+describe('src/index.ts openalex_check_references gate', () => {
+  it('offers the tool with a key', async () => {
+    vi.stubEnv('OPENALEX_API_KEY', 'a-key');
+    unsetEnv('OPENALEX_REFERENCE_CHECK');
+    expect(checkReferencesGate(await importEntryWithStubbedCreateApp())).toBeUndefined();
+  });
+
+  it.each([
+    ['', undefined, /with an API key/, 'OPENALEX_API_KEY=your-openalex-api-key'],
+    ['a-key', 'false', /switched off/, 'OPENALEX_REFERENCE_CHECK=true'],
+    [
+      '',
+      'false',
+      /with an API key.*switched off/,
+      'OPENALEX_API_KEY=your-openalex-api-key\nOPENALEX_REFERENCE_CHECK=true',
+    ],
+  ])(
+    'withholds it with key %j and switch %j, naming what turns it on',
+    async (key, value, reason, hint) => {
+      vi.stubEnv('OPENALEX_API_KEY', key);
+      vi.stubEnv('OPENALEX_REFERENCE_CHECK', value);
+      const disabled = checkReferencesGate(await importEntryWithStubbedCreateApp());
+      expect(disabled?.reason).toMatch(reason);
+      expect(disabled?.hint).toBe(hint);
+    },
+  );
+
+  /** `createApp()` reports a bad setting in its startup banner; a throw before it cannot. */
+  it.each([
+    ['OPENALEX_CLAMP_PER_PAGE', 'flase'],
+    ['OPENALEX_BASE_URL', 'not-a-url'],
+    ['OPENALEX_REFERENCE_CHECK', 'flase'],
+    ['OPENALEX_BLANK_OPTIONAL_ENUM', 'flase'],
+  ])('reaches createApp() with an invalid %s', async (name, value) => {
+    vi.stubEnv('OPENALEX_API_KEY', 'a-key');
+    vi.stubEnv(name, value);
+    expect(await importEntryWithStubbedCreateApp()).toHaveBeenCalledOnce();
   });
 });
 
@@ -79,11 +132,17 @@ describe('src/index.ts createApp options', () => {
     );
   });
 
-  it('keeps a blank optional input rejected on its read-only tools (gh #183)', async () => {
-    const createApp = await importEntryWithStubbedCreateApp();
+  it.each([
+    [undefined, true],
+    ['true', true],
+    ['false', false],
+  ])(
+    'reads a blank optional input as unset unless OPENALEX_BLANK_OPTIONAL_ENUM is %s (gh #199)',
+    async (value, blankAsUnset) => {
+      vi.stubEnv('OPENALEX_BLANK_OPTIONAL_ENUM', value);
+      const createApp = await importEntryWithStubbedCreateApp();
 
-    expect(createApp).toHaveBeenCalledWith(
-      expect.objectContaining({ input: { blankAsUnset: false } }),
-    );
-  });
+      expect(createApp).toHaveBeenCalledWith(expect.objectContaining({ input: { blankAsUnset } }));
+    },
+  );
 });

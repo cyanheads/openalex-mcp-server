@@ -49,11 +49,22 @@ const ServerConfigSchema = z.object({
     .stringbool()
     .default(true)
     .describe(
-      'Read an empty string ("") sent by form clients for an optional enum input as unset; false rejects it as an invalid option',
+      'Read an empty string ("") sent by form clients for any optional input, not only an enum, as unset; false rejects it on inputs that do not accept one',
+    ),
+  referenceCheck: z
+    .stringbool()
+    .default(true)
+    .describe(
+      'Offer openalex_check_references, which bills the API key $0.001 a reference; false leaves it out, as a missing API key does',
     ),
 });
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+
+const ReferenceCheckGateSchema = z.object({
+  apiKey: ServerConfigSchema.shape.apiKey,
+  referenceCheck: ServerConfigSchema.shape.referenceCheck.catch(false),
+});
 
 let _config: ServerConfig | undefined;
 
@@ -67,6 +78,21 @@ export function getServerConfig(): ServerConfig {
     filterRecordRepair: 'OPENALEX_FILTER_RECORD_REPAIR',
     selectStringInput: 'OPENALEX_SELECT_STRING_INPUT',
     blankOptionalEnum: 'OPENALEX_BLANK_OPTIONAL_ENUM',
+    referenceCheck: 'OPENALEX_REFERENCE_CHECK',
   });
   return _config;
+}
+
+/**
+ * Whether this server can offer `openalex_check_references`: OpenAlex answers it only with a key,
+ * and the switch must be on. Read while definitions load, before `createApp()` can report a bad
+ * setting, so it parses these two alone and takes an invalid switch as off; `getServerConfig()`
+ * then refuses that value in `setup()`.
+ */
+export function referenceCheckGate(): { keyed: boolean; switchedOn: boolean } {
+  const { apiKey, referenceCheck } = parseEnvConfig(ReferenceCheckGateSchema, {
+    apiKey: 'OPENALEX_API_KEY',
+    referenceCheck: 'OPENALEX_REFERENCE_CHECK',
+  });
+  return { keyed: apiKey !== '', switchedOn: referenceCheck };
 }
